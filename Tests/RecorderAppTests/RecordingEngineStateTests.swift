@@ -162,6 +162,39 @@ final class RecordingEngineStateTests: XCTestCase {
         _ = await engine.stop()
     }
 
+    func testClippingEventCount() async throws {
+        let (engine, _, source) = coordinatorEngine()
+        let firstFolder = try await engine.start(
+            selection: .allSystemAudio,
+            microphoneUID: nil,
+            baseFolder: temporaryFolder()
+        )
+        let firstEpoch = try XCTUnwrap(engine.currentRecordingEpoch)
+
+        source.emit(try block(.microphone, frame: 0, samples: [1, 1]))
+        source.emit(try block(.microphone, frame: 2, samples: [0.25, 0.25]))
+        source.emit(try block(.microphone, frame: 4, samples: [1, 1]))
+        source.emit(try block(.microphone, frame: 6, samples: [1, 1]))
+        await settle()
+        XCTAssertEqual(engine.clippingEventCount, 3)
+
+        _ = await engine.stop()
+        XCTAssertNil(engine.currentRecordingEpoch)
+
+        _ = try await engine.start(
+            selection: .allSystemAudio,
+            microphoneUID: nil,
+            baseFolder: firstFolder.deletingLastPathComponent()
+        )
+        XCTAssertNotEqual(engine.currentRecordingEpoch, firstEpoch)
+        XCTAssertEqual(engine.clippingEventCount, 0)
+
+        source.emit(try block(.microphone, frame: 0, samples: [0.25, 0.25]))
+        await settle()
+        XCTAssertEqual(engine.clippingEventCount, 0)
+        _ = await engine.stop()
+    }
+
     func testEveryNewRecordingResetsScreenIntentToOff() async throws {
         let (engine, _, source) = coordinatorEngine()
         source.windows = [teamsWindow(id: 1)]

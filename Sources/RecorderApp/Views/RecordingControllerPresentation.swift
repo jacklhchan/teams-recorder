@@ -15,6 +15,27 @@ struct RecordingControllerSnapshot: Equatable {
     let screenRequested: Bool
     let screenStatusText: String
     let screenToggleDisabled: Bool
+    let healthWarningText: String?
+
+    init(
+        isRecording: Bool,
+        isFinalizing: Bool,
+        startedAt: Date?,
+        showsTeamsScreenControl: Bool,
+        screenRequested: Bool,
+        screenStatusText: String,
+        screenToggleDisabled: Bool,
+        healthWarningText: String? = nil
+    ) {
+        self.isRecording = isRecording
+        self.isFinalizing = isFinalizing
+        self.startedAt = startedAt
+        self.showsTeamsScreenControl = showsTeamsScreenControl
+        self.screenRequested = screenRequested
+        self.screenStatusText = screenStatusText
+        self.screenToggleDisabled = screenToggleDisabled
+        self.healthWarningText = healthWarningText
+    }
 }
 
 struct RecordingControllerPresentation: Equatable {
@@ -26,6 +47,29 @@ struct RecordingControllerPresentation: Equatable {
     let screenRequested: Bool
     let screenToggleDisabled: Bool
     let stopDisabled: Bool
+    let healthWarningText: String?
+
+    init(
+        isVisible: Bool,
+        title: String,
+        elapsedText: String,
+        screenStatusText: String,
+        screenTone: RecordingControllerTone,
+        screenRequested: Bool,
+        screenToggleDisabled: Bool,
+        stopDisabled: Bool,
+        healthWarningText: String? = nil
+    ) {
+        self.isVisible = isVisible
+        self.title = title
+        self.elapsedText = elapsedText
+        self.screenStatusText = screenStatusText
+        self.screenTone = screenTone
+        self.screenRequested = screenRequested
+        self.screenToggleDisabled = screenToggleDisabled
+        self.stopDisabled = stopDisabled
+        self.healthWarningText = healthWarningText
+    }
 
     static func make(
         snapshot: RecordingControllerSnapshot,
@@ -47,7 +91,8 @@ struct RecordingControllerPresentation: Equatable {
             screenToggleDisabled: snapshot.showsTeamsScreenControl
                 ? snapshot.screenToggleDisabled
                 : true,
-            stopDisabled: snapshot.isFinalizing
+            stopDisabled: snapshot.isFinalizing,
+            healthWarningText: snapshot.healthWarningText
         )
     }
 

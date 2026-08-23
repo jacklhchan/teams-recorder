@@ -115,6 +115,7 @@ final class RecordingEngine: ObservableObject {
     }
     @Published private(set) var systemLevel = LevelSnapshot()
     @Published private(set) var micLevel = LevelSnapshot()
+    @Published private(set) var clippingEventCount = 0
     @Published private(set) var micMuted = false
     @Published private(set) var isSystemCaptureConnected = true
     @Published private(set) var isMicrophoneCaptureConnected = true
@@ -224,6 +225,8 @@ final class RecordingEngine: ObservableObject {
             microphoneUID: activeMicrophoneUID
         )
     }
+
+    var currentRecordingEpoch: UInt64? { recordingEpoch }
 
     var supportsLiveMicrophoneSwitch: Bool { captureSource.supportsLiveMicrophoneSwitch }
 
@@ -564,6 +567,7 @@ final class RecordingEngine: ObservableObject {
         callbackGate.setRecordingEpoch(recordingEpoch, for: sourceSessionID)
         mixer = makeMixer()
         currentHealth = RecordingHealthReport(startedAt: Date())
+        clippingEventCount = 0
         latestObservedSourceEndFrame = nil
         previousMixedSourceEndFrame = nil
         writerBoundaryDiscontinuities = 0
@@ -1110,7 +1114,10 @@ final class RecordingEngine: ObservableObject {
             currentHealth.micSignalSeen = currentHealth.micSignalSeen
                 || (!microphoneMuted && snapshot.rms > -55)
         }
-        if snapshot.isClipping { currentHealth.clippingEvents += 1 }
+        if snapshot.isClipping {
+            currentHealth.clippingEvents += 1
+            clippingEventCount = currentHealth.clippingEvents
+        }
     }
 
     private func write(_ blocks: [MixedAudioBlock]) {

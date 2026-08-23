@@ -127,6 +127,71 @@ final class RecordingControllerRenderTests: XCTestCase {
         XCTAssertTrue(screenRequests.isEmpty)
     }
 
+    func testExpandedPanelRendersLiveWarningButCollapsedPanelHidesIt() throws {
+        let warning = "No system-audio signal has been detected for 10 seconds."
+        let presentation = RecordingControllerPresentation.make(
+            snapshot: .init(
+                isRecording: true,
+                isFinalizing: false,
+                startedAt: Date(),
+                showsTeamsScreenControl: false,
+                screenRequested: false,
+                screenStatusText: TeamsScreenStatusText.off,
+                screenToggleDisabled: false,
+                healthWarningText: warning
+            ),
+            now: Date()
+        )
+
+        let expandedHost = PanelRenderHost(
+            rootView: RecordingControllerPanelContent(
+                presentation: presentation,
+                stop: {},
+                toggleMicrophoneMute: {},
+                setScreenRequested: { _ in },
+                systemLevel: .init(),
+                microphoneLevel: .init(),
+                isSystemConnected: true,
+                isMicrophoneConnected: true,
+                isMicrophoneMuted: false,
+                isLocalMicrophoneMuted: false,
+                panelState: .expanded
+            ),
+            size: .init(width: 390, height: 180)
+        )
+        defer { expandedHost.close() }
+        XCTAssertTrue(
+            expandedHost.contains("\(RecorderActionID.recordingLiveWarning).marker")
+        )
+
+        let collapsedHost = PanelRenderHost(
+            rootView: RecordingControllerPanelContent(
+                presentation: presentation,
+                stop: {},
+                toggleMicrophoneMute: {},
+                setScreenRequested: { _ in },
+                systemLevel: .init(),
+                microphoneLevel: .init(),
+                isSystemConnected: true,
+                isMicrophoneConnected: true,
+                isMicrophoneMuted: false,
+                isLocalMicrophoneMuted: false,
+                panelState: .collapsed
+            ),
+            size: .init(width: 132, height: 40)
+        )
+        defer { collapsedHost.close() }
+        XCTAssertFalse(
+            collapsedHost.contains("\(RecorderActionID.recordingLiveWarning).marker")
+        )
+        XCTAssertTrue(
+            collapsedHost.contains(
+                "\(RecordingControllerAccessibility.runningID).marker"
+            )
+        )
+        XCTAssertEqual(collapsedHost.frame.size, .init(width: 132, height: 40))
+    }
+
     func testMotionAndTransparencyOverridesAreEmittedByPanelModifiers() {
         let presentation = RecordingControllerPresentation.make(snapshot: .init(isRecording: true, isFinalizing: false, startedAt: Date(), showsTeamsScreenControl: true, screenRequested: false, screenStatusText: TeamsScreenStatusText.off, screenToggleDisabled: false), now: Date())
         let identifiers = RecordingControllerAccessibility.allIDs

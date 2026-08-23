@@ -332,7 +332,8 @@ struct RecordingControllerView: View {
             screenRequested: model.isTeamsScreenCaptureRequested,
             screenStatusText: model.teamsScreenStatusText,
             screenToggleDisabled:
-                model.isTeamsScreenCaptureToggleDisabled
+                model.isTeamsScreenCaptureToggleDisabled,
+            healthWarningText: model.liveRecordingWarnings.first?.message
         )
     }
 
@@ -506,6 +507,20 @@ struct RecordingControllerPanelContent: View {
                 iconAction: toggleMicrophoneMute,
                 iconIsMuted: isLocalMicrophoneMuted
             )
+
+            if let healthWarningText = presentation.healthWarningText {
+                Text(healthWarningText)
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .lineLimit(2)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .accessibilityIdentifier(RecorderActionID.recordingLiveWarning)
+                    .background(
+                        RecorderPanelRenderLocationMarker(
+                            productionIdentifier: RecorderActionID.recordingLiveWarning
+                        )
+                    )
+            }
 
             HStack(spacing: 10) {
                 Image(systemName: "rectangle.inset.filled")

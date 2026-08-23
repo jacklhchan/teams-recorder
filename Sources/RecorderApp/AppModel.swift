@@ -98,6 +98,7 @@ final class AppModel: ObservableObject {
     @Published private(set) var storageWarningMessage: String?
     @Published private(set) var recordingPreflightState: RecordingPreflightState = .idle
     @Published private(set) var activeRecordingReadinessWarnings: [RecordingReadinessIssue] = []
+    @Published private(set) var liveRecordingWarnings: [RecordingLiveHealthWarning] = []
     @Published private(set) var isTeamsScreenCaptureRequested = false
     @Published private(set) var teamsManualWindowIdentity: TeamsWindowIdentity?
     @Published private(set) var teamsScreenCaptureCandidates: [TeamsWindowDescriptor] = []
@@ -212,6 +213,7 @@ final class AppModel: ObservableObject {
     private let volumeCapacityProvider: any VolumeCapacityProviding
     private let storagePolicy: RecordingStoragePolicy
     private let storageMonitorTick: @Sendable () async -> Void
+    private let recordingHealthTick: @Sendable () async -> Void
     private let testRecordingDelay: @Sendable () async -> Void
     private let teamsScreenRefreshTick: @Sendable () async -> Void
     private let teamsScreenDisconnectCleanupScheduler: (
@@ -260,6 +262,9 @@ final class AppModel: ObservableObject {
     private let recordingPreflightCoordinator = RecordingPreflightCoordinator()
     private var recordingPreflightTask: Task<Void, Never>?
     private var recordingPreflightGeneration: UInt64 = 0
+    private var recordingHealthTask: Task<Void, Never>?
+    private var recordingHealthGeneration: UInt64 = 0
+    private var recordingLiveHealthTracker = RecordingLiveHealthTracker()
     private var testRecordingStopTask: Task<Void, Never>?
     private var teamsScreenRefreshTask: Task<Void, Never>?
     private var teamsScreenRefreshGeneration: UInt64 = 0
@@ -318,6 +323,9 @@ final class AppModel: ObservableObject {
         storagePolicy: RecordingStoragePolicy = RecordingStoragePolicy(),
         storageMonitorTick: @escaping @Sendable () async -> Void = {
             try? await Task.sleep(for: .seconds(15))
+        },
+        recordingHealthTick: @escaping @Sendable () async -> Void = {
+            try? await Task.sleep(for: .seconds(1))
         },
         testRecordingDelay: @escaping @Sendable () async -> Void = {
             try? await Task.sleep(for: .seconds(10))
@@ -600,6 +608,7 @@ final class AppModel: ObservableObject {
         self.volumeCapacityProvider = volumeCapacityProvider
         self.storagePolicy = storagePolicy
         self.storageMonitorTick = storageMonitorTick
+        self.recordingHealthTick = recordingHealthTick
         self.testRecordingDelay = testRecordingDelay
         self.teamsScreenRefreshTick = teamsScreenRefreshTick
         self.teamsScreenDisconnectCleanupScheduler =
@@ -857,6 +866,7 @@ final class AppModel: ObservableObject {
     deinit {
         storageMonitorTask?.cancel()
         recordingPreflightTask?.cancel()
+        recordingHealthTask?.cancel()
         testRecordingStopTask?.cancel()
         teamsScreenRefreshTask?.cancel()
         inputMuteController.uninstall()
@@ -985,6 +995,7 @@ final class AppModel: ObservableObject {
         guard !isShutDown else { return }
         isShutDown = true
         invalidateRecordingPreflight()
+        stopRecordingHealthMonitoring()
         activeRecordingReadinessWarnings = []
         invalidateTeamsScreenRefresh()
         teamsApplicationLifecycleCancellables.removeAll()
@@ -1675,6 +1686,68 @@ final class AppModel: ObservableObject {
         return issues.first?.message ?? "Recording readiness could not be confirmed."
     }
 
+    private func startRecordingHealthMonitoring() {
+        stopRecordingHealthMonitoring()
+        guard recorder.isRecording,
+              let epoch = recorder.currentRecordingEpoch else {
+            return
+        }
+
+        recordingHealthGeneration &+= 1
+        let generation = recordingHealthGeneration
+        let tick = recordingHealthTick
+        updateLiveRecordingWarnings(epoch: epoch, now: Date())
+
+        recordingHealthTask = Task { @MainActor [weak self, tick] in
+            while !Task.isCancelled {
+                await tick()
+                guard !Task.isCancelled, let self,
+                      generation == self.recordingHealthGeneration else {
+                    return
+                }
+                guard self.recorder.isRecording,
+                      self.recorder.currentRecordingEpoch == epoch else {
+                    self.stopRecordingHealthMonitoring(generation: generation)
+                    return
+                }
+                self.updateLiveRecordingWarnings(epoch: epoch, now: Date())
+            }
+        }
+    }
+
+    private func updateLiveRecordingWarnings(epoch: UInt64, now: Date) {
+        guard recorder.isRecording,
+              recorder.currentRecordingEpoch == epoch else {
+            return
+        }
+        liveRecordingWarnings = recordingLiveHealthTracker.update(
+            .init(
+                recordingEpoch: epoch,
+                now: now,
+                expectsSystemAudio: recorder.isSystemCaptureConnected,
+                expectsMicrophone: recorder.isMicrophoneCaptureConnected,
+                systemLevel: recorder.systemLevel,
+                microphoneLevel: recorder.micLevel,
+                microphoneMuted: recorder.micMuted
+                    || localMicMuted
+                    || nativeInputMicMuted,
+                clippingEvents: recorder.clippingEventCount
+            )
+        )
+    }
+
+    private func stopRecordingHealthMonitoring(generation: UInt64? = nil) {
+        if let generation,
+           generation != recordingHealthGeneration {
+            return
+        }
+        recordingHealthGeneration &+= 1
+        recordingHealthTask?.cancel()
+        recordingHealthTask = nil
+        recordingLiveHealthTracker = RecordingLiveHealthTracker()
+        liveRecordingWarnings = []
+    }
+
     private func invalidateRecordingPreflight() {
         recordingPreflightGeneration &+= 1
         recordingPreflightCoordinator.invalidate()
@@ -1860,6 +1933,7 @@ final class AppModel: ObservableObject {
             statusMessage = "Recording"
             lastHealthReport = nil
             startStorageMonitoring(folder: recordingFolder)
+            startRecordingHealthMonitoring()
             if currentAttempt.ownership == .teamsAutomatic {
                 teamsAutoMeetingCoordinator.automaticStartSucceeded()
             }
@@ -2029,6 +2103,7 @@ final class AppModel: ObservableObject {
                 recordingOwnership = .manual
                 statusMessage = "Test recording: 10 seconds"
                 startStorageMonitoring(folder: recordingFolder)
+                startRecordingHealthMonitoring()
             } catch {
                 clearActiveRecordingPublicationContext()
                 clearTestRecordingRuntimeState()
@@ -2894,6 +2969,7 @@ final class AppModel: ObservableObject {
                 guard let self else { return }
                 guard !isRecording else { return }
                 self.invalidateStorageMonitoring()
+                self.stopRecordingHealthMonitoring()
                 self.invalidateTeamsScreenRefresh()
                 self.invalidateTeamsScreenCaptureIntent()
                 self.isTeamsScreenCaptureRequested = false

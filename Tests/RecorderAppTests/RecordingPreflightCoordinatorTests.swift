@@ -142,6 +142,34 @@ final class RecordingPreflightCoordinatorTests: XCTestCase {
         XCTAssertEqual(resolution, .stale)
     }
 
+    func testDirectEvaluationCancellationClearsCurrentRequestAndReturnsStale() async {
+        let loader = ControlledReadinessLoader()
+        let coordinator = RecordingPreflightCoordinator(
+            deadline: { await loader.waitForDeadline() }
+        )
+
+        let evaluation = Task { @MainActor in
+            await coordinator.evaluate(kind: .manual) { request in
+                await loader.snapshot(for: request)
+            }
+        }
+
+        await loader.waitForRequestCount(1)
+        await loader.waitForDeadlineCount(1)
+        XCTAssertEqual(coordinator.state, .checking(loader.request(at: 0)))
+
+        evaluation.cancel()
+
+        let resolution = await evaluation.value
+        XCTAssertEqual(resolution, .stale)
+        XCTAssertEqual(coordinator.state, .idle)
+        XCTAssertNil(coordinator.state.requestID)
+
+        loader.releaseDeadlines()
+        loader.completeRequest(at: 0, with: readySnapshot())
+        await loader.waitForCompletionCount(1)
+    }
+
     func testLateFirstRequestCannotReplaceSecondWarning() async {
         let loader = ControlledReadinessLoader()
         let coordinator = RecordingPreflightCoordinator(

@@ -458,6 +458,10 @@ final class RecordingPreflightCoordinator {
             state = .blocked(request, [issue])
             return .blocked(request, [issue])
         case .stale:
+            if isCurrent(activeRequest) {
+                self.activeRequest = nil
+                state = .idle
+            }
             return .stale
         }
     }

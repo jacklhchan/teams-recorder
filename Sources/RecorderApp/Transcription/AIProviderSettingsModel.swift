@@ -114,6 +114,8 @@ final class AIProviderSettingsModel: ObservableObject {
     private var applyingDraft = false
     private var connectionTestGeneration: UInt64 = 0
     private var connectionTestTask: Task<Void, Never>?
+    private var apiKeyStatusGeneration: UInt64 = 0
+    private var apiKeyStatusTask: Task<Void, Never>?
     private var providerSettingsSavedToken: UUID?
     private var providerSettingsSavedCallback: ((ProviderSettingsSaved) -> Void)?
 
@@ -264,9 +266,10 @@ final class AIProviderSettingsModel: ObservableObject {
 
     func performStartupMigration(settingsURL: URL) {
         invalidateConnectionTest()
+        invalidateAPIKeyStatusRead()
         do {
             _ = try repository.migrateLegacyIfNeeded(settingsURL: settingsURL)
-            reload()
+            reload(loadAPIKeyStatusAsynchronously: true)
         } catch {
             status = "Legacy provider settings could not be migrated. Configure the AI provider manually."
             statusIsError = true
@@ -277,6 +280,10 @@ final class AIProviderSettingsModel: ObservableObject {
     func selectDiscoveredLLMModel(_ id: String) { selectDiscoveredModel(id) { self.llmModel = id } }
 
     func reload() {
+        reload(loadAPIKeyStatusAsynchronously: false)
+    }
+
+    private func reload(loadAPIKeyStatusAsynchronously: Bool) {
         invalidateConnectionTest()
         do {
             var loadedDrafts: [AIProviderKind: Draft] = [:]
@@ -296,8 +303,16 @@ final class AIProviderSettingsModel: ObservableObject {
             apply(draft: loadedDrafts[active] ?? .blank(for: active))
             applyingDraft = false
             hasSavedProfile = loadedKinds.contains(active)
-            updateAPIKeyStatus(after: hasSavedProfile ? "Provider settings loaded" : "Not configured")
+            let successfulProfileStatus = hasSavedProfile
+                ? "Provider settings loaded"
+                : "Not configured"
+            if loadAPIKeyStatusAsynchronously {
+                updateAPIKeyStatusAsynchronously(after: successfulProfileStatus)
+            } else {
+                updateAPIKeyStatus(after: successfulProfileStatus)
+            }
         } catch {
+            invalidateAPIKeyStatusRead()
             hasSavedProfile = false
             present(error)
         }
@@ -357,6 +372,7 @@ final class AIProviderSettingsModel: ObservableObject {
     }
 
     private func updateAPIKeyStatus(after successfulProfileStatus: String) {
+        invalidateAPIKeyStatusRead()
         do {
             apiKeyStatus = try repository.hasAPIKey(for: selectedProviderKind) ? .present : .absent
             status = successfulProfileStatus
@@ -366,6 +382,49 @@ final class AIProviderSettingsModel: ObservableObject {
             status = successfulProfileStatus + "; API key status unavailable"
             statusIsError = true
         }
+    }
+
+    private func updateAPIKeyStatusAsynchronously(after successfulProfileStatus: String) {
+        invalidateAPIKeyStatusRead()
+        apiKeyStatusGeneration &+= 1
+        let generation = apiKeyStatusGeneration
+        let kind = selectedProviderKind
+        let repository = UncheckedSendable(value: repository)
+        apiKeyStatus = .unavailable
+        status = successfulProfileStatus + "; checking API key status"
+        statusIsError = false
+        apiKeyStatusTask = Task { @MainActor [weak self, repository] in
+            let result: Result<Bool, Error> = await Task.detached(priority: .utility) {
+                do {
+                    return .success(try repository.value.hasAPIKey(for: kind))
+                } catch {
+                    return .failure(error)
+                }
+            }.value
+            guard let self,
+                  !Task.isCancelled,
+                  self.apiKeyStatusGeneration == generation,
+                  self.selectedProviderKind == kind else {
+                return
+            }
+            self.apiKeyStatusTask = nil
+            switch result {
+            case .success(let hasAPIKey):
+                self.apiKeyStatus = hasAPIKey ? .present : .absent
+                self.status = successfulProfileStatus
+                self.statusIsError = false
+            case .failure:
+                self.apiKeyStatus = .unavailable
+                self.status = successfulProfileStatus + "; API key status unavailable"
+                self.statusIsError = true
+            }
+        }
+    }
+
+    private func invalidateAPIKeyStatusRead() {
+        apiKeyStatusGeneration &+= 1
+        apiKeyStatusTask?.cancel()
+        apiKeyStatusTask = nil
     }
 
     private func beginConnectionTest() -> UInt64 {
@@ -399,4 +458,10 @@ final class AIProviderSettingsModel: ObservableObject {
     private func acceptsConnectionTestCompletion(_ generation: UInt64) -> Bool {
         generation == connectionTestGeneration && admitsThirdPartyProcessing()
     }
+}
+
+/// The concrete provider repository owns synchronization for background reads;
+/// this wrapper only carries the existing reference across the utility task.
+private struct UncheckedSendable<Value>: @unchecked Sendable {
+    let value: Value
 }

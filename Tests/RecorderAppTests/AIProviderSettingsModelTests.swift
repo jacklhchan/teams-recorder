@@ -665,6 +665,101 @@ final class AIProviderSettingsModelTests: XCTestCase {
         XCTAssertFalse(model.status.contains("legacy-secret"))
     }
 
+    func testStartupMigrationReturnsBeforeBlockingAPIKeyStatusReadCompletes() async throws {
+        let suiteName = "AIProviderStartupTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let profile = try makeProfile()
+        let profiles = OpenAICompatibleProviderProfileStore(defaults: defaults)
+        try profiles.save(profile)
+        let secureStore = BlockingStartupSecureValueStore(value: Data("saved-key".utf8))
+        let repository = OpenAICompatibleProviderRepository(
+            profiles: profiles,
+            secureStore: secureStore
+        )
+        let model = AIProviderSettingsModel(
+            repository: repository,
+            client: StubProviderClient(),
+            loadImmediately: false
+        )
+        let finished = ThreadSafeFlag()
+        let startup = Task { @MainActor in
+            model.performStartupMigration(
+                settingsURL: URL(fileURLWithPath: "/tmp/no-legacy-settings.json")
+            )
+            finished.setTrue()
+        }
+
+        let completedBeforeReadReturned = ThreadSafeFlag()
+        let observerFinished = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .utility).async {
+            secureStore.waitForReadStart()
+            Thread.sleep(forTimeInterval: 0.25)
+            completedBeforeReadReturned.set(finished.value)
+            secureStore.releaseRead()
+            observerFinished.signal()
+        }
+
+        await startup.value
+        XCTAssertEqual(model.apiKeyStatus, .unavailable)
+        XCTAssertEqual(
+            observerFinished.wait(timeout: .now() + 1),
+            .success
+        )
+
+        XCTAssertTrue(completedBeforeReadReturned.value)
+        XCTAssertEqual(model.baseURLText, profile.baseURL.absoluteString)
+    }
+
+    func testStaleStartupAPIKeyStatusReadCannotOverwriteNewerResult() async throws {
+        let suiteName = "AIProviderStartupTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let profile = try makeProfile()
+        let profiles = OpenAICompatibleProviderProfileStore(defaults: defaults)
+        try profiles.save(profile)
+        let secureStore = SequencedStartupSecureValueStore(
+            firstValue: Data("old-key".utf8),
+            secondValue: nil
+        )
+        let repository = OpenAICompatibleProviderRepository(
+            profiles: profiles,
+            secureStore: secureStore
+        )
+        let model = AIProviderSettingsModel(
+            repository: repository,
+            client: StubProviderClient(),
+            loadImmediately: false
+        )
+
+        let firstStartup = Task { @MainActor in
+            model.performStartupMigration(
+                settingsURL: URL(fileURLWithPath: "/tmp/no-legacy-settings.json")
+            )
+        }
+        await Task.detached {
+            secureStore.waitForFirstReadStart()
+        }.value
+
+        let secondStartup = Task { @MainActor in
+            model.performStartupMigration(
+                settingsURL: URL(fileURLWithPath: "/tmp/no-legacy-settings.json")
+            )
+        }
+        await secondStartup.value
+        await Task.detached {
+            secureStore.waitForSecondReadStart()
+        }.value
+
+        await waitForStatus("Provider settings loaded", in: model)
+        secureStore.releaseFirstRead()
+        await firstStartup.value
+        await Task.yield()
+
+        XCTAssertEqual(model.apiKeyStatus, .absent)
+        XCTAssertFalse(model.hasStoredAPIKey)
+    }
+
     func testBlockedOldConnectionCannotOverwriteStatusAfterSavingDifferentSettings() async {
         let client = DeferredProviderClient()
         let model = makeModel(client: client)
@@ -889,6 +984,108 @@ final class AIProviderSettingsModelTests: XCTestCase {
             language: "yue",
             prompt: ""
         )
+    }
+
+    private func waitForStatus(
+        _ expected: String,
+        in model: AIProviderSettingsModel
+    ) async {
+        for _ in 0..<100 {
+            if model.status == expected { return }
+            await Task.yield()
+        }
+        XCTFail("Timed out waiting for status \(expected)")
+    }
+
+}
+
+private final class ThreadSafeFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var state = false
+
+    var value: Bool {
+        lock.withLock { state }
+    }
+
+    func setTrue() {
+        set(true)
+    }
+
+    func set(_ value: Bool) {
+        lock.withLock { state = value }
+    }
+}
+
+private final class BlockingStartupSecureValueStore: SecureValueStoring, @unchecked Sendable {
+    private let valueToReturn: Data?
+    private let readStarted = DispatchSemaphore(value: 0)
+    private let release = DispatchSemaphore(value: 0)
+
+    init(value: Data?) {
+        valueToReturn = value
+    }
+
+    func load(service: String, account: String) throws -> Data? {
+        readStarted.signal()
+        release.wait()
+        return valueToReturn
+    }
+
+    func save(_ data: Data, service: String, account: String) throws {}
+
+    func delete(service: String, account: String) throws {}
+
+    func waitForReadStart() {
+        readStarted.wait()
+    }
+
+    func releaseRead() {
+        release.signal()
+    }
+}
+
+private final class SequencedStartupSecureValueStore: SecureValueStoring, @unchecked Sendable {
+    private let firstValue: Data?
+    private let secondValue: Data?
+    private let lock = NSLock()
+    private var readCount = 0
+    private let firstReadStarted = DispatchSemaphore(value: 0)
+    private let secondReadStarted = DispatchSemaphore(value: 0)
+    private let releaseFirst = DispatchSemaphore(value: 0)
+
+    init(firstValue: Data?, secondValue: Data?) {
+        self.firstValue = firstValue
+        self.secondValue = secondValue
+    }
+
+    func load(service: String, account: String) throws -> Data? {
+        let ordinal = lock.withLock {
+            readCount += 1
+            return readCount
+        }
+        if ordinal == 1 {
+            firstReadStarted.signal()
+            releaseFirst.wait()
+            return firstValue
+        }
+        secondReadStarted.signal()
+        return secondValue
+    }
+
+    func save(_ data: Data, service: String, account: String) throws {}
+
+    func delete(service: String, account: String) throws {}
+
+    func waitForFirstReadStart() {
+        firstReadStarted.wait()
+    }
+
+    func waitForSecondReadStart() {
+        secondReadStarted.wait()
+    }
+
+    func releaseFirstRead() {
+        releaseFirst.signal()
     }
 }
 

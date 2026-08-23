@@ -218,7 +218,7 @@ final class AppModelTeamsAutoMeetingTests: XCTestCase {
         fixture.source.pauseStart = true
         var oldRequestID: UUID?
         let stateObservation = fixture.model.$recordingPreflightState.sink { state in
-            guard case let .warning(request, _) = state else { return }
+            guard case let .checking(request) = state else { return }
             oldRequestID = request.id
         }
         defer { stateObservation.cancel() }
@@ -289,7 +289,7 @@ final class AppModelTeamsAutoMeetingTests: XCTestCase {
 
         var oldRequestID: UUID?
         let stateObservation = fixture.model.$recordingPreflightState.sink { state in
-            guard case let .ready(request) = state else { return }
+            guard case let .checking(request) = state else { return }
             oldRequestID = request.id
         }
         defer { stateObservation.cancel() }
@@ -319,6 +319,106 @@ final class AppModelTeamsAutoMeetingTests: XCTestCase {
         await waitUntil { !fixture.model.isCaptureLifecycleWorking }
         fixture.model.startOrStop()
         await waitUntil { !fixture.engine.isRecording }
+    }
+
+    func testAutomaticResolutionNeverPublishesActionableReadyOrWarningState() async throws {
+        let warningFixture = makeRecordingFixture()
+        var warningOrReadyPublications = 0
+        let warningObservation = warningFixture.model.$recordingPreflightState.sink {
+            [warningFixture] state in
+            let requestID: UUID?
+            switch state {
+            case let .ready(request):
+                requestID = request.id
+            case let .warning(request, _):
+                requestID = request.id
+            default:
+                requestID = nil
+            }
+            guard let requestID else { return }
+            warningOrReadyPublications += 1
+            warningFixture.model.confirmRecordingPreflight(requestID: requestID)
+        }
+
+        warningFixture.model.setTeamsAutoMeetingEnabled(true)
+        emitMeeting(true, in: warningFixture)
+        await fire(warningFixture.ticker, count: 5)
+        await waitUntil {
+            warningFixture.engine.isRecording
+                && !warningFixture.model.isCaptureLifecycleWorking
+        }
+        warningObservation.cancel()
+
+        XCTAssertEqual(warningOrReadyPublications, 0)
+        XCTAssertEqual(warningFixture.model.recordingPreflightState, .idle)
+        XCTAssertEqual(warningFixture.source.startCount, 1)
+        XCTAssertEqual(warningFixture.model.recordingOwnership, .teamsAutomatic)
+        XCTAssertFalse(warningFixture.model.activeRecordingReadinessWarnings.isEmpty)
+
+        warningFixture.model.startOrStop()
+        await waitUntil { !warningFixture.engine.isRecording }
+
+        let readyFixture = makeRecordingFixture()
+        try await readyFixture.engine.startMonitoring(
+            selection: .allSystemAudio,
+            microphoneUID: "test-microphone"
+        )
+        let audio = Array(repeating: Float(0.5), count: 16)
+        readyFixture.source.emitAudio(
+            try AudioFrameBlock.stereo(
+                source: .microphone,
+                startFrame: 0,
+                left: audio,
+                right: audio
+            )
+        )
+        readyFixture.source.emitAudio(
+            try AudioFrameBlock.stereo(
+                source: .system,
+                startFrame: 0,
+                left: audio,
+                right: audio
+            )
+        )
+        await waitUntil {
+            !readyFixture.engine.micLevel.isSilent
+                && !readyFixture.engine.systemLevel.isSilent
+        }
+
+        var readyOrWarningPublications = 0
+        let readyObservation = readyFixture.model.$recordingPreflightState.sink {
+            [readyFixture] state in
+            let requestID: UUID?
+            switch state {
+            case let .ready(request):
+                requestID = request.id
+            case let .warning(request, _):
+                requestID = request.id
+            default:
+                requestID = nil
+            }
+            guard let requestID else { return }
+            readyOrWarningPublications += 1
+            readyFixture.model.confirmRecordingPreflight(requestID: requestID)
+        }
+
+        readyFixture.model.setTeamsAutoMeetingEnabled(true)
+        emitMeeting(true, in: readyFixture)
+        await fire(readyFixture.ticker, count: 5)
+        await waitUntil {
+            readyFixture.engine.isRecording
+                && !readyFixture.model.isCaptureLifecycleWorking
+        }
+        readyObservation.cancel()
+
+        XCTAssertEqual(readyOrWarningPublications, 0)
+        XCTAssertEqual(readyFixture.model.recordingPreflightState, .idle)
+        XCTAssertEqual(readyFixture.source.startCount, 1)
+        XCTAssertEqual(readyFixture.model.recordingOwnership, .teamsAutomatic)
+        XCTAssertTrue(readyFixture.model.activeRecordingReadinessWarnings.isEmpty)
+
+        readyFixture.model.startOrStop()
+        await waitUntil { !readyFixture.engine.isRecording }
     }
 
     func testAutomaticPreflightCriticalStorageBlocksWithoutRetryLoop() async {

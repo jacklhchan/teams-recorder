@@ -1473,13 +1473,14 @@ final class AppModel: ObservableObject {
                   generation == self.recordingPreflightGeneration else {
                 return
             }
-            self.recordingPreflightState = self.recordingPreflightCoordinator.state
+            if case let .checking(request) = self.recordingPreflightCoordinator.state {
+                self.recordingPreflightState = .checking(request)
+            }
             let resolution = await pendingResolution
             guard !Task.isCancelled,
                   generation == self.recordingPreflightGeneration else {
                 return
             }
-            self.recordingPreflightState = self.recordingPreflightCoordinator.state
             switch resolution {
             case .ready:
                 self.startAutomaticPreflightApprovedRecording(
@@ -1489,7 +1490,8 @@ final class AppModel: ObservableObject {
                 self.startAutomaticPreflightApprovedRecording(
                     warnings: issues
                 )
-            case let .blocked(_, issues):
+            case let .blocked(request, issues):
+                self.recordingPreflightState = .blocked(request, issues)
                 let message = self.preflightBlockedStatusMessage(for: issues)
                 self.statusMessage = message
                 self.teamsAutoMeetingCoordinator.automaticStartBlocked(message)

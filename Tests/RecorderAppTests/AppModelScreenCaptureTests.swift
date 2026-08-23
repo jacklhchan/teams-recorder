@@ -953,6 +953,96 @@ final class AppModelScreenCaptureTests: XCTestCase {
         XCTAssertEqual(fixture.source.startCount, 0)
     }
 
+    func testManualPreflightStaleWarningCannotStartAfterReconnect() async throws {
+        let fixture = makeFixture(
+            provider: .normal,
+            automaticallyConfirmPreflightWarnings: false
+        )
+        fixture.model.captureSelection = .init(
+            mode: .selectedApplication,
+            selectedBundleIdentifier: teamsApplication.bundleIdentifier
+        )
+        fixture.model.availableCaptureApplications = [teamsApplication]
+        fixture.model.resolvedCaptureSelection = .application(teamsApplication)
+        fixture.model.refreshCaptureApplications()
+        await waitUntil {
+            fixture.engine.isMonitoring && !fixture.model.isCaptureLifecycleWorking
+        }
+
+        fixture.source.emit(
+            .applicationDisconnected(teamsApplication.bundleIdentifier)
+        )
+        await waitUntil { fixture.model.canReconnect }
+        // Keep the preflight snapshot warning-only while reconnect owns the
+        // already-disconnected capture lifecycle.
+        fixture.model.resolvedCaptureSelection = .application(teamsApplication)
+
+        fixture.model.startOrStop()
+        await waitUntil {
+            if case .warning = fixture.model.recordingPreflightState { return true }
+            return false
+        }
+        guard case let .warning(request, _) = fixture.model.recordingPreflightState else {
+            return XCTFail("Expected warning")
+        }
+        let startCountBeforeReconnect = fixture.source.startCount
+
+        fixture.source.pauseReconnect = true
+        fixture.model.reconnectSelectedApplication()
+        await fixture.source.waitForReconnect()
+
+        XCTAssertEqual(fixture.model.recordingPreflightState, .idle)
+        fixture.model.confirmRecordingPreflight(requestID: request.id)
+        await Task.yield()
+        XCTAssertFalse(fixture.engine.isRecording)
+        XCTAssertTrue(fixture.model.activeRecordingReadinessWarnings.isEmpty)
+        XCTAssertEqual(fixture.source.startCount, startCountBeforeReconnect)
+
+        fixture.source.resumeReconnect()
+        await waitUntil {
+            !fixture.model.isCaptureLifecycleWorking &&
+                fixture.model.captureConnectionState == .connected
+        }
+
+        fixture.model.confirmRecordingPreflight(requestID: request.id)
+        await Task.yield()
+
+        XCTAssertFalse(fixture.engine.isRecording)
+        XCTAssertEqual(fixture.source.startCount, startCountBeforeReconnect)
+    }
+
+    func testManualPreflightWarningsClearAfterStopCompletes() async throws {
+        let fixture = makeFixture(
+            provider: .normal,
+            automaticallyConfirmPreflightWarnings: false
+        )
+
+        fixture.model.startOrStop()
+        await waitUntil {
+            if case .warning = fixture.model.recordingPreflightState { return true }
+            return false
+        }
+        guard case let .warning(request, _) = fixture.model.recordingPreflightState else {
+            return XCTFail("Expected warning")
+        }
+        fixture.model.confirmRecordingPreflight(requestID: request.id)
+        await waitUntil { fixture.engine.isRecording }
+        XCTAssertFalse(fixture.model.activeRecordingReadinessWarnings.isEmpty)
+
+        fixture.source.pauseStop = true
+        fixture.model.startOrStop()
+        await waitUntil { fixture.source.stopCount == 1 }
+
+        XCTAssertTrue(fixture.engine.isRecording)
+        XCTAssertFalse(fixture.model.activeRecordingReadinessWarnings.isEmpty)
+
+        fixture.source.resumeStop()
+        await waitUntil {
+            !fixture.engine.isRecording && !fixture.model.isCaptureLifecycleWorking
+        }
+        XCTAssertTrue(fixture.model.activeRecordingReadinessWarnings.isEmpty)
+    }
+
     func testManualPreflightDestinationUnavailableCanStartAnyway() async throws {
         let fixture = makeFixture(
             provider: .normal,
@@ -1861,9 +1951,11 @@ private final class StorageTestCaptureSource: CaptureSourceProtocol {
     }
     func reconnect(selection _: ResolvedCaptureSelection) async throws {
         if pauseReconnect {
-            reconnectWaiters.forEach { $0.resume() }
-            reconnectWaiters.removeAll()
-            await withCheckedContinuation { reconnectContinuation = $0 }
+            await withCheckedContinuation { continuation in
+                reconnectContinuation = continuation
+                reconnectWaiters.forEach { $0.resume() }
+                reconnectWaiters.removeAll()
+            }
         }
     }
     func updateVideoTarget(_ target: TeamsWindowIdentity?) async throws -> CaptureFilterRevision {

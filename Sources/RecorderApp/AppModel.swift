@@ -1415,6 +1415,7 @@ final class AppModel: ObservableObject {
 
     func reconnectSelectedApplication() {
         guard canReconnect else { return }
+        invalidateRecordingPreflight()
         beginCaptureLifecycle(.reconnect, allowedWhileRecording: true) { [self] token in
             do {
                 let applications = try await recorder.refreshCaptureApplications()
@@ -1662,6 +1663,7 @@ final class AppModel: ObservableObject {
     ) {
         guard !recorder.isRecording,
               let lifecycleToken = recordingSessionCoordinator.begin(.start) else {
+            activeRecordingReadinessWarnings = []
             if ownership == .teamsAutomatic {
                 let message = "Another capture operation is in progress."
                 statusMessage = message
@@ -1886,6 +1888,9 @@ final class AppModel: ObservableObject {
             finishCaptureLifecycle(attempt.lifecycleToken)
         }
         clearActiveRecordingPublicationContextIfNotRecording()
+        if !recorder.isRecording {
+            activeRecordingReadinessWarnings = []
+        }
     }
 
     func runTestRecording() {
@@ -2717,7 +2722,6 @@ final class AppModel: ObservableObject {
         automaticMeetingEnd: Bool = false
     ) {
         invalidateRecordingPreflight()
-        activeRecordingReadinessWarnings = []
         if let pendingAttempt = pendingRecordingAttempt,
            pendingAttempt.ownership == .teamsAutomatic,
            !recorder.isRecording {

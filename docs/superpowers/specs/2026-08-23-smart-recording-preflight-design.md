@@ -179,7 +179,10 @@ observed, not that the device is broken.
 
 ### Capture-mode interpretation
 
-- A face-to-face/manual microphone recording may proceed without system audio.
+- A face-to-face/manual microphone recording may proceed when no system-audio
+  signal is observed. The current capture engine still requires Screen &
+  System Audio permission to establish its ScreenCaptureKit session; changing
+  that engine boundary is outside this design.
 - A meeting capture that expects system audio warns when it is disconnected or
   silent, but may still proceed.
 - A mode that does not request microphone audio does not warn about microphone

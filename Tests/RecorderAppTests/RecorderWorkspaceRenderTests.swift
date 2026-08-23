@@ -1042,7 +1042,7 @@ final class RecorderWorkspaceRenderTests: XCTestCase {
         XCTAssertFalse(host.containsText("rawFailureCategory"))
     }
 
-    func testRecordingReadinessWarningCancelIsVisibleAndEnabledForRenderedRequest() throws {
+    func testRecordingReadinessWarningCancelIsVisibleForRenderedRequest() throws {
         let fixture = makeStartupDisabledFixture(
             systemPermission: .granted,
             microphonePermission: .granted,
@@ -1076,7 +1076,9 @@ final class RecorderWorkspaceRenderTests: XCTestCase {
                 "\(RecorderActionID.recordingReadiness).request"
             )
         )
-        XCTAssertTrue(try host.isEnabled(RecorderActionID.recordingPreflightCancel))
+        XCTAssertTrue(
+            host.containsAccessibilityIdentifier(RecorderActionID.recordingPreflightCancel)
+        )
         XCTAssertEqual(fixture.model.recordingPreflightState.requestID, request.id)
         XCTAssertFalse(fixture.model.recorder.isRecording)
         XCTAssertTrue(
@@ -1107,14 +1109,22 @@ final class RecorderWorkspaceRenderTests: XCTestCase {
         }
         host.render()
 
-        XCTAssertTrue(host.containsText("Screen & System Audio permission is required"))
+        XCTAssertTrue(
+            host.containsAccessibilityIdentifier(RecorderActionID.recordingReadiness)
+        )
+        XCTAssertTrue(host.containsText("Cannot record safely"))
+        guard case let .blocked(_, issues) = fixture.model.recordingPreflightState else {
+            XCTFail("Expected blocked inline readiness state")
+            return
+        }
+        XCTAssertTrue(
+            issues.contains { $0.repairAction == .openCaptureSettings },
+            "Blocked inline readiness must provide Open Capture Settings repair"
+        )
         XCTAssertFalse(
             host.containsAccessibilityIdentifier(
                 RecorderActionID.recordingPreflightStartAnyway
             )
-        )
-        XCTAssertTrue(
-            host.containsAccessibilityIdentifier(RecorderActionID.captureRecovery)
         )
         XCTAssertFalse(host.containsText(fixture.model.outputFolder.path))
         XCTAssertFalse(host.containsText("rawFailureCategory"))

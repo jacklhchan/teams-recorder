@@ -37,7 +37,7 @@ struct RecordDashboardView: View {
                 activeWarnings: model.activeRecordingReadinessWarnings,
                 openCaptureSettings: openCaptureSettings
             )
-            if let message = blockingCaptureMessage {
+            if !isRecordingPreflightBlocked, let message = blockingCaptureMessage {
                 RecordDashboardCaptureRecovery(
                     message: message,
                     openCaptureSettings: openCaptureSettings
@@ -133,6 +133,13 @@ struct RecordDashboardView: View {
         return "Mute Recorder Mic"
     }
 
+    private var isRecordingPreflightBlocked: Bool {
+        if case .blocked = model.recordingPreflightState {
+            return true
+        }
+        return false
+    }
+
     private var blockingCaptureMessage: String? {
         if model.systemAudioPermission == .denied
             || model.systemAudioPermission == .restricted
@@ -212,9 +219,8 @@ private struct RecordDashboardReadiness: View {
                         .accessibilityElement(children: .combine)
                         .accessibilityAddTraits(.isButton)
                         .background(
-                            RecorderSettingsAccessibilityMarker(
-                                identifier: RecorderActionID.recordingPreflightStartAnyway,
-                                label: "Start Anyway"
+                            RecorderDestinationAccessibilityMarker(
+                                identifier: RecorderActionID.recordingPreflightStartAnyway
                             )
                         )
                     }
@@ -231,9 +237,8 @@ private struct RecordDashboardReadiness: View {
                         .accessibilityElement(children: .combine)
                         .accessibilityAddTraits(.isButton)
                         .background(
-                            RecorderSettingsAccessibilityMarker(
-                                identifier: RecorderActionID.recordingPreflightCancel,
-                                label: "Cancel"
+                            RecorderDestinationAccessibilityMarker(
+                                identifier: RecorderActionID.recordingPreflightCancel
                             )
                         )
                     }
@@ -317,55 +322,23 @@ private struct RecordDashboardReadiness: View {
         case .openCaptureSettings:
             Button(action: openCaptureSettings) {
                 Label("Open Capture Settings", systemImage: "gearshape")
-                    .accessibilityIdentifier(RecorderActionID.captureRecovery)
             }
-                .accessibilityIdentifier(RecorderActionID.captureRecovery)
-                .accessibilityElement(children: .combine)
-                .accessibilityAddTraits(.isButton)
-                .background(
-                    RecorderDestinationAccessibilityMarker(
-                        identifier: RecorderActionID.captureRecovery
-                    )
-                )
+            .buttonStyle(.bordered)
         case .refreshCapture:
             Button(action: model.refreshAllCaptureState) {
                 Label("Refresh Capture", systemImage: "arrow.clockwise")
-                    .accessibilityIdentifier(RecorderActionID.refreshCapture)
             }
-                .accessibilityIdentifier(RecorderActionID.refreshCapture)
-                .accessibilityElement(children: .combine)
-                .accessibilityAddTraits(.isButton)
-                .background(
-                    RecorderDestinationAccessibilityMarker(
-                        identifier: RecorderActionID.refreshCapture
-                    )
-                )
+            .buttonStyle(.bordered)
         case .chooseMicrophone:
             Button(action: openCaptureSettings) {
                 Label("Choose Microphone", systemImage: "mic")
-                    .accessibilityIdentifier(RecorderActionID.microphonePicker)
             }
-                .accessibilityIdentifier(RecorderActionID.microphonePicker)
-                .accessibilityElement(children: .combine)
-                .accessibilityAddTraits(.isButton)
-                .background(
-                    RecorderDestinationAccessibilityMarker(
-                        identifier: RecorderActionID.microphonePicker
-                    )
-                )
+            .buttonStyle(.bordered)
         case .chooseOutputFolder:
             Button(action: model.chooseOutputFolder) {
                 Label("Choose Output Folder", systemImage: "folder")
-                    .accessibilityIdentifier(RecorderActionID.chooseOutputFolder)
             }
-                .accessibilityIdentifier(RecorderActionID.chooseOutputFolder)
-                .accessibilityElement(children: .combine)
-                .accessibilityAddTraits(.isButton)
-                .background(
-                    RecorderDestinationAccessibilityMarker(
-                        identifier: RecorderActionID.chooseOutputFolder
-                    )
-                )
+            .buttonStyle(.bordered)
         }
     }
 

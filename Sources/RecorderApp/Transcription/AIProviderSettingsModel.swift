@@ -102,6 +102,19 @@ final class AIProviderSettingsModel: ObservableObject {
         }
     }
 
+    private struct StartupMigrationRequest {
+        let settingsURL: URL
+        let generation: UInt64
+        let repositoryIdentity: ObjectIdentifier
+    }
+
+    private struct APIKeyStatusRequest {
+        let generation: UInt64
+        let kind: AIProviderKind
+        let successfulProfileStatus: String
+        let repositoryIdentity: ObjectIdentifier
+    }
+
     private let repository: any OpenAICompatibleProviderManaging
     /// Settings owns only the UI projection. This identity proves its saves
     /// target the same mutable repository observed by future ASR/MI jobs.
@@ -114,8 +127,15 @@ final class AIProviderSettingsModel: ObservableObject {
     private var applyingDraft = false
     private var connectionTestGeneration: UInt64 = 0
     private var connectionTestTask: Task<Void, Never>?
+    private var startupMigrationGeneration: UInt64 = 0
+    private var startupMigrationWorker: Task<Bool, Never>?
+    private var startupMigrationTask: Task<Void, Never>?
+    private var startupMigrationRequest: StartupMigrationRequest?
+    private var startupMigrationPendingRequest: StartupMigrationRequest?
     private var apiKeyStatusGeneration: UInt64 = 0
     private var apiKeyStatusTask: Task<Void, Never>?
+    private var apiKeyStatusWorker: Task<Result<Bool, Error>, Never>?
+    private var apiKeyStatusPendingRequest: APIKeyStatusRequest?
     private var providerSettingsSavedToken: UUID?
     private var providerSettingsSavedCallback: ((ProviderSettingsSaved) -> Void)?
 
@@ -184,6 +204,7 @@ final class AIProviderSettingsModel: ObservableObject {
 
     func removeAPIKey() {
         invalidateConnectionTest()
+        invalidateAPIKeyStatusRead()
         do {
             try repository.removeAPIKey(for: selectedProviderKind)
             replacements[selectedProviderKind] = ""
@@ -259,6 +280,9 @@ final class AIProviderSettingsModel: ObservableObject {
         connectionTestGeneration &+= 1
         connectionTestTask?.cancel()
         connectionTestTask = nil
+        startupMigrationGeneration &+= 1
+        startupMigrationPendingRequest = nil
+        invalidateAPIKeyStatusRead()
         isTesting = false
         status = PrivacyModePolicy.localOnlyMessage
         statusIsError = false
@@ -267,12 +291,73 @@ final class AIProviderSettingsModel: ObservableObject {
     func performStartupMigration(settingsURL: URL) {
         invalidateConnectionTest()
         invalidateAPIKeyStatusRead()
-        do {
-            _ = try repository.migrateLegacyIfNeeded(settingsURL: settingsURL)
-            reload(loadAPIKeyStatusAsynchronously: true)
-        } catch {
-            status = "Legacy provider settings could not be migrated. Configure the AI provider manually."
-            statusIsError = true
+        startupMigrationGeneration &+= 1
+        let request = StartupMigrationRequest(
+            settingsURL: settingsURL,
+            generation: startupMigrationGeneration,
+            repositoryIdentity: providerRepositoryIdentity
+        )
+
+        if startupMigrationWorker != nil {
+            if startupMigrationRequest?.settingsURL == settingsURL {
+                // Re-entry for the same settings source can share the
+                // non-cancellable worker; the latest generation owns its UI
+                // projection when that worker eventually returns.
+                startupMigrationRequest = request
+                if startupMigrationPendingRequest != nil {
+                    // A re-entry for the current source supersedes a queued
+                    // different source; keep only the latest request.
+                    startupMigrationPendingRequest = nil
+                }
+            } else {
+                // Keep only the latest different source. It starts after the
+                // current worker has actually returned, so blockers cannot
+                // accumulate behind an un-cancellable Security call.
+                startupMigrationPendingRequest = request
+            }
+            return
+        }
+        startStartupMigration(request)
+    }
+
+    private func startStartupMigration(_ request: StartupMigrationRequest) {
+        startupMigrationRequest = request
+        let repository = UncheckedSendable(value: repository)
+        let worker: Task<Bool, Never> = Task.detached(priority: .utility) {
+            do {
+                _ = try repository.value.migrateLegacyIfNeeded(
+                    settingsURL: request.settingsURL
+                )
+                return true
+            } catch {
+                return false
+            }
+        }
+        startupMigrationWorker = worker
+        startupMigrationTask = Task { @MainActor [weak self, worker] in
+            let succeeded = await worker.value
+            guard let self else { return }
+            self.startupMigrationWorker = nil
+            self.startupMigrationTask = nil
+
+            if let pending = self.startupMigrationPendingRequest {
+                self.startupMigrationPendingRequest = nil
+                self.startStartupMigration(pending)
+                return
+            }
+
+            guard let current = self.startupMigrationRequest,
+                  current.settingsURL == request.settingsURL,
+                  current.repositoryIdentity == self.providerRepositoryIdentity,
+                  self.startupMigrationGeneration == current.generation else {
+                return
+            }
+            guard succeeded else {
+                self.status = "Legacy provider settings could not be migrated. Configure the AI provider manually."
+                self.statusIsError = true
+                return
+            }
+            self.reload(loadAPIKeyStatusAsynchronously: true)
         }
     }
 
@@ -387,44 +472,81 @@ final class AIProviderSettingsModel: ObservableObject {
     private func updateAPIKeyStatusAsynchronously(after successfulProfileStatus: String) {
         invalidateAPIKeyStatusRead()
         apiKeyStatusGeneration &+= 1
-        let generation = apiKeyStatusGeneration
-        let kind = selectedProviderKind
-        let repository = UncheckedSendable(value: repository)
+        let request = APIKeyStatusRequest(
+            generation: apiKeyStatusGeneration,
+            kind: selectedProviderKind,
+            successfulProfileStatus: successfulProfileStatus,
+            repositoryIdentity: providerRepositoryIdentity
+        )
         apiKeyStatus = .unavailable
         status = successfulProfileStatus + "; checking API key status"
         statusIsError = false
-        apiKeyStatusTask = Task { @MainActor [weak self, repository] in
-            let result: Result<Bool, Error> = await Task.detached(priority: .utility) {
-                do {
-                    return .success(try repository.value.hasAPIKey(for: kind))
-                } catch {
-                    return .failure(error)
-                }
-            }.value
-            guard let self,
-                  !Task.isCancelled,
-                  self.apiKeyStatusGeneration == generation,
-                  self.selectedProviderKind == kind else {
+
+        if apiKeyStatusWorker != nil {
+            apiKeyStatusPendingRequest = request
+            return
+        }
+        startAPIKeyStatusRead(request)
+    }
+
+    private func startAPIKeyStatusRead(_ request: APIKeyStatusRequest) {
+        let repository = UncheckedSendable(value: repository)
+        let worker: Task<Result<Bool, Error>, Never> = Task.detached(priority: .utility) {
+            do {
+                return .success(try repository.value.hasAPIKey(for: request.kind))
+            } catch {
+                return .failure(error)
+            }
+        }
+        apiKeyStatusWorker = worker
+        apiKeyStatusTask = Task { @MainActor [weak self, worker] in
+            let result = await worker.value
+            guard let self else { return }
+            self.apiKeyStatusWorker = nil
+            self.apiKeyStatusTask = nil
+
+            if let pending = self.apiKeyStatusPendingRequest {
+                self.apiKeyStatusPendingRequest = nil
+                self.startAPIKeyStatusRead(pending)
                 return
             }
-            self.apiKeyStatusTask = nil
-            switch result {
-            case .success(let hasAPIKey):
-                self.apiKeyStatus = hasAPIKey ? .present : .absent
-                self.status = successfulProfileStatus
-                self.statusIsError = false
-            case .failure:
-                self.apiKeyStatus = .unavailable
-                self.status = successfulProfileStatus + "; API key status unavailable"
-                self.statusIsError = true
+
+            guard !Task.isCancelled,
+                  self.apiKeyStatusGeneration == request.generation,
+                  self.selectedProviderKind == request.kind,
+                  self.providerRepositoryIdentity == request.repositoryIdentity else {
+                return
             }
+            self.applyAPIKeyStatus(result, request: request)
+        }
+    }
+
+    private func applyAPIKeyStatus(
+        _ result: Result<Bool, Error>,
+        request: APIKeyStatusRequest
+    ) {
+        switch result {
+        case .success(let hasAPIKey):
+            apiKeyStatus = hasAPIKey ? .present : .absent
+            status = request.successfulProfileStatus
+            statusIsError = false
+        case .failure:
+            apiKeyStatus = .unavailable
+            status = request.successfulProfileStatus + "; API key status unavailable"
+            statusIsError = true
         }
     }
 
     private func invalidateAPIKeyStatusRead() {
         apiKeyStatusGeneration &+= 1
-        apiKeyStatusTask?.cancel()
-        apiKeyStatusTask = nil
+        apiKeyStatusPendingRequest = nil
+        // A Task.detached Security call cannot be cancelled safely. Keep its
+        // handle and completion coordinator until it returns; only the
+        // generation fence above invalidates its UI result.
+        if apiKeyStatusWorker == nil {
+            apiKeyStatusTask?.cancel()
+            apiKeyStatusTask = nil
+        }
     }
 
     private func beginConnectionTest() -> UInt64 {

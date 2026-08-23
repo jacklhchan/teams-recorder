@@ -642,7 +642,7 @@ final class AIProviderSettingsModelTests: XCTestCase {
         XCTAssertEqual(requestCount, 1)
     }
 
-    func testStartupMigrationFailureIsRedactedAndLeavesManualSetupUsable() {
+    func testStartupMigrationFailureIsRedactedAndLeavesManualSetupUsable() async {
         let repository = RecordingProviderRepository(
             migrationError: NSError(domain: "legacy-secret", code: 1)
         )
@@ -654,6 +654,11 @@ final class AIProviderSettingsModelTests: XCTestCase {
 
         model.performStartupMigration(
             settingsURL: URL(fileURLWithPath: "/tmp/settings.json")
+        )
+
+        await waitForStatus(
+            "Legacy provider settings could not be migrated. Configure the AI provider manually.",
+            in: model
         )
 
         XCTAssertTrue(model.statusIsError)
@@ -691,6 +696,47 @@ final class AIProviderSettingsModelTests: XCTestCase {
         }
 
         let completedBeforeReadReturned = ThreadSafeFlag()
+
+        await startup.value
+        await Task.detached {
+            secureStore.waitForReadStart()
+        }.value
+        XCTAssertEqual(model.apiKeyStatus, .unavailable)
+        try await Task.sleep(nanoseconds: 250_000_000)
+        completedBeforeReadReturned.set(finished.value)
+        secureStore.releaseRead()
+        XCTAssertTrue(completedBeforeReadReturned.value)
+        XCTAssertEqual(model.baseURLText, profile.baseURL.absoluteString)
+    }
+
+    func testStartupMigrationReturnsBeforeBlockingLegacyCredentialReadCompletes() async throws {
+        let suiteName = "AIProviderStartupLegacyTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let settingsURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("recorder-legacy-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: settingsURL) }
+        try Data(
+            """
+            {
+              "server": {"host": "127.0.0.1", "port": 8765},
+              "auth": {}
+            }
+            """.utf8
+        ).write(to: settingsURL)
+
+        let secureStore = BlockingStartupSecureValueStore(value: nil)
+        let repository = OpenAICompatibleProviderRepository(
+            profiles: OpenAICompatibleProviderProfileStore(defaults: defaults),
+            secureStore: secureStore
+        )
+        let model = AIProviderSettingsModel(
+            repository: repository,
+            client: StubProviderClient(),
+            loadImmediately: false
+        )
+        let finished = ThreadSafeFlag()
+        let completedBeforeReadReturned = ThreadSafeFlag()
         let observerFinished = DispatchSemaphore(value: 0)
         DispatchQueue.global(qos: .utility).async {
             secureStore.waitForReadStart()
@@ -700,15 +746,66 @@ final class AIProviderSettingsModelTests: XCTestCase {
             observerFinished.signal()
         }
 
+        let startup = Task { @MainActor in
+            model.performStartupMigration(settingsURL: settingsURL)
+            finished.setTrue()
+        }
+
         await startup.value
-        XCTAssertEqual(model.apiKeyStatus, .unavailable)
         XCTAssertEqual(
             observerFinished.wait(timeout: .now() + 1),
             .success
         )
-
         XCTAssertTrue(completedBeforeReadReturned.value)
-        XCTAssertEqual(model.baseURLText, profile.baseURL.absoluteString)
+
+        await waitForProfileProjection(
+            baseURL: "http://127.0.0.1:8765/v1",
+            in: model
+        )
+        XCTAssertEqual(model.asrModel, "mlx-community--Qwen3-ASR-1.7B-4bit")
+        XCTAssertEqual(model.llmModel, "legacy-unconfigured-llm")
+        XCTAssertEqual(model.language, "yue")
+        XCTAssertTrue(model.hasSavedProfile)
+    }
+
+    func testStartupMigrationReentryDoesNotStartSecondBlockingStatusWorker() async throws {
+        let suiteName = "AIProviderStartupReentryTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let profile = try makeProfile()
+        let profiles = OpenAICompatibleProviderProfileStore(defaults: defaults)
+        try profiles.save(profile)
+        let secureStore = BlockingStartupSecureValueStore(value: Data("saved-key".utf8))
+        let repository = OpenAICompatibleProviderRepository(
+            profiles: profiles,
+            secureStore: secureStore
+        )
+        let model = AIProviderSettingsModel(
+            repository: repository,
+            client: StubProviderClient(),
+            loadImmediately: false
+        )
+        let settingsURL = URL(fileURLWithPath: "/tmp/no-legacy-settings.json")
+        let firstStartup = Task { @MainActor in
+            model.performStartupMigration(settingsURL: settingsURL)
+        }
+        await Task.detached {
+            secureStore.waitForReadStart()
+        }.value
+
+        let secondStartup = Task { @MainActor in
+            model.performStartupMigration(settingsURL: settingsURL)
+        }
+        await secondStartup.value
+
+        XCTAssertEqual(secureStore.readCount, 1)
+        secureStore.releaseRead()
+        await Task.detached {
+            secureStore.waitForReadFinished()
+        }.value
+        await firstStartup.value
+        await waitForReadCount(2, in: secureStore)
+        await Task.yield()
     }
 
     func testStaleStartupAPIKeyStatusReadCannotOverwriteNewerResult() async throws {
@@ -747,17 +844,94 @@ final class AIProviderSettingsModelTests: XCTestCase {
             )
         }
         await secondStartup.value
+        XCTAssertEqual(secureStore.reads, 1)
+        secureStore.releaseFirstRead()
+        await firstStartup.value
         await Task.detached {
             secureStore.waitForSecondReadStart()
         }.value
-
+        XCTAssertEqual(secureStore.reads, 2)
         await waitForStatus("Provider settings loaded", in: model)
-        secureStore.releaseFirstRead()
-        await firstStartup.value
         await Task.yield()
 
         XCTAssertEqual(model.apiKeyStatus, .absent)
         XCTAssertFalse(model.hasStoredAPIKey)
+    }
+
+    func testRemovedAPIKeyCannotBeReplacedByLateBlockingStatusResult() async throws {
+        let suiteName = "AIProviderRemoveKeyLateStatusTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let profiles = OpenAICompatibleProviderProfileStore(defaults: defaults)
+        try profiles.save(makeProfile())
+        let secureStore = BlockingStartupSecureValueStore(value: Data("old-key".utf8))
+        let repository = OpenAICompatibleProviderRepository(
+            profiles: profiles,
+            secureStore: secureStore
+        )
+        let model = AIProviderSettingsModel(
+            repository: repository,
+            client: StubProviderClient(),
+            loadImmediately: false
+        )
+        let startup = Task { @MainActor in
+            model.performStartupMigration(
+                settingsURL: URL(fileURLWithPath: "/tmp/no-legacy-settings.json")
+            )
+        }
+        await Task.detached { secureStore.waitForReadStart() }.value
+
+        model.removeAPIKey()
+        XCTAssertEqual(model.apiKeyStatus, .absent)
+        XCTAssertEqual(model.status, "API key removed")
+        XCTAssertFalse(model.statusIsError)
+
+        secureStore.releaseRead()
+        await Task.detached { secureStore.waitForReadFinished() }.value
+        await startup.value
+        await Task.yield()
+
+        XCTAssertEqual(model.apiKeyStatus, .absent)
+        XCTAssertEqual(model.status, "API key removed")
+        XCTAssertFalse(model.statusIsError)
+    }
+
+    func testPrivacyModeCannotBeReplacedByLateBlockingStatusError() async throws {
+        let suiteName = "AIProviderPrivacyLateStatusTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let profiles = OpenAICompatibleProviderProfileStore(defaults: defaults)
+        try profiles.save(makeProfile())
+        let secureStore = BlockingStartupSecureValueStore(
+            result: .failure(TestError.failed)
+        )
+        let repository = OpenAICompatibleProviderRepository(
+            profiles: profiles,
+            secureStore: secureStore
+        )
+        let model = AIProviderSettingsModel(
+            repository: repository,
+            client: StubProviderClient(),
+            loadImmediately: false
+        )
+        let startup = Task { @MainActor in
+            model.performStartupMigration(
+                settingsURL: URL(fileURLWithPath: "/tmp/no-legacy-settings.json")
+            )
+        }
+        await Task.detached { secureStore.waitForReadStart() }.value
+
+        model.cancelForPrivacyMode()
+        XCTAssertEqual(model.status, PrivacyModePolicy.localOnlyMessage)
+        XCTAssertFalse(model.statusIsError)
+
+        secureStore.releaseRead()
+        await Task.detached { secureStore.waitForReadFinished() }.value
+        await startup.value
+        await Task.yield()
+
+        XCTAssertEqual(model.status, PrivacyModePolicy.localOnlyMessage)
+        XCTAssertFalse(model.statusIsError)
     }
 
     func testBlockedOldConnectionCannotOverwriteStatusAfterSavingDifferentSettings() async {
@@ -997,6 +1171,28 @@ final class AIProviderSettingsModelTests: XCTestCase {
         XCTFail("Timed out waiting for status \(expected)")
     }
 
+    private func waitForProfileProjection(
+        baseURL: String,
+        in model: AIProviderSettingsModel
+    ) async {
+        for _ in 0..<200 {
+            if model.baseURLText == baseURL { return }
+            await Task.yield()
+        }
+        XCTFail("Timed out waiting for profile projection")
+    }
+
+    private func waitForReadCount(
+        _ expected: Int,
+        in secureStore: BlockingStartupSecureValueStore
+    ) async {
+        for _ in 0..<200 {
+            if secureStore.readCount >= expected { return }
+            await Task.yield()
+        }
+        XCTFail("Timed out waiting for \(expected) secure-store reads")
+    }
+
 }
 
 private final class ThreadSafeFlag: @unchecked Sendable {
@@ -1017,18 +1213,32 @@ private final class ThreadSafeFlag: @unchecked Sendable {
 }
 
 private final class BlockingStartupSecureValueStore: SecureValueStoring, @unchecked Sendable {
-    private let valueToReturn: Data?
+    private let resultToReturn: Result<Data?, Error>
+    private let lock = NSLock()
+    private var loads = 0
     private let readStarted = DispatchSemaphore(value: 0)
+    private let readFinished = DispatchSemaphore(value: 0)
     private let release = DispatchSemaphore(value: 0)
 
     init(value: Data?) {
-        valueToReturn = value
+        resultToReturn = .success(value)
+    }
+
+    init(result: Result<Data?, Error>) {
+        resultToReturn = result
     }
 
     func load(service: String, account: String) throws -> Data? {
-        readStarted.signal()
-        release.wait()
-        return valueToReturn
+        let ordinal = lock.withLock {
+            loads += 1
+            return loads
+        }
+        if ordinal == 1 {
+            readStarted.signal()
+            release.wait()
+        }
+        readFinished.signal()
+        return try resultToReturn.get()
     }
 
     func save(_ data: Data, service: String, account: String) throws {}
@@ -1042,6 +1252,14 @@ private final class BlockingStartupSecureValueStore: SecureValueStoring, @unchec
     func releaseRead() {
         release.signal()
     }
+
+    func waitForReadFinished() {
+        readFinished.wait()
+    }
+
+    var readCount: Int {
+        lock.withLock { loads }
+    }
 }
 
 private final class SequencedStartupSecureValueStore: SecureValueStoring, @unchecked Sendable {
@@ -1051,6 +1269,7 @@ private final class SequencedStartupSecureValueStore: SecureValueStoring, @unche
     private var readCount = 0
     private let firstReadStarted = DispatchSemaphore(value: 0)
     private let secondReadStarted = DispatchSemaphore(value: 0)
+    private let firstReadFinished = DispatchSemaphore(value: 0)
     private let releaseFirst = DispatchSemaphore(value: 0)
 
     init(firstValue: Data?, secondValue: Data?) {
@@ -1066,6 +1285,7 @@ private final class SequencedStartupSecureValueStore: SecureValueStoring, @unche
         if ordinal == 1 {
             firstReadStarted.signal()
             releaseFirst.wait()
+            firstReadFinished.signal()
             return firstValue
         }
         secondReadStarted.signal()
@@ -1086,6 +1306,14 @@ private final class SequencedStartupSecureValueStore: SecureValueStoring, @unche
 
     func releaseFirstRead() {
         releaseFirst.signal()
+    }
+
+    func waitForFirstReadFinished() {
+        firstReadFinished.wait()
+    }
+
+    var reads: Int {
+        lock.withLock { readCount }
     }
 }
 

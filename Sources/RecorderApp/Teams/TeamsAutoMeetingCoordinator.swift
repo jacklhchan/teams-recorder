@@ -170,9 +170,14 @@ final class TeamsAutoMeetingCoordinator {
 
     @discardableResult
     func rearmCurrentMeeting() -> Bool {
-        guard isEnabled,
-              isInMeeting,
-              state == .suppressedUntilMeetingEnd else {
+        let canRearm: Bool
+        switch state {
+        case .suppressedUntilMeetingEnd, .startBlocked:
+            canRearm = true
+        default:
+            canRearm = false
+        }
+        guard isEnabled, isInMeeting, canRearm else {
             return false
         }
         beginTimer(.start, seconds: startCountdownSeconds)

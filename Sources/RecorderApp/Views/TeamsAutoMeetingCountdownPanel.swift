@@ -89,7 +89,7 @@ struct TeamsAutoMeetingPresentation: Equatable {
                 detail: message,
                 systemImage: "exclamationmark.triangle.fill",
                 showsCancel: false,
-                showsRearmNow: false
+                showsRearmNow: true
             )
         case .startFailed(let message):
             .init(

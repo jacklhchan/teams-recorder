@@ -181,6 +181,86 @@ final class AppModelTeamsAutoMeetingTests: XCTestCase {
         await waitUntil { !fixture.engine.isRecording }
     }
 
+    func testAutomaticPreflightReadyStartsOnce() async {
+        let fixture = makeRecordingFixture()
+
+        await startAutomaticRecording(fixture)
+        emitMeeting(true, in: fixture)
+        await settle()
+
+        XCTAssertEqual(fixture.source.startCount, 1)
+        XCTAssertEqual(fixture.model.recordingOwnership, .teamsAutomatic)
+
+        fixture.model.startOrStop()
+        await waitUntil { !fixture.engine.isRecording }
+    }
+
+    func testAutomaticPreflightWarningStartsWithoutConfirmation() async {
+        let fixture = makeRecordingFixture()
+
+        await startAutomaticRecording(fixture)
+
+        XCTAssertEqual(fixture.permissionRequestCount.value, 0)
+        XCTAssertEqual(fixture.source.startCount, 1)
+        XCTAssertFalse(fixture.model.activeRecordingReadinessWarnings.isEmpty)
+        XCTAssertTrue(
+            fixture.model.activeRecordingReadinessWarnings.allSatisfy {
+                $0.severity == .warning
+            }
+        )
+
+        fixture.model.startOrStop()
+        await waitUntil { !fixture.engine.isRecording }
+    }
+
+    func testAutomaticPreflightCriticalStorageBlocksWithoutRetryLoop() async {
+        let provider = AutoMeetingStorageProvider(results: [
+            .value((Int64(256) * 1_024 * 1_024) - 1),
+            .value(Int64(6) * 1_024 * 1_024 * 1_024)
+        ])
+        let fixture = makeRecordingFixture(storageProvider: provider)
+        fixture.model.setTeamsAutoMeetingEnabled(true)
+        emitMeeting(true, in: fixture)
+        await fire(fixture.ticker, count: 5)
+        await waitUntil {
+            !fixture.model.isRecordingPreflightWorking
+                && !fixture.model.isCaptureLifecycleWorking
+        }
+        emitMeeting(true, in: fixture)
+        await settle()
+
+        XCTAssertEqual(
+            fixture.model.teamsAutoMeetingState,
+            .startBlocked("Recording cannot start: less than 256 MB available.")
+        )
+        XCTAssertEqual(fixture.source.startCount, 0)
+        XCTAssertEqual(fixture.permissionRequestCount.value, 0)
+    }
+
+    func testAutomaticPreflightMeetingEndCancelsLateCompletion() async {
+        let provider = AutoMeetingStorageProvider(results: [
+            .blocked(Int64(6) * 1_024 * 1_024 * 1_024)
+        ])
+        let fixture = makeRecordingFixture(storageProvider: provider)
+        fixture.model.setTeamsAutoMeetingEnabled(true)
+        emitMeeting(true, in: fixture)
+        await fire(fixture.ticker, count: 5)
+        await provider.waitForBlockedRequest()
+
+        emitMeeting(false, in: fixture)
+        provider.resumeBlockedRequest()
+        await waitUntil {
+            !fixture.model.isRecordingPreflightWorking
+                && !fixture.model.isCaptureLifecycleWorking
+        }
+
+        XCTAssertEqual(fixture.model.teamsAutoMeetingState, .waitingForMeeting)
+        XCTAssertFalse(fixture.engine.isRecording)
+        XCTAssertNil(fixture.model.recordingOwnership)
+        XCTAssertEqual(fixture.source.startCount, 0)
+        XCTAssertEqual(fixture.writer.closeCount, 0)
+    }
+
     func testAutomaticRecordingPersistsTeamsAutomaticSourceMetadata() async throws {
         let fixture = makeRecordingFixture()
 
@@ -802,6 +882,11 @@ final class AppModelTeamsAutoMeetingTests: XCTestCase {
         let appPaths = AppPaths(
             homeDirectory: storageRoot,
             applicationSupportRoot: storageRoot
+        )
+        try! FileManager.default.createDirectory(
+            at: appPaths.pendingRecordingsDirectory,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
         )
         let destinationStore = AutoMeetingDestinationStore(url: fixtureOutputFolder)
         let publication = AutoMeetingPublicationCoordinator()

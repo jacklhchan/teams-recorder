@@ -707,10 +707,7 @@ final class AppModel: ObservableObject {
             guard let self else { return }
             switch command {
             case .startRecording:
-                self.beginRecording(
-                    ownership: .teamsAutomatic,
-                    requestPermissions: false
-                )
+                self.beginAutomaticRecordingPreflight()
             case .cancelAutomaticStart:
                 self.cancelPendingAutomaticRecordingStart()
             case .stopRecording:
@@ -1456,6 +1453,58 @@ final class AppModel: ObservableObject {
         beginManualRecordingPreflight()
     }
 
+    private func beginAutomaticRecordingPreflight() {
+        guard !isShutDown else { return }
+        invalidateRecordingPreflight()
+        activeRecordingReadinessWarnings = []
+        recordingPreflightGeneration &+= 1
+        let generation = recordingPreflightGeneration
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            async let pendingResolution = self.recordingPreflightCoordinator.evaluate(
+                kind: .teamsAutomatic
+            ) { [self] request in
+                return await self.loadRecordingReadinessSnapshot(
+                    kind: request.kind
+                )
+            }
+            await Task.yield()
+            guard !Task.isCancelled,
+                  generation == self.recordingPreflightGeneration else {
+                return
+            }
+            self.recordingPreflightState = self.recordingPreflightCoordinator.state
+            let resolution = await pendingResolution
+            guard !Task.isCancelled,
+                  generation == self.recordingPreflightGeneration else {
+                return
+            }
+            self.recordingPreflightState = self.recordingPreflightCoordinator.state
+            switch resolution {
+            case .ready:
+                self.startPreflightApprovedRecording(
+                    ownership: .teamsAutomatic,
+                    warnings: []
+                )
+            case let .warning(_, issues):
+                self.startPreflightApprovedRecording(
+                    ownership: .teamsAutomatic,
+                    warnings: issues
+                )
+            case let .blocked(_, issues):
+                let message = self.preflightBlockedStatusMessage(for: issues)
+                self.statusMessage = message
+                self.teamsAutoMeetingCoordinator.automaticStartBlocked(message)
+            case .stale:
+                break
+            }
+            if generation == self.recordingPreflightGeneration {
+                self.recordingPreflightTask = nil
+            }
+        }
+        recordingPreflightTask = task
+    }
+
     private func beginManualRecordingPreflight() {
         guard !isShutDown else { return }
         invalidateRecordingPreflight()
@@ -1546,7 +1595,9 @@ final class AppModel: ObservableObject {
         activeRecordingReadinessWarnings = warnings.filter {
             $0.severity == .warning
         }
-        teamsAutoMeetingCoordinator.manualRecordingStarted()
+        if ownership == .manual {
+            teamsAutoMeetingCoordinator.manualRecordingStarted()
+        }
         beginRecording(ownership: ownership, requestPermissions: false)
     }
 
@@ -1837,6 +1888,7 @@ final class AppModel: ObservableObject {
     }
 
     private func cancelPendingAutomaticRecordingStart() {
+        invalidateRecordingPreflight()
         guard let attempt = pendingRecordingAttempt,
               attempt.ownership == .teamsAutomatic else { return }
         pendingRecordingAttempt = nil

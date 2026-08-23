@@ -119,7 +119,7 @@ final class TeamsAutoMeetingPresentationTests: XCTestCase {
                 state: .suppressedUntilMeetingEnd
             ).showsRearmNow
         )
-        XCTAssertFalse(
+        XCTAssertTrue(
             TeamsAutoMeetingPresentation.make(
                 state: .startBlocked("Microphone permission is required.")
             ).showsRearmNow
@@ -132,6 +132,19 @@ final class TeamsAutoMeetingPresentationTests: XCTestCase {
         XCTAssertFalse(
             TeamsAutoMeetingPresentation.make(
                 state: .waitingForMeeting
+            ).showsRearmNow
+        )
+    }
+
+    func testStartBlockedShowsRearmButStartFailedDoesNot() {
+        XCTAssertTrue(
+            TeamsAutoMeetingPresentation.make(
+                state: .startBlocked("Storage is critically low.")
+            ).showsRearmNow
+        )
+        XCTAssertFalse(
+            TeamsAutoMeetingPresentation.make(
+                state: .startFailed("Writer failed")
             ).showsRearmNow
         )
     }
@@ -207,7 +220,7 @@ final class TeamsAutoMeetingPresentationTests: XCTestCase {
                 "Microphone permission is required.",
                 "exclamationmark.triangle.fill",
                 false,
-                false
+                true
             ),
             (
                 .startFailed("Microphone unavailable"),

@@ -8,7 +8,7 @@ final class CaptureStatusTests: XCTestCase {
             permission: .denied,
             selection: .init(mode: .allSystemAudio),
             resolvedSelection: .allSystemAudio,
-            microphoneAvailable: true
+            microphonePermissionGranted: true
         )
 
         XCTAssertEqual(
@@ -26,7 +26,7 @@ final class CaptureStatusTests: XCTestCase {
             permission: .granted,
             selection: selection,
             resolvedSelection: .disconnected("com.microsoft.teams2"),
-            microphoneAvailable: true
+            microphonePermissionGranted: true
         )
 
         XCTAssertEqual(state, .reconnectRequired)
@@ -40,21 +40,33 @@ final class CaptureStatusTests: XCTestCase {
                 permission: .granted,
                 selection: .init(mode: .selectedApplication),
                 resolvedSelection: .disconnected(""),
-                microphoneAvailable: true
+                microphonePermissionGranted: true
             ),
             .blocked("Choose an application to capture.")
         )
     }
 
-    func testMissingMicrophoneBlocksStart() {
+    func testMissingMicrophoneSelectionDoesNotBlockWhenPermissionIsGranted() {
         XCTAssertEqual(
             CaptureReadiness.evaluate(
                 permission: .granted,
                 selection: .init(mode: .allSystemAudio),
                 resolvedSelection: .allSystemAudio,
-                microphoneAvailable: false
+                microphonePermissionGranted: true
             ),
-            .blocked("Microphone permission and an available microphone are required.")
+            .ready
+        )
+    }
+
+    func testMissingMicrophonePermissionStillBlocksStart() {
+        XCTAssertEqual(
+            CaptureReadiness.evaluate(
+                permission: .granted,
+                selection: .init(mode: .allSystemAudio),
+                resolvedSelection: .allSystemAudio,
+                microphonePermissionGranted: false
+            ),
+            .blocked("Microphone permission is required.")
         )
     }
 
@@ -240,7 +252,7 @@ final class CaptureStatusTests: XCTestCase {
                 permission: .granted,
                 selection: selection,
                 resolvedSelection: recovered,
-                microphoneAvailable: true
+                microphonePermissionGranted: true
             ),
             .ready
         )

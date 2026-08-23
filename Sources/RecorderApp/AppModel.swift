@@ -96,6 +96,8 @@ final class AppModel: ObservableObject {
     @Published private(set) var isScreenCaptureAllowedByStorage = true
     @Published private(set) var screenCaptureStorageRestrictionReason: String?
     @Published private(set) var storageWarningMessage: String?
+    @Published private(set) var recordingPreflightState: RecordingPreflightState = .idle
+    @Published private(set) var activeRecordingReadinessWarnings: [RecordingReadinessIssue] = []
     @Published private(set) var isTeamsScreenCaptureRequested = false
     @Published private(set) var teamsManualWindowIdentity: TeamsWindowIdentity?
     @Published private(set) var teamsScreenCaptureCandidates: [TeamsWindowDescriptor] = []
@@ -127,6 +129,13 @@ final class AppModel: ObservableObject {
 
     var isCaptureLifecycleWorking: Bool {
         recordingSessionCoordinator.isWorking
+    }
+
+    var isRecordingPreflightWorking: Bool {
+        if case .checking = recordingPreflightState {
+            return true
+        }
+        return recordingPreflightTask != nil
     }
 
     var pendingRecordingsFolderURL: URL {
@@ -248,6 +257,9 @@ final class AppModel: ObservableObject {
     private var inputMuteHandlingInstalled = false
     private var storageMonitorTask: Task<Void, Never>?
     private var storageMonitorGeneration: UInt64 = 0
+    private let recordingPreflightCoordinator = RecordingPreflightCoordinator()
+    private var recordingPreflightTask: Task<Void, Never>?
+    private var recordingPreflightGeneration: UInt64 = 0
     private var testRecordingStopTask: Task<Void, Never>?
     private var teamsScreenRefreshTask: Task<Void, Never>?
     private var teamsScreenRefreshGeneration: UInt64 = 0
@@ -847,6 +859,7 @@ final class AppModel: ObservableObject {
 
     deinit {
         storageMonitorTask?.cancel()
+        recordingPreflightTask?.cancel()
         testRecordingStopTask?.cancel()
         teamsScreenRefreshTask?.cancel()
         inputMuteController.uninstall()
@@ -974,6 +987,8 @@ final class AppModel: ObservableObject {
     func shutdown() {
         guard !isShutDown else { return }
         isShutDown = true
+        invalidateRecordingPreflight()
+        activeRecordingReadinessWarnings = []
         invalidateTeamsScreenRefresh()
         teamsApplicationLifecycleCancellables.removeAll()
         recordingPublicationCoordinator.shutdown()
@@ -985,6 +1000,7 @@ final class AppModel: ObservableObject {
     }
 
     func refreshDevices() {
+        let previousSelectedMicrophoneUID = selectedMicDevice?.uid
         devices = inputDevices()
         virtualMicInstallationState = virtualMicStateProvider()
         if let selectedMicrophoneUID {
@@ -992,6 +1008,9 @@ final class AppModel: ObservableObject {
         } else if selectedMicDevice == nil {
             let defaultID = defaultInputDeviceID()
             selectedMicDevice = devices.first { $0.id == defaultID }
+        }
+        if previousSelectedMicrophoneUID != selectedMicDevice?.uid {
+            invalidateRecordingPreflight()
         }
     }
 
@@ -1008,12 +1027,16 @@ final class AppModel: ObservableObject {
                 let applications = try await recorder.refreshCaptureApplications()
                 guard recordingSessionCoordinator.accepts(token) else { return }
                 let previousTeamsProcessID = selectedTeamsApplication?.processID
+                let previousResolvedSelection = resolvedCaptureSelection
                 availableCaptureApplications = applications
                 resolvedCaptureSelection = CaptureConnectionProjection.resolveAfterRefresh(
                     selection: captureSelection,
                     applications: applications,
                     connectionState: captureConnectionState
                 )
+                if previousResolvedSelection != resolvedCaptureSelection {
+                    invalidateRecordingPreflight()
+                }
                 if previousTeamsProcessID != selectedTeamsApplication?.processID {
                     handleTeamsScreenSourceChange()
                 }
@@ -1029,6 +1052,7 @@ final class AppModel: ObservableObject {
 
     func selectCaptureMode(_ mode: CaptureMode) {
         guard sourceControlsEnabled else { return }
+        invalidateRecordingPreflight()
         captureSelection.mode = mode
         captureConnectionState = .connected
         resolvedCaptureSelection = CaptureSelectionResolver.resolve(
@@ -1042,6 +1066,7 @@ final class AppModel: ObservableObject {
 
     func selectCaptureApplication(bundleIdentifier: String) {
         guard sourceControlsEnabled else { return }
+        invalidateRecordingPreflight()
         captureSelection.selectedBundleIdentifier = bundleIdentifier
         captureConnectionState = .connected
         resolvedCaptureSelection = CaptureSelectionResolver.resolve(
@@ -1089,6 +1114,7 @@ final class AppModel: ObservableObject {
             return
         }
         guard sourceControlsEnabled else { return }
+        invalidateRecordingPreflight()
         selectedMicDevice = device
         selectedMicrophoneUID = device?.uid
         capturePersistence.saveMicrophoneUID(selectedMicrophoneUID)
@@ -1111,7 +1137,7 @@ final class AppModel: ObservableObject {
             permission: systemAudioPermission,
             selection: captureSelection,
             resolvedSelection: resolvedCaptureSelection,
-            microphoneAvailable: microphonePermission == .granted && selectedMicDevice != nil
+            microphonePermissionGranted: microphonePermission == .granted
         )
     }
 
@@ -1426,9 +1452,173 @@ final class AppModel: ObservableObject {
         if takeOverPendingAutomaticRecordingStart() {
             return
         }
+        beginManualRecordingPreflight()
+    }
 
+    private func beginManualRecordingPreflight() {
+        guard !isShutDown else { return }
+        invalidateRecordingPreflight()
+        activeRecordingReadinessWarnings = []
+        recordingPreflightGeneration &+= 1
+        let generation = recordingPreflightGeneration
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.requestPermissionsFromExplicitAction()
+            guard !Task.isCancelled,
+                  generation == self.recordingPreflightGeneration else {
+                return
+            }
+
+            async let pendingResolution = self.recordingPreflightCoordinator.evaluate(
+                kind: .manual
+            ) { [self] request in
+                await self.loadRecordingReadinessSnapshot(
+                    kind: request.kind
+                )
+            }
+            await Task.yield()
+            guard !Task.isCancelled,
+                  generation == self.recordingPreflightGeneration else {
+                return
+            }
+            self.recordingPreflightState = self.recordingPreflightCoordinator.state
+            let resolution = await pendingResolution
+            guard !Task.isCancelled,
+                  generation == self.recordingPreflightGeneration else {
+                return
+            }
+            self.recordingPreflightState = self.recordingPreflightCoordinator.state
+            switch resolution {
+            case .ready:
+                self.startPreflightApprovedRecording(
+                    ownership: .manual,
+                    warnings: []
+                )
+            case let .warning(_, issues):
+                self.statusMessage = issues.first?.message
+                    ?? "Review recording readiness warnings."
+            case let .blocked(_, issues):
+                self.statusMessage = self.preflightBlockedStatusMessage(
+                    for: issues
+                )
+            case .stale:
+                break
+            }
+            if generation == self.recordingPreflightGeneration {
+                self.recordingPreflightTask = nil
+            }
+        }
+        recordingPreflightTask = task
+    }
+
+    func confirmRecordingPreflight(requestID: UUID) {
+        guard case let .warning(request, issues) = recordingPreflightState,
+              request.id == requestID,
+              recordingPreflightCoordinator.acceptWarning(requestID: requestID) != nil else {
+            return
+        }
+        activeRecordingReadinessWarnings = issues.filter {
+            $0.severity == .warning
+        }
+        recordingPreflightState = recordingPreflightCoordinator.state
+        startPreflightApprovedRecording(
+            ownership: .manual,
+            warnings: activeRecordingReadinessWarnings
+        )
+    }
+
+    func cancelRecordingPreflight(requestID: UUID) {
+        guard recordingPreflightCoordinator.cancel(requestID: requestID) else {
+            return
+        }
+        recordingPreflightGeneration &+= 1
+        recordingPreflightTask?.cancel()
+        recordingPreflightTask = nil
+        recordingPreflightState = .idle
+        activeRecordingReadinessWarnings = []
+    }
+
+    private func startPreflightApprovedRecording(
+        ownership: RecordingOwnership,
+        warnings: [RecordingReadinessIssue]
+    ) {
+        activeRecordingReadinessWarnings = warnings.filter {
+            $0.severity == .warning
+        }
         teamsAutoMeetingCoordinator.manualRecordingStarted()
-        beginRecording(ownership: .manual, requestPermissions: true)
+        beginRecording(ownership: ownership, requestPermissions: false)
+    }
+
+    private func loadRecordingReadinessSnapshot(
+        kind: RecordingPreflightKind
+    ) async -> RecordingReadinessSnapshot {
+        let storage: RecordingStorageObservation
+        do {
+            try pendingRecordingStore.validatePreparedRootForPreflight()
+            switch await storageCapacityCheck(for: pendingRecordingStore.root) {
+            case let .decision(decision):
+                storage = .decision(decision)
+            case .unavailable:
+                storage = .capacityUnavailable
+            }
+        } catch {
+            storage = .localAdmissionUnavailable
+        }
+        return makeRecordingReadinessSnapshot(
+            kind: kind,
+            storage: storage
+        )
+    }
+
+    private func makeRecordingReadinessSnapshot(
+        kind: RecordingPreflightKind,
+        storage: RecordingStorageObservation
+    ) -> RecordingReadinessSnapshot {
+        let capture: RecordingCaptureObservation
+        switch resolvedCaptureSelection {
+        case .allSystemAudio, .application:
+            capture = .ready
+        case .disconnected:
+            capture = .selectedApplicationDisconnected
+        }
+        let monitoringEstablished = recorder.isMonitoring
+        let microphoneSignal: RecordingSignalObservation = monitoringEstablished
+            ? (recorder.micLevel.isSilent ? .silent : .detected)
+            : .unavailable
+        let systemSignal: RecordingSignalObservation = monitoringEstablished
+            ? (recorder.systemLevel.isSilent ? .silent : .detected)
+            : .unavailable
+        return RecordingReadinessSnapshot(
+            kind: kind,
+            screenPermission: systemAudioPermission,
+            microphonePermission: microphonePermission,
+            capture: capture,
+            lifecycle: isCaptureLifecycleWorking ? .transitionOwned : .idle,
+            expectsMicrophone: true,
+            expectsSystemAudio: true,
+            microphoneSelected: selectedMicDevice != nil,
+            microphoneSignal: microphoneSignal,
+            systemSignal: systemSignal,
+            storage: storage,
+            destination: recordingDestinationState
+        )
+    }
+
+    private func preflightBlockedStatusMessage(
+        for issues: [RecordingReadinessIssue]
+    ) -> String {
+        if issues.contains(where: { $0.code == .localStorageCritical }) {
+            return "Recording cannot start: less than 256 MB available."
+        }
+        return issues.first?.message ?? "Recording readiness could not be confirmed."
+    }
+
+    private func invalidateRecordingPreflight() {
+        recordingPreflightGeneration &+= 1
+        recordingPreflightCoordinator.invalidate()
+        recordingPreflightTask?.cancel()
+        recordingPreflightTask = nil
+        recordingPreflightState = .idle
     }
 
     func startRecordingFromControl() -> RecorderControlActionOutcome {
@@ -1830,6 +2020,7 @@ final class AppModel: ObservableObject {
         outputFolder = folder
         recordingDestinationIdentity = recordingDestinationStore.currentIdentity
         recordingDestinationState = .ready
+        invalidateRecordingPreflight()
         workspacePublicationFence = workspacePublicationFence.advanced()
         prbFeatureBridge?.workspaceDidChange(
             .init(workspace: .init(
@@ -2404,12 +2595,14 @@ final class AppModel: ObservableObject {
     }
 
     func requestSystemAudioPermission() {
+        invalidateRecordingPreflight()
         beginCaptureLifecycle(.permission) { [self] _ in
             await requestPermissionsFromExplicitAction(requestSystemOnly: true)
         }
     }
 
     func requestMicrophonePermission() {
+        invalidateRecordingPreflight()
         beginCaptureLifecycle(.permission) { [self] _ in
             await requestPermissionsFromExplicitAction(requestMicrophoneOnly: true)
         }
@@ -2423,7 +2616,12 @@ final class AppModel: ObservableObject {
         CapturePermission.openMicrophoneSettings()
     }
 
-    private func refreshPermissionPreflight() {
+    private func refreshPermissionPreflight(
+        invalidatePreflight: Bool = true
+    ) {
+        if invalidatePreflight {
+            invalidateRecordingPreflight()
+        }
         let screen = CapturePermission.screenCapturePreflight()
         if screen == .granted || systemAudioPermission == .notDetermined {
             systemAudioPermission = screen
@@ -2439,7 +2637,7 @@ final class AppModel: ObservableObject {
             await permissionRequestHandler(requestSystemOnly, requestMicrophoneOnly)
             return
         }
-        refreshPermissionPreflight()
+        refreshPermissionPreflight(invalidatePreflight: false)
         if !requestMicrophoneOnly {
             switch systemAudioPermission {
             case .notDetermined:
@@ -2460,7 +2658,7 @@ final class AppModel: ObservableObject {
                 break
             }
         }
-        refreshPermissionPreflight()
+        refreshPermissionPreflight(invalidatePreflight: false)
         if systemAudioPermission == .granted {
             availableCaptureApplications = (try? await recorder.refreshCaptureApplications()) ?? availableCaptureApplications
             resolvedCaptureSelection = CaptureSelectionResolver.resolve(
@@ -2518,6 +2716,8 @@ final class AppModel: ObservableObject {
         playAfterStop: Bool,
         automaticMeetingEnd: Bool = false
     ) {
+        invalidateRecordingPreflight()
+        activeRecordingReadinessWarnings = []
         if let pendingAttempt = pendingRecordingAttempt,
            pendingAttempt.ownership == .teamsAutomatic,
            !recorder.isRecording {
@@ -2583,6 +2783,9 @@ final class AppModel: ObservableObject {
                     snapshot: snapshot,
                     selection: self.captureSelection
                 )
+                if state != self.captureConnectionState {
+                    self.invalidateRecordingPreflight()
+                }
                 self.captureConnectionState = state
                 if case let .selectedApplicationDisconnected(
                     _,
@@ -2628,6 +2831,8 @@ final class AppModel: ObservableObject {
                 self.invalidateTeamsScreenRefresh()
                 self.invalidateTeamsScreenCaptureIntent()
                 self.isTeamsScreenCaptureRequested = false
+                self.activeRecordingReadinessWarnings = []
+                self.recordingPreflightState = .idle
                 self.clearTestRecordingRuntimeState()
                 self.completeAutomaticStopIntent()
                 self.restartTeamsScreenRefreshIfNeeded()

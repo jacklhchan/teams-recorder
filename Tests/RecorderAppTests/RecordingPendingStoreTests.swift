@@ -4,6 +4,48 @@ import XCTest
 @testable import RecorderApp
 
 final class RecordingPendingStoreTests: XCTestCase {
+    func testPreflightRootValidationIsReadOnly() throws {
+        let fixture = try PendingStoreFixture()
+        try fixture.store.prepareRoot()
+        let sentinel = fixture.root.appendingPathComponent("keep.txt")
+        let original = Data("preflight-sentinel".utf8)
+        try original.write(to: sentinel)
+        let beforeEntries = try FileManager.default.contentsOfDirectory(atPath: fixture.root.path).sorted()
+        let beforeMode = try fixture.permissions(of: fixture.root)
+
+        try fixture.store.validatePreparedRootForPreflight()
+
+        XCTAssertEqual(
+            try FileManager.default.contentsOfDirectory(atPath: fixture.root.path).sorted(),
+            beforeEntries
+        )
+        XCTAssertEqual(try Data(contentsOf: sentinel), original)
+        XCTAssertEqual(try fixture.permissions(of: fixture.root), beforeMode)
+    }
+
+    func testPreflightRootValidationRejectsMissingRootWithoutCreatingIt() throws {
+        let fixture = try PendingStoreFixture()
+
+        XCTAssertThrowsError(try fixture.store.validatePreparedRootForPreflight())
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.root.path))
+    }
+
+    func testPreflightRootValidationRejectsSymlink() throws {
+        let fixture = try PendingStoreFixture()
+        let outside = fixture.temporaryRoot.appendingPathComponent("outside", isDirectory: true)
+        try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: false)
+        try FileManager.default.createSymbolicLink(
+            at: fixture.root,
+            withDestinationURL: outside
+        )
+
+        XCTAssertThrowsError(try fixture.store.validatePreparedRootForPreflight())
+        var info = stat()
+        XCTAssertEqual(lstat(fixture.root.path, &info), 0)
+        XCTAssertEqual(info.st_mode & S_IFMT, S_IFLNK)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: outside.path))
+    }
+
     func testCreateRootUsesOwnerOnlyPermissions() throws {
         let fixture = try PendingStoreFixture()
         try fixture.store.prepareRoot()

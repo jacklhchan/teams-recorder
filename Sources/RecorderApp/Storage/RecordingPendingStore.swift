@@ -53,6 +53,26 @@ struct RecordingPendingStore: Sendable {
         guard fchmod(descriptor, 0o700) == 0 else { throw CocoaError(.fileWriteUnknown) }
     }
 
+    /// Admits an already-prepared pending root without creating, changing, or
+    /// enumerating anything. This is intentionally separate from
+    /// `prepareRoot()` because recording preflight is read-only.
+    func validatePreparedRootForPreflight() throws {
+        let descriptor = open(root.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard descriptor >= 0 else {
+            throw RecordingPendingStoreError.rootIsNotDirectory
+        }
+        defer { Darwin.close(descriptor) }
+
+        var info = stat()
+        guard fstat(descriptor, &info) == 0,
+              (info.st_mode & S_IFMT) == S_IFDIR,
+              info.st_uid == geteuid(),
+              (info.st_mode & S_IRWXU) == S_IRWXU,
+              (info.st_mode & 0o077) == 0 else {
+            throw RecordingPendingStoreError.rootIsNotDirectory
+        }
+    }
+
     /// This is the security boundary for consumers of a pending session.
     /// The returned descriptor stays bound to the directory that was opened.
     func openSession(for directoryName: String) throws -> RecordingPendingSession {

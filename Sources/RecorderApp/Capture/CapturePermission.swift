@@ -176,13 +176,13 @@ enum CaptureReadiness: Equatable {
         permission: CapturePermissionState,
         selection: CaptureSelection,
         resolvedSelection: ResolvedCaptureSelection,
-        microphoneAvailable: Bool
+        microphonePermissionGranted: Bool
     ) -> CaptureReadiness {
         guard permission == .granted else {
             return .blocked("Screen & System Audio Recording permission is required.")
         }
-        guard microphoneAvailable else {
-            return .blocked("Microphone permission and an available microphone are required.")
+        guard microphonePermissionGranted else {
+            return .blocked("Microphone permission is required.")
         }
         guard selection.mode == .selectedApplication else { return .ready }
         guard let bundleIdentifier = selection.selectedBundleIdentifier,

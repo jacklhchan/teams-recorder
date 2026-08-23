@@ -980,6 +980,146 @@ final class RecorderWorkspaceRenderTests: XCTestCase {
         }
     }
 
+    func testRecordingReadinessIdleRendersTitleAndStableRoot() throws {
+        let fixture = makeStartupDisabledFixture(
+            systemPermission: .granted,
+            microphonePermission: .granted,
+            permissionRequestHandler: { _, _ in }
+        )
+        let host = try makeWorkspaceHost(
+            model: fixture.model,
+            size: .init(width: 860, height: 680)
+        )
+        defer { host.close() }
+
+        host.render()
+        XCTAssertTrue(
+            host.containsAccessibilityIdentifier(RecorderActionID.recordingReadiness)
+        )
+        XCTAssertTrue(host.containsText("Ready to record"))
+        XCTAssertFalse(
+            host.containsAccessibilityIdentifier(
+                RecorderActionID.recordingPreflightStartAnyway
+            )
+        )
+        XCTAssertFalse(
+            host.containsAccessibilityIdentifier(RecorderActionID.recordingPreflightCancel)
+        )
+    }
+
+    func testRecordingReadinessWarningUsesRealRecordControlsAndSafeCopy() throws {
+        let fixture = makeStartupDisabledFixture(
+            systemPermission: .granted,
+            microphonePermission: .granted,
+            permissionRequestHandler: { _, _ in }
+        )
+        let host = try makeWorkspaceHost(
+            model: fixture.model,
+            size: .init(width: 860, height: 680)
+        )
+        defer { host.close() }
+
+        XCTAssertTrue(host.click(atAccessibilityFrame: RecorderActionID.startStop))
+        try waitUntil(timeout: 2, message: "recording readiness warning") {
+            if case .warning = fixture.model.recordingPreflightState {
+                return true
+            }
+            return false
+        }
+        host.render()
+        XCTAssertTrue(host.containsText("No microphone is selected"))
+        XCTAssertTrue(
+            host.containsAccessibilityIdentifier(
+                RecorderActionID.recordingPreflightStartAnyway
+            )
+        )
+        XCTAssertTrue(
+            host.containsAccessibilityIdentifier(RecorderActionID.recordingPreflightCancel)
+        )
+        XCTAssertFalse(try host.isEnabled(RecorderActionID.startStop))
+        XCTAssertFalse(host.containsText(fixture.model.outputFolder.path))
+        XCTAssertFalse(host.containsText("test-microphone"))
+        XCTAssertFalse(host.containsText("rawFailureCategory"))
+    }
+
+    func testRecordingReadinessWarningCancelIsVisibleAndEnabledForRenderedRequest() throws {
+        let fixture = makeStartupDisabledFixture(
+            systemPermission: .granted,
+            microphonePermission: .granted,
+            permissionRequestHandler: { _, _ in }
+        )
+        let host = try makeWorkspaceHost(
+            model: fixture.model,
+            size: .init(width: 860, height: 680)
+        )
+        defer { host.close() }
+
+        XCTAssertTrue(host.click(atAccessibilityFrame: RecorderActionID.startStop))
+        try waitUntil(timeout: 2, message: "recording readiness warning") {
+            if case .warning = fixture.model.recordingPreflightState {
+                return true
+            }
+            return false
+        }
+        host.render()
+        guard case let .warning(request, _) = fixture.model.recordingPreflightState else {
+            XCTFail("Expected warning state before rendering Cancel control")
+            return
+        }
+        try waitUntil(timeout: 2, message: "recording readiness cancel control") {
+            host.containsAccessibilityIdentifier(RecorderActionID.recordingPreflightCancel)
+        }
+
+        XCTAssertTrue(host.containsText("Ready with warnings"))
+        XCTAssertTrue(
+            host.containsAccessibilityIdentifier(
+                "\(RecorderActionID.recordingReadiness).request"
+            )
+        )
+        XCTAssertTrue(try host.isEnabled(RecorderActionID.recordingPreflightCancel))
+        XCTAssertEqual(fixture.model.recordingPreflightState.requestID, request.id)
+        XCTAssertFalse(fixture.model.recorder.isRecording)
+        XCTAssertTrue(
+            host.containsAccessibilityIdentifier(
+                RecorderActionID.recordingPreflightStartAnyway
+            )
+        )
+    }
+
+    func testRecordingReadinessBlockedUsesRepairActionsWithoutStartAnyway() throws {
+        let fixture = makeStartupDisabledFixture(
+            systemPermission: .denied,
+            microphonePermission: .granted,
+            permissionRequestHandler: { _, _ in }
+        )
+        let host = try makeWorkspaceHost(
+            model: fixture.model,
+            size: .init(width: 860, height: 680)
+        )
+        defer { host.close() }
+
+        XCTAssertTrue(host.click(atAccessibilityFrame: RecorderActionID.startStop))
+        try waitUntil(timeout: 2, message: "blocked recording readiness") {
+            if case .blocked = fixture.model.recordingPreflightState {
+                return true
+            }
+            return false
+        }
+        host.render()
+
+        XCTAssertTrue(host.containsText("Screen & System Audio permission is required"))
+        XCTAssertFalse(
+            host.containsAccessibilityIdentifier(
+                RecorderActionID.recordingPreflightStartAnyway
+            )
+        )
+        XCTAssertTrue(
+            host.containsAccessibilityIdentifier(RecorderActionID.captureRecovery)
+        )
+        XCTAssertFalse(host.containsText(fixture.model.outputFolder.path))
+        XCTAssertFalse(host.containsText("rawFailureCategory"))
+    }
+
     func testWideWindowRendersEveryDestinationOnce() throws {
         let fixture = makeStartupDisabledFixture()
         let host = try makeWorkspaceHost(
@@ -2632,6 +2772,7 @@ final class RecorderWorkspaceRenderTests: XCTestCase {
     private func makeStartupDisabledFixture(
         systemPermission: CapturePermissionState = .notDetermined,
         microphonePermission: CapturePermissionState = .granted,
+        permissionRequestHandler: (@MainActor (Bool, Bool) async -> Void)? = nil,
         transcriptionAudioPreparer: any TranscriptionAudioPreparing =
             TranscriptionAudioPreparer(),
         transcriptionService: (any TranscriptionServicing)? = nil
@@ -2644,6 +2785,7 @@ final class RecorderWorkspaceRenderTests: XCTestCase {
             inputDevices: { [] },
             defaultInputDeviceID: { nil },
             performStartupWork: false,
+            permissionRequestHandler: permissionRequestHandler,
             transcriptionAudioPreparer: transcriptionAudioPreparer,
             transcriptionService: transcriptionService
         )

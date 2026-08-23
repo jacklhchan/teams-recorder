@@ -13,7 +13,8 @@ struct RecordDashboardView: View {
                 isCaptureLifecycleWorking: model.isCaptureLifecycleWorking,
                 isRunningTestRecording: model.isRunningTestRecording,
                 localMicMuted: model.localMicMuted,
-                nativeInputMicMuted: model.nativeInputMicMuted
+                nativeInputMicMuted: model.nativeInputMicMuted,
+                recordingPreflightState: model.recordingPreflightState
             )
             dashboard(presentation: presentation)
         }
@@ -30,6 +31,12 @@ struct RecordDashboardView: View {
             RecordDashboardHeader(model: model, presentation: presentation)
                 .accessibilityIdentifier("record-state")
                 .background(RecordDashboardFrameMarker(identifier: "record-state"))
+            RecordDashboardReadiness(
+                model: model,
+                recordingPreflightState: model.recordingPreflightState,
+                activeWarnings: model.activeRecordingReadinessWarnings,
+                openCaptureSettings: openCaptureSettings
+            )
             if let message = blockingCaptureMessage {
                 RecordDashboardCaptureRecovery(
                     message: message,
@@ -143,6 +150,249 @@ struct RecordDashboardView: View {
             return "The selected application is disconnected. Review Capture settings."
         }
         return nil
+    }
+}
+
+private struct RecordDashboardReadiness: View {
+    @ObservedObject var model: AppModel
+    let recordingPreflightState: RecordingPreflightState
+    let activeWarnings: [RecordingReadinessIssue]
+    let openCaptureSettings: () -> Void
+
+    var body: some View {
+        let presentation = readinessPresentation
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                if presentation.tone == .checking {
+                    RecorderIndeterminateProgress()
+                        .frame(width: 18, height: 18)
+                        .accessibilityHidden(true)
+                } else {
+                    Image(systemName: iconName(for: presentation.tone))
+                }
+                Text(presentation.title)
+                    .font(.callout.weight(.semibold))
+                    .accessibilityLabel(presentation.title)
+                    .background(
+                        RecorderDestinationAccessibilityMarker(
+                            identifier: "\(RecorderActionID.recordingReadiness).title",
+                            label: presentation.title,
+                            value: presentation.title
+                        )
+                    )
+                Spacer(minLength: 8)
+            }
+
+            if presentation.tone == .checking {
+                Text("Please wait while capture, audio, storage, and destination are checked.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            ForEach(Array(presentation.issues.enumerated()), id: \.offset) { index, issue in
+                issueRow(issue, index: index)
+            }
+
+            if presentation.showsStartAnyway || presentation.showsCancel {
+                HStack(spacing: 8) {
+                    if presentation.showsStartAnyway,
+                       let requestID = presentation.requestID {
+                        Button {
+                            model.confirmRecordingPreflight(requestID: requestID)
+                        } label: {
+                            Label("Start Anyway", systemImage: "record.circle")
+                                .accessibilityIdentifier(
+                                    RecorderActionID.recordingPreflightStartAnyway
+                                )
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .accessibilityIdentifier(
+                            RecorderActionID.recordingPreflightStartAnyway
+                        )
+                        .accessibilityElement(children: .combine)
+                        .accessibilityAddTraits(.isButton)
+                        .background(
+                            RecorderSettingsAccessibilityMarker(
+                                identifier: RecorderActionID.recordingPreflightStartAnyway,
+                                label: "Start Anyway"
+                            )
+                        )
+                    }
+                    if presentation.showsCancel,
+                       let requestID = presentation.requestID {
+                        Button {
+                            model.cancelRecordingPreflight(requestID: requestID)
+                        } label: {
+                            Label("Cancel", systemImage: "xmark")
+                                .accessibilityIdentifier(RecorderActionID.recordingPreflightCancel)
+                        }
+                        .buttonStyle(.bordered)
+                        .accessibilityIdentifier(RecorderActionID.recordingPreflightCancel)
+                        .accessibilityElement(children: .combine)
+                        .accessibilityAddTraits(.isButton)
+                        .background(
+                            RecorderSettingsAccessibilityMarker(
+                                identifier: RecorderActionID.recordingPreflightCancel,
+                                label: "Cancel"
+                            )
+                        )
+                    }
+                }
+                .background(
+                    RecordDashboardFrameMarker(
+                        identifier: "\(RecorderActionID.recordingReadiness).actions"
+                    )
+                )
+            }
+        }
+        .id(
+            "\(presentation.tone)-\(presentation.requestID?.uuidString ?? "idle")-\(presentation.showsStartAnyway)-\(presentation.showsCancel)"
+        )
+        .padding(10)
+        .background(.background, in: RoundedRectangle(cornerRadius: 8))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .stroke(tint(for: presentation.tone).opacity(0.45), lineWidth: 1)
+        )
+        .accessibilityIdentifier(RecorderActionID.recordingReadiness)
+        .background(
+            RecordDashboardFrameMarker(identifier: RecorderActionID.recordingReadiness)
+        )
+        .background(
+            Group {
+                if presentation.requestID != nil {
+                    RecordDashboardFrameMarker(
+                        identifier: "\(RecorderActionID.recordingReadiness).request"
+                    )
+                }
+            }
+        )
+        .background(
+            Group {
+                if model.recorder.isRecording, !activeWarnings.isEmpty {
+                    RecordDashboardFrameMarker(
+                        identifier: RecorderActionID.recordingLiveWarning
+                    )
+                }
+            }
+        )
+    }
+
+    private var readinessPresentation: RecordingReadinessPresentation {
+        if model.recorder.isRecording, !activeWarnings.isEmpty {
+            return .currentSession(warnings: activeWarnings)
+        }
+        return .make(state: recordingPreflightState)
+    }
+
+    @ViewBuilder
+    private func issueRow(
+        _ issue: RecordingReadinessIssuePresentation,
+        index: Int
+    ) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text(issue.message)
+                .font(.caption)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityLabel(issue.message)
+                .background(
+                    RecorderDestinationAccessibilityMarker(
+                        identifier: "\(RecorderActionID.recordingReadiness).issue.\(index)",
+                        label: issue.message,
+                        value: issue.message
+                    )
+                )
+            Spacer(minLength: 8)
+            if let repairAction = issue.repairAction {
+                repairButton(for: repairAction)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func repairButton(
+        for action: RecordingReadinessRepairAction
+    ) -> some View {
+        switch action {
+        case .openCaptureSettings:
+            Button(action: openCaptureSettings) {
+                Label("Open Capture Settings", systemImage: "gearshape")
+                    .accessibilityIdentifier(RecorderActionID.captureRecovery)
+            }
+                .accessibilityIdentifier(RecorderActionID.captureRecovery)
+                .accessibilityElement(children: .combine)
+                .accessibilityAddTraits(.isButton)
+                .background(
+                    RecorderDestinationAccessibilityMarker(
+                        identifier: RecorderActionID.captureRecovery
+                    )
+                )
+        case .refreshCapture:
+            Button(action: model.refreshAllCaptureState) {
+                Label("Refresh Capture", systemImage: "arrow.clockwise")
+                    .accessibilityIdentifier(RecorderActionID.refreshCapture)
+            }
+                .accessibilityIdentifier(RecorderActionID.refreshCapture)
+                .accessibilityElement(children: .combine)
+                .accessibilityAddTraits(.isButton)
+                .background(
+                    RecorderDestinationAccessibilityMarker(
+                        identifier: RecorderActionID.refreshCapture
+                    )
+                )
+        case .chooseMicrophone:
+            Button(action: openCaptureSettings) {
+                Label("Choose Microphone", systemImage: "mic")
+                    .accessibilityIdentifier(RecorderActionID.microphonePicker)
+            }
+                .accessibilityIdentifier(RecorderActionID.microphonePicker)
+                .accessibilityElement(children: .combine)
+                .accessibilityAddTraits(.isButton)
+                .background(
+                    RecorderDestinationAccessibilityMarker(
+                        identifier: RecorderActionID.microphonePicker
+                    )
+                )
+        case .chooseOutputFolder:
+            Button(action: model.chooseOutputFolder) {
+                Label("Choose Output Folder", systemImage: "folder")
+                    .accessibilityIdentifier(RecorderActionID.chooseOutputFolder)
+            }
+                .accessibilityIdentifier(RecorderActionID.chooseOutputFolder)
+                .accessibilityElement(children: .combine)
+                .accessibilityAddTraits(.isButton)
+                .background(
+                    RecorderDestinationAccessibilityMarker(
+                        identifier: RecorderActionID.chooseOutputFolder
+                    )
+                )
+        }
+    }
+
+    private func iconName(for tone: RecordingReadinessPresentation.Tone) -> String {
+        switch tone {
+        case .ready:
+            return "checkmark.circle.fill"
+        case .checking:
+            return "hourglass"
+        case .warning:
+            return "exclamationmark.triangle.fill"
+        case .blocked:
+            return "xmark.octagon.fill"
+        }
+    }
+
+    private func tint(for tone: RecordingReadinessPresentation.Tone) -> Color {
+        switch tone {
+        case .ready:
+            return .green
+        case .checking:
+            return .accentColor
+        case .warning:
+            return .orange
+        case .blocked:
+            return .red
+        }
     }
 }
 

@@ -13,9 +13,18 @@ struct RecordDashboardPresentation: Equatable {
         isCaptureLifecycleWorking: Bool,
         isRunningTestRecording: Bool,
         localMicMuted: Bool,
-        nativeInputMicMuted: Bool
+        nativeInputMicMuted: Bool,
+        recordingPreflightState: RecordingPreflightState = .idle
     ) -> Self {
         let seconds = max(0, Int(now.timeIntervalSince(startedAt ?? now)))
+        let isRecordingPreflightBlockingStart: Bool = {
+            switch recordingPreflightState {
+            case .checking, .warning:
+                return true
+            case .idle, .ready, .blocked:
+                return false
+            }
+        }()
         return .init(
             elapsedText: String(
                 format: "%02d:%02d:%02d",
@@ -23,7 +32,8 @@ struct RecordDashboardPresentation: Equatable {
                 (seconds / 60) % 60,
                 seconds % 60
             ),
-            startStopDisabled: !isRecording && isCaptureLifecycleWorking,
+            startStopDisabled: !isRecording
+                && (isCaptureLifecycleWorking || isRecordingPreflightBlockingStart),
             testDisabled: isRecording || isRunningTestRecording || isCaptureLifecycleWorking,
             muteDisabled: false
         )

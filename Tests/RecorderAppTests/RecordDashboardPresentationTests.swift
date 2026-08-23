@@ -43,4 +43,43 @@ final class RecordDashboardPresentationTests: XCTestCase {
         )
     }
 
+    func testPreflightDisablesStartWhileCheckingOrAwaitingWarningConfirmation() {
+        let request = RecordingPreflightRequest(id: UUID(), kind: .manual)
+
+        for state in [
+            RecordingPreflightState.checking(request),
+            .warning(request, [])
+        ] {
+            XCTAssertTrue(
+                RecordDashboardPresentation.make(
+                    isRecording: false,
+                    startedAt: nil,
+                    now: .now,
+                    isCaptureLifecycleWorking: false,
+                    isRunningTestRecording: false,
+                    localMicMuted: false,
+                    nativeInputMicMuted: false,
+                    recordingPreflightState: state
+                ).startStopDisabled
+            )
+        }
+    }
+
+    func testPreflightNeverDisablesStopWhileRecording() {
+        let request = RecordingPreflightRequest(id: UUID(), kind: .manual)
+
+        XCTAssertFalse(
+            RecordDashboardPresentation.make(
+                isRecording: true,
+                startedAt: .now,
+                now: .now,
+                isCaptureLifecycleWorking: true,
+                isRunningTestRecording: false,
+                localMicMuted: false,
+                nativeInputMicMuted: false,
+                recordingPreflightState: .warning(request, [])
+            ).startStopDisabled
+        )
+    }
+
 }

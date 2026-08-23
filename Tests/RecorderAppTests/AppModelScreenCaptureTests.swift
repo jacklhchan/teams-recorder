@@ -1043,6 +1043,52 @@ final class AppModelScreenCaptureTests: XCTestCase {
         XCTAssertTrue(fixture.model.activeRecordingReadinessWarnings.isEmpty)
     }
 
+    func testStoppingRecordingClearsLiveWarningsBeforeLateHealthTickCanWrite() async throws {
+        let healthTicker = RecordingHealthTestTicker()
+        let fixture = makeFixture(
+            provider: .normal,
+            healthTicker: healthTicker
+        )
+
+        fixture.model.startOrStop()
+        await waitUntil { fixture.engine.isRecording }
+        await healthTicker.waitUntilWaiting(for: 1)
+
+        for frame in [Int64(0), 4, 8] {
+            fixture.source.emit(
+                try AudioFrameBlock.stereo(
+                    source: .microphone,
+                    startFrame: frame,
+                    left: [1, 1, 1, 1],
+                    right: [1, 1, 1, 1]
+                )
+            )
+        }
+        await waitUntil { fixture.engine.clippingEventCount == 3 }
+
+        await healthTicker.fire()
+        await waitUntil { !fixture.model.liveRecordingWarnings.isEmpty }
+        await healthTicker.waitUntilWaiting(for: 2)
+
+        fixture.source.pauseStop = true
+        fixture.model.startOrStop()
+        await waitUntil { fixture.source.stopCount == 1 }
+
+        XCTAssertTrue(fixture.engine.isRecording)
+        XCTAssertTrue(fixture.model.liveRecordingWarnings.isEmpty)
+
+        await healthTicker.fire()
+        await Task.yield()
+        let requestedTicks = await healthTicker.requestedTickCount()
+        XCTAssertEqual(requestedTicks, 2)
+        XCTAssertTrue(fixture.model.liveRecordingWarnings.isEmpty)
+
+        fixture.source.resumeStop()
+        await waitUntil {
+            !fixture.engine.isRecording && !fixture.model.isCaptureLifecycleWorking
+        }
+    }
+
     func testManualPreflightDestinationUnavailableCanStartAnyway() async throws {
         let fixture = makeFixture(
             provider: .normal,
@@ -1524,6 +1570,7 @@ final class AppModelScreenCaptureTests: XCTestCase {
         persistedMicrophoneUID: String? = nil,
         destinationState: RecordingDestinationState = .ready,
         emitSignalOnStart: Bool = false,
+        healthTicker: RecordingHealthTestTicker? = nil,
         automaticallyConfirmPreflightWarnings: Bool = true,
         disconnectCleanupScheduler: @escaping (
             @escaping @MainActor @Sendable () async -> Void
@@ -1574,6 +1621,14 @@ final class AppModelScreenCaptureTests: XCTestCase {
             manufacturer: "Tests",
             channelCount: 1
         )
+        let recordingHealthTick: @Sendable () async -> Void
+        if let healthTicker {
+            recordingHealthTick = { await healthTicker.waitForTick() }
+        } else {
+            recordingHealthTick = {
+                try? await Task.sleep(for: .seconds(1))
+            }
+        }
         let model = AppModel(
             defaults: defaults,
             appPaths: appPaths,
@@ -1587,6 +1642,7 @@ final class AppModelScreenCaptureTests: XCTestCase {
             volumeCapacityProvider: provider,
             storagePolicy: RecordingStoragePolicy(),
             storageMonitorTick: { await ticker.waitForTick() },
+            recordingHealthTick: recordingHealthTick,
             teamsScreenRefreshTick: { await teamsTicker.waitForTick() },
             teamsScreenDisconnectCleanupScheduler:
                 disconnectCleanupScheduler
@@ -1610,6 +1666,7 @@ final class AppModelScreenCaptureTests: XCTestCase {
             source: source,
             defaults: defaults,
             pendingRoot: appPaths.pendingRecordingsDirectory,
+            healthTicker: healthTicker,
             warningAutoConfirmation: warningAutoConfirmation
         )
     }
@@ -1749,6 +1806,7 @@ private struct StorageFixture {
     let source: StorageTestCaptureSource
     let defaults: UserDefaults
     let pendingRoot: URL
+    let healthTicker: RecordingHealthTestTicker?
     let warningAutoConfirmation: AnyCancellable?
 }
 
@@ -1880,6 +1938,31 @@ private actor StorageTestTicker {
     }
 }
 
+private actor RecordingHealthTestTicker {
+    private var continuations: [CheckedContinuation<Void, Never>] = []
+    private var requestedTicks = 0
+
+    func waitForTick() async {
+        requestedTicks += 1
+        await withCheckedContinuation { continuations.append($0) }
+    }
+
+    func waitUntilWaiting(for count: Int) async {
+        while requestedTicks < count {
+            await Task.yield()
+        }
+    }
+
+    func fire() {
+        guard !continuations.isEmpty else { return }
+        continuations.removeFirst().resume()
+    }
+
+    func requestedTickCount() -> Int {
+        requestedTicks
+    }
+}
+
 private actor TeamsScreenTestTicker {
     private var continuations: [CheckedContinuation<Void, Never>] = []
     private var pendingTicks = 0
@@ -1920,6 +2003,7 @@ private final class StorageTestCaptureSource: CaptureSourceProtocol {
     var pauseReconnect = false
     var pauseStop = false
     private(set) var videoTargets: [TeamsWindowIdentity?] = []
+    private var onAudio: ((AudioFrameBlock) -> Void)?
     private var onEvent: ((CaptureEvent) -> Void)?
     private var teamsRefreshContinuation: CheckedContinuation<Void, Never>?
     private var teamsRefreshWaiters: [CheckedContinuation<Void, Never>] = []
@@ -1994,6 +2078,7 @@ private final class StorageTestCaptureSource: CaptureSourceProtocol {
         onEvent: @escaping (CaptureEvent) -> Void
     ) async throws {
         startCount += 1
+        self.onAudio = onAudio
         self.onEvent = onEvent
         if emitSignalOnStart {
             let samples = Array(repeating: Float(0.25), count: 16)
@@ -2071,6 +2156,10 @@ private final class StorageTestCaptureSource: CaptureSourceProtocol {
 
     func emit(_ event: CaptureEvent) {
         onEvent?(event)
+    }
+
+    func emit(_ block: AudioFrameBlock) {
+        onAudio?(block)
     }
 }
 

@@ -2871,6 +2871,7 @@ final class AppModel: ObservableObject {
         guard let token = recordingSessionCoordinator.cancelAndBeginStop() else {
             return
         }
+        stopRecordingHealthMonitoring()
         microphoneSwitchGeneration &+= 1
         isMicrophoneSwitchPending = false
         let endingOwnership = recordingOwnership

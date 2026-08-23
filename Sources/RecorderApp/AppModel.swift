@@ -1482,13 +1482,11 @@ final class AppModel: ObservableObject {
             self.recordingPreflightState = self.recordingPreflightCoordinator.state
             switch resolution {
             case .ready:
-                self.startPreflightApprovedRecording(
-                    ownership: .teamsAutomatic,
+                self.startAutomaticPreflightApprovedRecording(
                     warnings: []
                 )
             case let .warning(_, issues):
-                self.startPreflightApprovedRecording(
-                    ownership: .teamsAutomatic,
+                self.startAutomaticPreflightApprovedRecording(
                     warnings: issues
                 )
             case let .blocked(_, issues):
@@ -1586,6 +1584,16 @@ final class AppModel: ObservableObject {
         recordingPreflightTask = nil
         recordingPreflightState = .idle
         activeRecordingReadinessWarnings = []
+    }
+
+    private func startAutomaticPreflightApprovedRecording(
+        warnings: [RecordingReadinessIssue]
+    ) {
+        activeRecordingReadinessWarnings = warnings.filter {
+            $0.severity == .warning
+        }
+        invalidateRecordingPreflight()
+        beginRecording(ownership: .teamsAutomatic, requestPermissions: false)
     }
 
     private func startPreflightApprovedRecording(

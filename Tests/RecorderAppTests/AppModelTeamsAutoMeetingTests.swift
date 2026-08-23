@@ -213,6 +213,114 @@ final class AppModelTeamsAutoMeetingTests: XCTestCase {
         await waitUntil { !fixture.engine.isRecording }
     }
 
+    func testAutomaticWarningPreflightRequestIsConsumedBeforeStart() async {
+        let fixture = makeRecordingFixture()
+        fixture.source.pauseStart = true
+        var oldRequestID: UUID?
+        let stateObservation = fixture.model.$recordingPreflightState.sink { state in
+            guard case let .warning(request, _) = state else { return }
+            oldRequestID = request.id
+        }
+        defer { stateObservation.cancel() }
+
+        fixture.model.setTeamsAutoMeetingEnabled(true)
+        emitMeeting(true, in: fixture)
+        await fire(fixture.ticker, count: 5)
+        await waitUntil {
+            fixture.source.hasPausedStart && oldRequestID != nil
+        }
+
+        guard let oldRequestID else {
+            return XCTFail("Expected automatic warning request")
+        }
+        XCTAssertEqual(fixture.model.recordingPreflightState, .idle)
+        let automaticStateBeforeConfirmation = fixture.model.teamsAutoMeetingState
+        let sourceStartsBeforeConfirmation = fixture.source.startCount
+
+        fixture.model.confirmRecordingPreflight(requestID: oldRequestID)
+
+        XCTAssertEqual(fixture.model.recordingPreflightState, .idle)
+        XCTAssertEqual(fixture.source.startCount, sourceStartsBeforeConfirmation)
+        XCTAssertNil(fixture.model.recordingOwnership)
+        XCTAssertEqual(
+            fixture.model.teamsAutoMeetingState,
+            automaticStateBeforeConfirmation
+        )
+
+        fixture.source.resumeStart()
+        await waitUntil {
+            fixture.engine.isRecording
+                && !fixture.model.isCaptureLifecycleWorking
+        }
+        XCTAssertEqual(fixture.model.recordingOwnership, .teamsAutomatic)
+        XCTAssertEqual(fixture.model.teamsAutoMeetingState, .automaticRecording)
+
+        fixture.model.startOrStop()
+        await waitUntil { !fixture.engine.isRecording }
+    }
+
+    func testAutomaticReadyPreflightRequestIsInertBeforeStart() async throws {
+        let fixture = makeRecordingFixture()
+        try await fixture.engine.startMonitoring(
+            selection: .allSystemAudio,
+            microphoneUID: "test-microphone"
+        )
+        let audio = Array(repeating: Float(0.5), count: 16)
+        fixture.source.emitAudio(
+            try AudioFrameBlock.stereo(
+                source: .microphone,
+                startFrame: 0,
+                left: audio,
+                right: audio
+            )
+        )
+        fixture.source.emitAudio(
+            try AudioFrameBlock.stereo(
+                source: .system,
+                startFrame: 0,
+                left: audio,
+                right: audio
+            )
+        )
+        await waitUntil {
+            !fixture.engine.micLevel.isSilent
+                && !fixture.engine.systemLevel.isSilent
+        }
+
+        var oldRequestID: UUID?
+        let stateObservation = fixture.model.$recordingPreflightState.sink { state in
+            guard case let .ready(request) = state else { return }
+            oldRequestID = request.id
+        }
+        defer { stateObservation.cancel() }
+
+        fixture.model.setTeamsAutoMeetingEnabled(true)
+        emitMeeting(true, in: fixture)
+        await fire(fixture.ticker, count: 5)
+        await waitUntil { fixture.engine.isRecording && oldRequestID != nil }
+
+        guard let oldRequestID else {
+            return XCTFail("Expected automatic ready request")
+        }
+        XCTAssertEqual(fixture.model.recordingPreflightState, .idle)
+        let automaticStateBeforeConfirmation = fixture.model.teamsAutoMeetingState
+        let sourceStartsBeforeConfirmation = fixture.source.startCount
+
+        fixture.model.confirmRecordingPreflight(requestID: oldRequestID)
+
+        XCTAssertEqual(fixture.model.recordingPreflightState, .idle)
+        XCTAssertEqual(fixture.source.startCount, sourceStartsBeforeConfirmation)
+        XCTAssertEqual(fixture.model.recordingOwnership, .teamsAutomatic)
+        XCTAssertEqual(
+            fixture.model.teamsAutoMeetingState,
+            automaticStateBeforeConfirmation
+        )
+
+        await waitUntil { !fixture.model.isCaptureLifecycleWorking }
+        fixture.model.startOrStop()
+        await waitUntil { !fixture.engine.isRecording }
+    }
+
     func testAutomaticPreflightCriticalStorageBlocksWithoutRetryLoop() async {
         let provider = AutoMeetingStorageProvider(results: [
             .value((Int64(256) * 1_024 * 1_024) - 1),
@@ -1280,6 +1388,7 @@ private final class AutoMeetingRecordingCaptureSource: CaptureSourceProtocol {
         get { stopPauseGate.currentInstallationBarrier }
         set { stopPauseGate.setInstallationBarrier(newValue) }
     }
+    private var onAudio: ((AudioFrameBlock) -> Void)?
     private var onEvent: ((CaptureEvent) -> Void)?
     private let startPauseGate = AutoMeetingPauseGate()
     private let refreshPauseGate = AutoMeetingPauseGate()
@@ -1323,10 +1432,11 @@ private final class AutoMeetingRecordingCaptureSource: CaptureSourceProtocol {
     func start(
         selection _: ResolvedCaptureSelection,
         microphoneUID _: String?,
-        onAudio _: @escaping (AudioFrameBlock) -> Void,
+        onAudio: @escaping (AudioFrameBlock) -> Void,
         onVideo _: @escaping (ScreenVideoFrame) -> Void,
         onEvent: @escaping (CaptureEvent) -> Void
     ) async throws {
+        self.onAudio = onAudio
         self.onEvent = onEvent
         startLock.withLock { startCountStorage += 1 }
         _ = await startPauseGate.waitIfRequested()
@@ -1356,6 +1466,10 @@ private final class AutoMeetingRecordingCaptureSource: CaptureSourceProtocol {
 
     func emit(_ event: CaptureEvent) {
         onEvent?(event)
+    }
+
+    func emitAudio(_ block: AudioFrameBlock) {
+        onAudio?(block)
     }
 }
 

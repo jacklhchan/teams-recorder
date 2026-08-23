@@ -1,3 +1,5 @@
+import Foundation
+
 enum RecordingPreflightKind: Equatable {
     case manual
     case teamsAutomatic
@@ -267,5 +269,231 @@ enum RecordingReadinessEvaluator {
                 repairAction: .openCaptureSettings
             ))
         }
+    }
+}
+
+struct RecordingPreflightRequest: Equatable {
+    let id: UUID
+    let kind: RecordingPreflightKind
+}
+
+enum RecordingPreflightState: Equatable {
+    case idle
+    case checking(RecordingPreflightRequest)
+    case ready(RecordingPreflightRequest)
+    case warning(RecordingPreflightRequest, [RecordingReadinessIssue])
+    case blocked(RecordingPreflightRequest, [RecordingReadinessIssue])
+
+    var requestID: UUID? {
+        switch self {
+        case .idle:
+            return nil
+        case let .checking(request), let .ready(request),
+             let .warning(request, _), let .blocked(request, _):
+            return request.id
+        }
+    }
+}
+
+enum RecordingPreflightResolution: Equatable {
+    case ready(RecordingPreflightRequest)
+    case warning(RecordingPreflightRequest, [RecordingReadinessIssue])
+    case blocked(RecordingPreflightRequest, [RecordingReadinessIssue])
+    case stale
+}
+
+@MainActor
+final class RecordingPreflightCoordinator {
+    private enum RaceOutcome {
+        case snapshot(RecordingReadinessSnapshot)
+        case timedOut
+        case stale
+    }
+
+    private final class ActiveRequest: @unchecked Sendable {
+        let request: RecordingPreflightRequest
+        let generation: UInt64
+        let gate: RaceGate
+        var loaderTask: Task<Void, Never>?
+        var deadlineTask: Task<Void, Never>?
+
+        init(
+            request: RecordingPreflightRequest,
+            generation: UInt64,
+            gate: RaceGate
+        ) {
+            self.request = request
+            self.generation = generation
+            self.gate = gate
+        }
+    }
+
+    private final class RaceGate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var resolved = false
+        private var continuation: CheckedContinuation<RaceOutcome, Never>?
+        private var pendingOutcome: RaceOutcome?
+
+        func install(_ continuation: CheckedContinuation<RaceOutcome, Never>) {
+            let outcome: RaceOutcome? = withLock {
+                if let pendingOutcome {
+                    self.pendingOutcome = nil
+                    return pendingOutcome
+                }
+                if resolved {
+                    return .stale
+                }
+                self.continuation = continuation
+                return nil
+            }
+
+            outcome.map { continuation.resume(returning: $0) }
+        }
+
+        @discardableResult
+        func resolve(_ outcome: RaceOutcome) -> Bool {
+            let continuation: CheckedContinuation<RaceOutcome, Never>? = withLock {
+                guard !resolved else {
+                    return nil
+                }
+                resolved = true
+                guard let continuation = self.continuation else {
+                    pendingOutcome = outcome
+                    return nil
+                }
+                self.continuation = nil
+                return continuation
+            }
+
+            continuation?.resume(returning: outcome)
+            return continuation != nil
+        }
+
+        private func withLock<T>(_ body: () -> T) -> T {
+            lock.lock()
+            defer { lock.unlock() }
+            return body()
+        }
+    }
+
+    private let deadline: @Sendable () async -> Void
+    private var generation: UInt64 = 0
+    private var activeRequest: ActiveRequest?
+
+    private(set) var state: RecordingPreflightState = .idle
+
+    init(
+        deadline: @escaping @Sendable () async -> Void = {
+            try? await Task.sleep(for: .seconds(2))
+        }
+    ) {
+        self.deadline = deadline
+    }
+
+    func evaluate(
+        kind: RecordingPreflightKind,
+        load: @escaping @MainActor @Sendable (
+            RecordingPreflightRequest
+        ) async -> RecordingReadinessSnapshot
+    ) async -> RecordingPreflightResolution {
+        invalidate()
+
+        generation &+= 1
+        let request = RecordingPreflightRequest(id: UUID(), kind: kind)
+        let gate = RaceGate()
+        let activeRequest = ActiveRequest(
+            request: request,
+            generation: generation,
+            gate: gate
+        )
+        self.activeRequest = activeRequest
+        state = .checking(request)
+
+        let deadline = self.deadline
+        let outcome = await withTaskCancellationHandler(operation: {
+            await withCheckedContinuation { (continuation: CheckedContinuation<RaceOutcome, Never>) in
+                gate.install(continuation)
+                activeRequest.loaderTask = Task { @MainActor [gate, load, request] in
+                    let snapshot = await load(request)
+                    gate.resolve(.snapshot(snapshot))
+                }
+                activeRequest.deadlineTask = Task.detached { [deadline, gate] in
+                    await deadline()
+                    gate.resolve(.timedOut)
+                }
+            }
+        }, onCancel: {
+            gate.resolve(.stale)
+        })
+
+        activeRequest.loaderTask?.cancel()
+        activeRequest.deadlineTask?.cancel()
+        activeRequest.loaderTask = nil
+        activeRequest.deadlineTask = nil
+
+        guard isCurrent(activeRequest) else {
+            return .stale
+        }
+
+        switch outcome {
+        case let .snapshot(snapshot):
+            switch RecordingReadinessEvaluator.evaluate(snapshot) {
+            case .ready:
+                state = .ready(request)
+                return .ready(request)
+            case let .warning(issues):
+                state = .warning(request, issues)
+                return .warning(request, issues)
+            case let .blocked(issues):
+                state = .blocked(request, issues)
+                return .blocked(request, issues)
+            }
+        case .timedOut:
+            let issue = RecordingReadinessIssue(
+                code: .readinessTimedOut,
+                severity: .blocked,
+                message: "Recording readiness could not be confirmed in time.",
+                repairAction: nil
+            )
+            state = .blocked(request, [issue])
+            return .blocked(request, [issue])
+        case .stale:
+            return .stale
+        }
+    }
+
+    func acceptWarning(requestID: UUID) -> RecordingPreflightRequest? {
+        guard case let .warning(request, _) = state, request.id == requestID else {
+            return nil
+        }
+        state = .ready(request)
+        return request
+    }
+
+    func cancel(requestID: UUID) -> Bool {
+        guard let activeRequest, activeRequest.request.id == requestID else {
+            return false
+        }
+        invalidate()
+        return true
+    }
+
+    func invalidate() {
+        generation &+= 1
+        guard let activeRequest else {
+            state = .idle
+            return
+        }
+        self.activeRequest = nil
+        activeRequest.gate.resolve(.stale)
+        activeRequest.loaderTask?.cancel()
+        activeRequest.deadlineTask?.cancel()
+        state = .idle
+    }
+
+    private func isCurrent(_ activeRequest: ActiveRequest) -> Bool {
+        self.activeRequest === activeRequest
+            && generation == activeRequest.generation
+            && state.requestID == activeRequest.request.id
     }
 }

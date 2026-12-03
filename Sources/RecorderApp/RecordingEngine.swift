@@ -133,7 +133,7 @@ final class RecordingEngine: ObservableObject {
     private let coordinatorFactory: RecordingMediaCoordinatorFactory
     private let metadataWriter: RecordingMetadataWriter
     private let sessionDateProvider: () -> Date
-    var onUnexpectedStopRequested: (() -> Void)?
+    var onUnexpectedStopRequested: ((CaptureEvent) -> Void)?
     private let onRecordingStopped: (RecordingResult?) -> Void
     private let callbackGate = RecordingCallbackGate()
     nonisolated private let microphoneAudioPaths: MicrophoneAudioPaths
@@ -1032,7 +1032,7 @@ final class RecordingEngine: ObservableObject {
             if isRecording, ticket.recordingEpoch == recordingEpoch {
                 currentHealth.streamFailures += 1
                 if let onUnexpectedStopRequested {
-                    onUnexpectedStopRequested()
+                    onUnexpectedStopRequested(event)
                 } else {
                     Task { @MainActor [weak self] in _ = await self?.stop() }
                 }

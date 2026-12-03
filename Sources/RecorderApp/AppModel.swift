@@ -736,8 +736,9 @@ final class AppModel: ObservableObject {
         self.recordingPublicationCoordinator.onCompleted = { [weak self] completion in
             self?.acceptRecordingPublicationCompletion(completion)
         }
-        activeRecorder.onUnexpectedStopRequested = { [weak self] in
-            self?.stopCaptureLifecycle(playAfterStop: false)
+        activeRecorder.onUnexpectedStopRequested = { [weak self] event in
+            let reason: RecordingStopReason = event == .streamStoppedByUser ? .requested : .captureEnded
+            self?.stopCaptureLifecycle(playAfterStop: false, reason: reason)
         }
         autoCoordinator.onStateChange = { [weak self] state in
             self?.teamsAutoMeetingState = state
@@ -755,7 +756,7 @@ final class AppModel: ObservableObject {
                 }
                 self.stopCaptureLifecycle(
                     playAfterStop: false,
-                    automaticMeetingEnd: true
+                    reason: .meetingEnded
                 )
             case .transferRecordingToManual:
                 if self.recordingOwnership == .teamsAutomatic {
@@ -1538,22 +1539,14 @@ final class AppModel: ObservableObject {
         let generation = recordingPreflightGeneration
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
-            async let pendingResolution = self.recordingPreflightCoordinator.evaluate(
+            let resolution = await self.recordingPreflightCoordinator.evaluate(
                 kind: .teamsAutomatic
             ) { [self] request in
-                return await self.loadRecordingReadinessSnapshot(
-                    kind: request.kind
-                )
+                if !Task.isCancelled, generation == self.recordingPreflightGeneration {
+                    self.recordingPreflightState = .checking(request)
+                }
+                return await self.loadRecordingReadinessSnapshot(kind: request.kind)
             }
-            await Task.yield()
-            guard !Task.isCancelled,
-                  generation == self.recordingPreflightGeneration else {
-                return
-            }
-            if case let .checking(request) = self.recordingPreflightCoordinator.state {
-                self.recordingPreflightState = .checking(request)
-            }
-            let resolution = await pendingResolution
             guard !Task.isCancelled,
                   generation == self.recordingPreflightGeneration else {
                 return
@@ -1596,20 +1589,14 @@ final class AppModel: ObservableObject {
                 return
             }
 
-            async let pendingResolution = self.recordingPreflightCoordinator.evaluate(
+            let resolution = await self.recordingPreflightCoordinator.evaluate(
                 kind: .manual
             ) { [self] request in
-                await self.loadRecordingReadinessSnapshot(
-                    kind: request.kind
-                )
+                if !Task.isCancelled, generation == self.recordingPreflightGeneration {
+                    self.recordingPreflightState = .checking(request)
+                }
+                return await self.loadRecordingReadinessSnapshot(kind: request.kind)
             }
-            await Task.yield()
-            guard !Task.isCancelled,
-                  generation == self.recordingPreflightGeneration else {
-                return
-            }
-            self.recordingPreflightState = self.recordingPreflightCoordinator.state
-            let resolution = await pendingResolution
             guard !Task.isCancelled,
                   generation == self.recordingPreflightGeneration else {
                 return
@@ -2972,13 +2959,13 @@ final class AppModel: ObservableObject {
 
     private func stopCaptureLifecycle(
         playAfterStop: Bool,
-        automaticMeetingEnd: Bool = false
+        reason: RecordingStopReason = .requested
     ) {
         invalidateRecordingPreflight()
         if let pendingAttempt = pendingRecordingAttempt,
            pendingAttempt.ownership == .teamsAutomatic,
            !recorder.isRecording {
-            if !automaticMeetingEnd {
+            if reason != .meetingEnded {
                 teamsAutoMeetingCoordinator.suppressUntilMeetingEnd()
             }
             cancelPendingAutomaticRecordingStart()
@@ -2997,14 +2984,18 @@ final class AppModel: ObservableObject {
         }
         pendingRecordingAttempt = nil
         let automaticStopToken: CaptureLifecycleToken?
-        if automaticMeetingEnd, endingOwnership == .teamsAutomatic {
+        if reason == .meetingEnded, endingOwnership == .teamsAutomatic {
             automaticStopIntentToken = token
             automaticStopToken = token
         } else {
             automaticStopToken = nil
         }
-        if endingOwnership == .teamsAutomatic, !automaticMeetingEnd {
-            teamsAutoMeetingCoordinator.suppressUntilMeetingEnd()
+        if endingOwnership == .teamsAutomatic, reason != .meetingEnded {
+            if reason == .captureEnded, recordingOwnership == nil {
+                teamsAutoMeetingCoordinator.automaticStartFailed("Capture stopped during automatic startup.")
+            } else {
+                teamsAutoMeetingCoordinator.suppressUntilMeetingEnd()
+            }
         }
         recordingOwnership = nil
         invalidateStorageMonitoring()
@@ -3202,6 +3193,10 @@ final class AppModel: ObservableObject {
         screenCaptureStorageRestrictionReason = nil
         storageWarningMessage = nil
     }
+}
+
+private enum RecordingStopReason {
+    case requested, meetingEnded, captureEnded
 }
 
 private enum StorageCapacityCheck: Sendable {

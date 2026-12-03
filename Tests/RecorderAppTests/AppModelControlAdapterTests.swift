@@ -37,7 +37,7 @@ final class AppModelControlAdapterTests: XCTestCase {
         )
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: folder) }
-        let ticker = ControlAdapterManualTicker()
+        let ticker = TeamsTestTicker()
         let coordinator = TeamsAutoMeetingCoordinator(
             startCountdownSeconds: 1,
             tick: { await ticker.waitForTick() }
@@ -54,12 +54,14 @@ final class AppModelControlAdapterTests: XCTestCase {
             manufacturer: "Tests",
             channelCount: 1
         )
+        let paths = AppPaths(homeDirectory: folder, applicationSupportRoot: folder)
+        try RecordingPendingStore(root: paths.pendingRecordingsDirectory).prepareRoot()
         let model = makeModel(
             microphone: microphone,
             outputFolder: folder,
             recorder: engine,
             teamsAutoMeetingCoordinator: coordinator,
-            appPaths: .init(homeDirectory: folder, applicationSupportRoot: folder)
+            appPaths: paths
         )
         model.systemAudioPermission = .granted
         model.microphonePermission = .granted
@@ -68,8 +70,18 @@ final class AppModelControlAdapterTests: XCTestCase {
         _ = await adapter.handle(.init(
             requestID: "auto-on", command: .setAuto, argument: "on"
         ))
-        coordinator.handleMeetingState(isInMeeting: true)
-        await ticker.fireAndWaitForAcknowledgement()
+        let app = CaptureApplication(processID: 42, bundleIdentifier: "com.microsoft.teams2", name: "Teams")
+        source.teamsWindows = [.init(identity: .init(processID: app.processID, windowID: 17),
+                                    title: "Weekly sync", frame: CGRect(x: 0, y: 0, width: 1280, height: 720),
+                                    isOnScreen: true, layer: 0)]
+        model.captureSelection = .init(mode: .selectedApplication, selectedBundleIdentifier: app.bundleIdentifier)
+        model.availableCaptureApplications = [app]
+        model.resolvedCaptureSelection = .application(app)
+        for _ in 0..<3 { await model.refreshTeamsScreenCaptureNow() }
+        XCTAssertEqual(model.teamsLocalMeetingDetectionState, .detected(.high))
+        guard await ticker.fireAndWaitForAcknowledgement() else {
+            return XCTFail("Countdown did not consume its tick")
+        }
         await waitUntil {
             engine.isRecording
                 && model.recordingOwnership == .teamsAutomatic
@@ -220,7 +232,7 @@ final class AppModelControlAdapterTests: XCTestCase {
         )
         XCTAssertNil(idleStatus.autoMeetingCountdownSeconds)
 
-        let startTicker = ControlAdapterManualTicker()
+        let startTicker = TeamsTestTicker()
         let startCoordinator = TeamsAutoMeetingCoordinator(
             startCountdownSeconds: 4,
             tick: { await startTicker.waitForTick() }
@@ -238,7 +250,7 @@ final class AppModelControlAdapterTests: XCTestCase {
         XCTAssertEqual(startStatus.autoMeetingState, "startCountdown")
         XCTAssertEqual(startStatus.autoMeetingCountdownSeconds, 4)
 
-        let ticker = ControlAdapterManualTicker()
+        let ticker = TeamsTestTicker()
         let stopCoordinator = TeamsAutoMeetingCoordinator(
             startCountdownSeconds: 1,
             stopDebounceSeconds: 7,
@@ -246,7 +258,9 @@ final class AppModelControlAdapterTests: XCTestCase {
         )
         stopCoordinator.setEnabled(true)
         stopCoordinator.handleMeetingState(isInMeeting: true)
-        await ticker.fireAndWaitForAcknowledgement()
+        guard await ticker.fireAndWaitForAcknowledgement() else {
+            return XCTFail("Countdown did not consume its tick")
+        }
         await waitUntil { stopCoordinator.state == .starting }
         stopCoordinator.automaticStartSucceeded()
         let stopModel = makeModel(
@@ -349,7 +363,8 @@ private final class ControlAdapterCaptureSource: CaptureSourceProtocol, @uncheck
     private(set) var startCount = 0
 
     func refreshContent() async throws -> [CaptureApplication] { [] }
-    func refreshTeamsWindows() async throws -> [TeamsWindowSnapshot] { [] }
+    var teamsWindows: [TeamsWindowSnapshot] = []
+    func refreshTeamsWindows() async throws -> [TeamsWindowSnapshot] { teamsWindows }
     func reconnect(selection _: ResolvedCaptureSelection) async throws {}
     func updateVideoTarget(_: TeamsWindowIdentity?) async throws -> CaptureFilterRevision {
         .init(sessionGeneration: 0, revision: 0)
@@ -394,20 +409,5 @@ private final class ControlAdapterVirtualMicPublisher: VirtualMicPublishing {
 
     func stop() {
         state = .stopped
-    }
-}
-
-private actor ControlAdapterManualTicker {
-    private var continuations: [CheckedContinuation<Void, Never>] = []
-
-    func waitForTick() async {
-        await withCheckedContinuation { continuations.append($0) }
-    }
-
-    func fireAndWaitForAcknowledgement() async {
-        while continuations.isEmpty {
-            await Task.yield()
-        }
-        continuations.removeFirst().resume()
     }
 }

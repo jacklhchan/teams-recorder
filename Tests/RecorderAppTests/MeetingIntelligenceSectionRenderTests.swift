@@ -569,10 +569,16 @@ private final class MeetingIntelligenceSectionRenderHost {
         hostingView = NSHostingView(rootView: .init(state: state, reduceMotion: reduceMotion))
         hostingView.frame = NSRect(x: 0, y: 0, width: 520, height: 260)
         window = NSWindow(contentRect: hostingView.bounds, styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
         window.contentView = hostingView
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
         RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+    }
+
+    isolated deinit {
+        window.contentView = nil
+        window.close()
     }
 
     func contains(_ identifier: String) -> Bool { marker(identifier) != nil }

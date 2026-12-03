@@ -1548,23 +1548,20 @@ final class RecorderWorkspaceRenderTests: XCTestCase {
         fixture.model.requestTranscriptionOptions(
             sessionID: fixture.session.id
         )
-        host.render()
-
-        XCTAssertEqual(
-            host.toolbarItemIsEnabled(label: "Upload Audio"),
-            false
-        )
+        try waitUntil(timeout: 2, message: "pending sheet to disable Upload Audio") {
+            host.containsAccessibilityIdentifier(RecorderActionID.transcriptionSheet)
+                && host.toolbarItemIsEnabled(label: "Upload Audio") == false
+        }
         let draft = try XCTUnwrap(
             fixture.model.transcriptionRequestDraft
         )
         fixture.model.cancelTranscriptionRequest(
             expectedDraftID: draft.id
         )
-        host.render()
-        XCTAssertEqual(
-            host.toolbarItemIsEnabled(label: "Upload Audio"),
-            true
-        )
+        try waitUntil(timeout: 2, message: "dismissed sheet to restore Upload Audio") {
+            !host.containsAccessibilityIdentifier(RecorderActionID.transcriptionSheet)
+                && host.toolbarItemIsEnabled(label: "Upload Audio") == true
+        }
     }
 
     func testTranscriptionSheetSubmitsSelectedLanguageAndPrompt() throws {
@@ -1590,7 +1587,9 @@ final class RecorderWorkspaceRenderTests: XCTestCase {
             forButton: "recorder.row.more.\(rowID)",
             itemIdentifier: "recorder.row.transcribe.\(rowID)"
         ))
-        XCTAssertTrue(host.containsAccessibilityIdentifier(RecorderActionID.transcriptionSheet))
+        try waitUntil(timeout: 2, message: "transcription sheet controls to mount") {
+            host.containsAccessibilityIdentifier(RecorderActionID.transcriptionSubmit)
+        }
         XCTAssertEqual(
             host.transcriptionPickerValue(for: RecorderActionID.transcriptionLanguage),
             MeetingLanguage.cantonese.rawValue
@@ -1640,7 +1639,9 @@ final class RecorderWorkspaceRenderTests: XCTestCase {
             forButton: "recorder.row.more.\(rowID)",
             itemIdentifier: "recorder.row.transcribe.\(rowID)"
         ))
-        XCTAssertTrue(host.containsAccessibilityIdentifier(RecorderActionID.transcriptionSheet))
+        try waitUntil(timeout: 2, message: "overlap test submit button to mount") {
+            host.containsAccessibilityIdentifier(RecorderActionID.transcriptionSubmit)
+        }
 
         let probe = RenderButtonPressProbe()
         let unrelatedButton = NSButton(
@@ -1720,6 +1721,21 @@ final class RecorderWorkspaceRenderTests: XCTestCase {
         )
     }
 
+    private func submitOfferedTranscription(
+        in host: WorkspaceHost, fixture: RecordingsMeetingIntelligenceRenderFixture
+    ) throws {
+        XCTAssertEqual(fixture.model.transcriptionRequestDraft?.sessionID, fixture.session.id)
+        XCTAssertNil(fixture.model.transcribingSessionID)
+        try waitUntil(timeout: 2, message: "per-job transcription submit control") {
+            host.containsAccessibilityIdentifier(RecorderActionID.transcriptionSubmit)
+        }
+        XCTAssertTrue(host.click(atAccessibilityFrame: RecorderActionID.transcriptionSubmit))
+        try waitUntil(timeout: 2, message: "transcription started and sheet dismissed") {
+            fixture.model.transcribingSessionID == fixture.session.id
+                && !host.containsAccessibilityIdentifier(RecorderActionID.transcriptionSheet)
+        }
+    }
+
     func testRecordingsNativeMenuRoutesEnabledTranscriptionAndTranscriptActions() throws {
         let fixture = try RecordingsMeetingIntelligenceRenderFixture()
         defer { fixture.remove() }
@@ -1755,6 +1771,7 @@ final class RecorderWorkspaceRenderTests: XCTestCase {
             forButton: moreID,
             itemIdentifier: "recorder.row.transcribe.\(rowID)"
         ))
+        try submitOfferedTranscription(in: host, fixture: fixture)
         XCTAssertEqual(
             fixture.model.transcriptionFeature.presentation.transcribingSessionID,
             fixture.session.id
@@ -1880,6 +1897,7 @@ final class RecorderWorkspaceRenderTests: XCTestCase {
         ))
 
         XCTAssertTrue(host.invokeCapturedNativeMenuAction(capturedTranscribe))
+        try submitOfferedTranscription(in: host, fixture: fixture)
         XCTAssertEqual(
             fixture.model.transcriptionFeature.presentation.transcribingSessionID,
             fixture.session.id
@@ -1923,6 +1941,7 @@ final class RecorderWorkspaceRenderTests: XCTestCase {
             forButton: moreID,
             itemIdentifier: "recorder.row.transcribe.\(rowID)"
         ))
+        try submitOfferedTranscription(in: host, fixture: fixture)
         let capturedCancel = try XCTUnwrap(host.captureNativeMenuAction(
             forButton: moreID,
             itemIdentifier: cancelID
@@ -1942,6 +1961,7 @@ final class RecorderWorkspaceRenderTests: XCTestCase {
         )
 
         XCTAssertTrue(host.invokeCapturedNativeMenuAction(capturedCancel))
+        XCTAssertNil(fixture.model.transcriptionRequestDraft, "A stale Cancel action must not open a fresh Transcribe sheet.")
         XCTAssertEqual(capturedCancel.item.accessibilityIdentifier(), cancelID)
         XCTAssertNil(
             fixture.model.transcriptionFeature.presentation.transcribingSessionID,
@@ -3525,6 +3545,12 @@ fileprivate struct NativeMenuItemSnapshot: Equatable {
     let isEnabled: Bool
 }
 
+@MainActor
+private final class RenderLanguageMenuSelection {
+    var menu: NSMenu?
+    var dispatched = false
+}
+
 fileprivate struct CapturedNativeMenuAction {
     let item: NSMenuItem
     let target: AnyObject
@@ -3815,38 +3841,74 @@ final class WorkspaceHost {
         _ identifier: String,
         value: String
     ) -> Bool {
-        guard let markerFrame = frame(forAccessibilityIdentifier: identifier),
-              let picker = renderedRoots
-                  .flatMap({ allViews(startingAt: $0) })
-                  .compactMap({ $0 as? NSPopUpButton })
-                  .first(where: {
-                      !$0.isHidden && markerFrame.intersects($0.accessibilityFrame())
-                  }),
-              let language = MeetingLanguage(rawValue: value),
-              let item = picker.itemArray.first(where: {
-                  $0.title == language.displayName
-              }), let action = item.action else {
-            return false
+        guard let language = MeetingLanguage(rawValue: value),
+              let target = accessibilityTarget(forAccessibilityIdentifier: identifier) else { return false }
+        let frame = target.element.accessibilityFrame()
+        guard !frame.isEmpty else { return false }
+        let point = target.window.convertPoint(fromScreen: CGPoint(x: frame.midX, y: frame.midY))
+        func mouse(_ type: NSEvent.EventType) -> NSEvent? {
+            NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                               timestamp: ProcessInfo.processInfo.systemUptime,
+                               windowNumber: target.window.windowNumber, context: nil,
+                               eventNumber: 1, clickCount: 1, pressure: 1)
         }
-        let didSend = NSApp.sendAction(action, to: item.target, from: item)
+        guard let down = mouse(.leftMouseDown), let up = mouse(.leftMouseUp) else { return false }
+        // SwiftUI creates the NSMenu on the next run-loop turn. Its picker
+        // has an accessibility value but need not have an NSPopUpButton view.
+        let selection = RenderLanguageMenuSelection()
+        let windowNumber = target.window.windowNumber
+        let observer = NotificationCenter.default.addObserver(
+            forName: NSMenu.didBeginTrackingNotification, object: nil, queue: nil
+        ) { note in
+            MainActor.assumeIsolated { selection.menu = note.object as? NSMenu }
+        }
+        let select = Timer(timeInterval: 0.05, repeats: true) { timer in
+            MainActor.assumeIsolated {
+                guard let menu = selection.menu,
+                      MeetingLanguage.allCases.allSatisfy({ menu.item(withTitle: $0.displayName) != nil }),
+                      let item = menu.item(withTitle: language.displayName), item.isEnabled,
+                      let action = item.action else { return }
+                timer.invalidate()
+                menu.cancelTrackingWithoutAnimation()
+                selection.dispatched = NSApp.sendAction(action, to: item.target, from: item)
+            }
+        }
+        // An unavailable menu item must fail the assertion and release the
+        // native tracking loop so the rest of the suite can still run.
+        let escape = Timer(timeInterval: 1, repeats: false) { _ in
+            MainActor.assumeIsolated {
+                selection.menu?.cancelTrackingWithoutAnimation()
+                if let event = NSEvent.keyEvent(
+                    with: .keyDown, location: .zero, modifierFlags: [],
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: windowNumber,
+                    context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}",
+                    isARepeat: false, keyCode: 53
+                ) {
+                    NSApp.postEvent(event, atStart: true)
+                }
+            }
+        }
+        RunLoop.main.add(select, forMode: .eventTracking)
+        RunLoop.main.add(escape, forMode: .eventTracking)
+        defer {
+            select.invalidate()
+            escape.invalidate()
+            NotificationCenter.default.removeObserver(observer)
+        }
+        NSApp.postEvent(up, atStart: true)
+        target.window.sendEvent(down)
+        // Some controls consume mouse-up while tracking. Deliver the matching
+        // release if it is still queued before operating the next sheet button.
+        if let release = NSApp.nextEvent(matching: .leftMouseUp, until: .now, inMode: .default, dequeue: true) {
+            target.window.sendEvent(release)
+        }
         render()
-        return didSend
+        return selection.dispatched && transcriptionPickerValue(for: identifier) == value
     }
 
     func transcriptionPickerValue(for identifier: String) -> String? {
-        guard let markerFrame = frame(forAccessibilityIdentifier: identifier),
-              let picker = renderedRoots
-                  .flatMap({ allViews(startingAt: $0) })
-                  .compactMap({ $0 as? NSPopUpButton })
-                  .first(where: {
-                      !$0.isHidden && markerFrame.intersects($0.accessibilityFrame())
-                  }),
-              let title = picker.selectedItem?.title else {
-            return nil
-        }
-        return MeetingLanguage.allCases.first {
-            $0.displayName == title
-        }?.rawValue
+        guard let title = transcriptionPickerMarkerAccessibilityValue(for: identifier) else { return nil }
+        return MeetingLanguage.allCases.first { $0.displayName == title }?.rawValue
     }
 
     func transcriptionPickerMarkerAccessibilityValue(

@@ -10,22 +10,22 @@ struct RecordingOutputURLs: Equatable {
     let partialMP4: URL
     let finalMP4: URL
     let audioBackup: URL
-    let recoveredM4A: URL
+    let recoveredAudio: URL
 
     init(folder: URL) {
         self.folder = folder
         partialMP4 = folder.appendingPathComponent("recording.partial.mp4")
         finalMP4 = folder.appendingPathComponent("recording.mp4")
-        audioBackup = folder.appendingPathComponent("recording.audio-backup.m4a")
-        recoveredM4A = folder.appendingPathComponent("recording.m4a")
+        audioBackup = folder.appendingPathComponent("recording.audio-backup.caf")
+        recoveredAudio = folder.appendingPathComponent("recording.caf")
     }
 
-    init(folder: URL, partialMP4: URL, finalMP4: URL, audioBackup: URL, recoveredM4A: URL) {
+    init(folder: URL, partialMP4: URL, finalMP4: URL, audioBackup: URL, recoveredAudio: URL) {
         self.folder = folder
         self.partialMP4 = partialMP4
         self.finalMP4 = finalMP4
         self.audioBackup = audioBackup
-        self.recoveredM4A = recoveredM4A
+        self.recoveredAudio = recoveredAudio
     }
 }
 
@@ -87,7 +87,7 @@ protocol RecordingMediaFileOperating: AnyObject {
     func rollbackOwnedPromotion(_ destination: URL, to source: URL) throws
     func remove(_ url: URL) throws
     func validateMP4(_ url: URL) async throws
-    func validateM4A(_ url: URL) throws
+    func validateSafetyAudio(_ url: URL) throws
 }
 
 enum RecordingMediaFinalizationError: Error, Equatable {
@@ -113,7 +113,7 @@ enum RecordingMediaFileError: Error, LocalizedError, Equatable {
     case crossDevice(source: URL, destination: URL)
     case posix(operation: String, source: URL, destination: URL?, errno: Int32)
     case invalidMP4(URL)
-    case invalidM4A(URL)
+    case invalidSafetyAudio(URL)
 
     var errorDescription: String? {
         switch self {
@@ -124,7 +124,7 @@ enum RecordingMediaFileError: Error, LocalizedError, Equatable {
         case .crossDevice: return "Promotion cannot cross devices"
         case .posix(let operation, _, _, let code): return "\(operation) failed with errno \(code)"
         case .invalidMP4(let url): return "Invalid MP4: \(url.lastPathComponent)"
-        case .invalidM4A(let url): return "Invalid M4A: \(url.lastPathComponent)"
+        case .invalidSafetyAudio(let url): return "Invalid safety audio: \(url.lastPathComponent)"
         }
     }
 }
@@ -215,14 +215,14 @@ final class ProductionRecordingMediaFileOperations: RecordingMediaFileOperating 
         }
     }
 
-    func validateM4A(_ url: URL) throws {
+    func validateSafetyAudio(_ url: URL) throws {
         let file = try AVAudioFile(forReading: url)
         guard file.length > 0,
               file.processingFormat.sampleRate.isFinite,
               file.processingFormat.sampleRate > 0,
               file.processingFormat.channelCount == 2,
-              file.fileFormat.streamDescription.pointee.mFormatID == kAudioFormatMPEG4AAC else {
-            throw RecordingMediaFileError.invalidM4A(url)
+              file.fileFormat.streamDescription.pointee.mFormatID == kAudioFormatAppleIMA4 else {
+            throw RecordingMediaFileError.invalidSafetyAudio(url)
         }
     }
 
@@ -353,7 +353,7 @@ final class RecordingMediaCoordinator: RecordingMediaCoordinating, @unchecked Se
             sourceSessionID: sourceSessionID,
             recordingEpoch: recordingEpoch,
             activeFilterRevision: activeFilterRevision,
-            safetyWriterFactory: { try AACMixedAudioWriter(url: $0, bitRate: 128_000) },
+            safetyWriterFactory: { try AACMixedAudioWriter.safetyWriter(url: $0) },
             muxWriterFactory: { try MuxedMediaWriter(url: $0, profile: .production(pixelFormat: pixelFormat)) },
             fileOperations: ProductionRecordingMediaFileOperations(),
             blackFrameFactory: { try VideoFrameSurface.makeBlack(format: pixelFormat == kCVPixelFormatType_32BGRA ? .bgra : .nv12).pixelBuffer },
@@ -885,14 +885,14 @@ final class RecordingMediaCoordinator: RecordingMediaCoordinating, @unchecked Se
         }
         do {
             try safetyWriter.close()
-            try fileOperations.validateM4A(outputs.audioBackup)
-            try fileOperations.promoteNoReplace(outputs.audioBackup, to: outputs.recoveredM4A)
-            try fileOperations.validateM4A(outputs.recoveredM4A)
+            try fileOperations.validateSafetyAudio(outputs.audioBackup)
+            try fileOperations.promoteNoReplace(outputs.audioBackup, to: outputs.recoveredAudio)
+            try fileOperations.validateSafetyAudio(outputs.recoveredAudio)
         } catch {
             throw RecordingMediaFinalizationError.aggregate(mux: muxDescription, safety: String(describing: error))
         }
         return RecordingMediaOutcome(
-            finalURL: outputs.recoveredM4A,
+            finalURL: outputs.recoveredAudio,
             mediaKind: .audio,
             screenIntervals: [],
             capturedWindow: nil,
@@ -908,8 +908,8 @@ final class RecordingMediaCoordinator: RecordingMediaCoordinating, @unchecked Se
         let expected = [
             (outputs.partialMP4, "recording.partial.mp4"),
             (outputs.finalMP4, "recording.mp4"),
-            (outputs.audioBackup, "recording.audio-backup.m4a"),
-            (outputs.recoveredM4A, "recording.m4a")
+            (outputs.audioBackup, "recording.audio-backup.caf"),
+            (outputs.recoveredAudio, "recording.caf")
         ]
         return expected.allSatisfy { url, name in
             let candidate = url.standardizedFileURL

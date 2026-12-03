@@ -1,0 +1,120 @@
+import Darwin
+import XCTest
+@testable import RecorderApp
+
+final class CaptionRuntimeTests: XCTestCase {
+    func testConfiguredRuntimeTakesPriorityAndMissingOverrideFailsClosed() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: root) }
+        let bin = root.appendingPathComponent("python/bin")
+        try fm.createDirectory(at: bin, withIntermediateDirectories: true)
+        let installed = bin.appendingPathComponent("python3.13")
+        try fm.createSymbolicLink(at: installed, withDestinationURL: URL(fileURLWithPath: "/bin/sh"))
+        let runtime = RecorderSpeechRuntime(environment: [:])
+        XCTAssertEqual(runtime.captionPython(root: root), installed)
+        let missing = root.appendingPathComponent("missing")
+        let custom = RecorderSpeechRuntime(environment: ["RECORDER_CAPTION_PYTHON": missing.path,
+                                                        "RECORDER_CAPTION_MODEL_17": root.path])
+        XCTAssertNil(custom.captionPython(root: root))
+        XCTAssertEqual(custom.captionModel(root: root, engine: .qwenHK17).path, root.path)
+    }
+
+    func testVersionMatchedAlignmentDiscoveryAndExplicitMissingRuntime() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: root) }
+        let model = root.appendingPathComponent("Alignment Models/" + QwenTranscriptReviewAligner.modelName)
+        let runtimes = root.appendingPathComponent("oMLX.app/Contents/Resources/Python")
+        let bin = runtimes.appendingPathComponent("cpython-3.12/bin")
+        let modules = runtimes.appendingPathComponent("framework-mlx-base/lib/python3.12/site-packages")
+        for directory in [model, bin, modules] { try fm.createDirectory(at: directory, withIntermediateDirectories: true) }
+        try Data().write(to: model.appendingPathComponent("config.json"))
+        let python = bin.appendingPathComponent("python3.12")
+        try fm.createSymbolicLink(at: python, withDestinationURL: URL(fileURLWithPath: "/bin/sh"))
+        let runtime = RecorderSpeechRuntime(environment: [:], applicationRoots: [root])
+        let actual = try XCTUnwrap(runtime.alignment(support: root))
+        XCTAssertEqual(actual.python, python)
+        XCTAssertEqual(actual.packages?.path, modules.path)
+        let missing = RecorderSpeechRuntime(environment: ["RECORDER_ALIGNMENT_PYTHON": "/missing/python"], applicationRoots: [root])
+        XCTAssertNil(missing.alignment(support: root))
+    }
+
+    @MainActor
+    func testCaptionWindowDoesNotRetainItsModel() {
+        weak var observed: MeetingCaptions?
+        autoreleasepool {
+            let captions = MeetingCaptions(preferences: UserDefaults(suiteName: UUID().uuidString)!)
+            observed = captions
+            captions.showWindow()
+        }
+        XCTAssertNil(observed)
+    }
+
+    func testReviewedFilePrefersNewNameAndCanOpenLegacyDraft() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        let old = root.appendingPathComponent("Live Transcript - Codex.txt")
+        try Data("first".utf8).write(to: old)
+        XCTAssertEqual(TranscriptDocumentStore.reviewedDraftURL(in: root), old)
+        let reviewed = root.appendingPathComponent("Live Transcript - Reviewed.txt")
+        try Data("second".utf8).write(to: reviewed)
+        XCTAssertEqual(TranscriptDocumentStore.reviewedDraftURL(in: root), reviewed)
+    }
+
+    func testOwnedGroupCleanupReachesDescendantWhileOtherWorkerSurvives() throws {
+        let unrelated = Process()
+        unrelated.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        unrelated.arguments = ["20"]
+        try unrelated.run()
+        defer { unrelated.terminate(); unrelated.waitUntilExit() }
+        let input = Pipe(), output = Pipe()
+        let worker = try OwnedCaptionWorker(executable: URL(fileURLWithPath: "/bin/sh"),
+            arguments: ["-c", "trap '' TERM; sleep 20 & echo $!; wait"], input: input, output: output)
+        defer { worker.stop() }
+        let child = try XCTUnwrap(Int32(String(decoding: output.fileHandleForReading.availableData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)))
+        XCTAssertEqual(getpgid(child), worker.pid)
+        worker.stop()
+        worker.stop()
+        let deadline = Date().addingTimeInterval(3)
+        while kill(child, 0) == 0 && Date() < deadline { Thread.sleep(forTimeInterval: 0.02) }
+        XCTAssertEqual(kill(child, 0), -1)
+        XCTAssertTrue(unrelated.isRunning)
+    }
+}
+
+extension TranscriptReviewClientTests {
+    @MainActor
+    func testLiveRevisionUsesSelectedLLMAndBlocksAfterPrivacyEnabled() async throws {
+        let settings = UserDefaults(suiteName: UUID().uuidString)!
+        let privacy = PrivacyModePolicy(defaults: settings)
+        let transport = CaptionFixtureTransport()
+        let snapshot = try OpenAICompatibleProviderSnapshot.validated(profile: .hktValidated(groupID: "77", asrModel: "speech", llmModel: "fixture-llm", language: "yue", prompt: ""), apiKey: "fixture-key")
+        let provider = CaptionRevisionProvider(transport: transport)
+        let batch = CaptionRevisionBatch(preceding: [], targets: [.init(id: 0, prefix: "我：", text: "example")], following: [])
+        let review = provider.reviewer(snapshot: snapshot, privacy: privacy)
+        let response = try await review(batch)
+        XCTAssertEqual(response.first?.text, "Example")
+        let requests = await transport.requests
+        let request = try XCTUnwrap(requests.first)
+        XCTAssertEqual(request.url, snapshot.profile.baseURL.appendingPathComponent("chat/completions"))
+        XCTAssertEqual(request.value(forHTTPHeaderField: "X-API-KEY"), "fixture-key")
+        let body = try XCTUnwrap(JSONSerialization.jsonObject(with: try XCTUnwrap(request.httpBody)) as? [String: Any])
+        XCTAssertEqual(body["model"] as? String, "fixture-llm")
+        privacy.setEnabled(true)
+        do { _ = try await review(batch); XCTFail("Local Only must block transport") } catch {}
+        let after = await transport.requests
+        XCTAssertEqual(after.count, 1)
+    }
+}
+
+private actor CaptionFixtureTransport: ProviderHTTPTransport {
+    var requests: [URLRequest] = []
+    func response(for request: URLRequest, maximumBodyBytes: Int) async throws -> (Data, HTTPURLResponse) {
+        requests.append(request)
+        let envelope = ["choices": [["finish_reason": "stop", "message": ["content": #"{"edits":[{"id":0,"text":"Example"}]}"#]]]]
+        return (try JSONSerialization.data(withJSONObject: envelope), HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+    }
+}

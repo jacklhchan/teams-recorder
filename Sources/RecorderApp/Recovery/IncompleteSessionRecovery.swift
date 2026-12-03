@@ -1,3 +1,4 @@
+import AudioToolbox
 import AVFoundation
 import Darwin
 import Foundation
@@ -38,37 +39,62 @@ struct IncompleteSessionRecovery {
 
     /// Pending-session recovery deliberately operates on the retained descriptor.
     /// It does not use `displayURL`, which may have been replaced after admission.
-    func recover(in session: RecordingPendingSession) {
-        let finalName = "recording.m4a"
-        let backupName = "recording.audio-backup.m4a"
-        var observed = stat()
-        guard fstatat(session.fileDescriptor, backupName, &observed, AT_SYMLINK_NOFOLLOW) == 0,
-              (observed.st_mode & S_IFMT) == S_IFREG,
-              !hasAnyFinal(in: session.fileDescriptor) else { return }
-        let descriptor = openat(session.fileDescriptor, backupName, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
-        guard descriptor >= 0 else { return }
+    private static let safetyFormats = ["caf", "m4a"]
+
+    @discardableResult
+    func recover(in session: RecordingPendingSession) -> Bool {
+        guard promoteSafetyAudio(in: session) else { return false }
+        let store = RecordingPendingStore(root: session.displayURL.deletingLastPathComponent())
+        try? store.markAudioRecovered(in: session)
+        return true
+    }
+
+    // A durable capture journal also covers termination between the exclusive rename
+    // and the metadata commit, or just after successful MP4 finalization.
+    func recoverJournaledCapture(in session: RecordingPendingSession, store: RecordingPendingStore,
+                                 source: RecordingSource) throws {
+        _ = promoteSafetyAudio(in: session)
+        let directory = session.fileDescriptor
+        if !regularFile(named: "recording.mp4", in: directory),
+           Self.safetyFormats.contains(where: { regularFile(named: "recording.\($0)", in: directory) }) {
+            try store.markAudioRecovered(in: session, source: source)
+        } else if regularFile(named: "recording.mp4", in: directory) {
+            try store.updateRecordingSourceMetadata(source, in: session)
+        }
+    }
+
+    private func promoteSafetyAudio(in session: RecordingPendingSession) -> Bool {
+        guard !hasAnyFinal(in: session.fileDescriptor) else { return false }
+        return Self.safetyFormats.contains { promoteBackup(in: session, extension: $0) }
+    }
+
+    private func promoteBackup(in session: RecordingPendingSession, extension ext: String) -> Bool {
+        let directory = session.fileDescriptor
+        let backupName = "recording.audio-backup.\(ext)"
+        let finalName = "recording.\(ext)"
+        let descriptor = openat(directory, backupName, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+        guard descriptor >= 0 else { return false }
         defer { Darwin.close(descriptor) }
         var opened = stat()
-        guard fstat(descriptor, &opened) == 0,
-              sameIdentity(observed, opened),
-              descriptorBackupValidator(descriptor) else { return }
-        var immediatelyBeforeRename = stat()
-        guard fstatat(session.fileDescriptor, backupName, &immediatelyBeforeRename, AT_SYMLINK_NOFOLLOW) == 0,
-              sameIdentity(opened, immediatelyBeforeRename) else { return }
-        _ = renameatx_np(session.fileDescriptor, backupName, session.fileDescriptor, finalName, UInt32(RENAME_EXCL))
+        guard fstat(descriptor, &opened) == 0, (opened.st_mode & S_IFMT) == S_IFREG,
+              descriptorBackupValidator(descriptor) else { return false }
+        var current = stat()
+        guard fstatat(directory, backupName, &current, AT_SYMLINK_NOFOLLOW) == 0,
+              sameIdentity(opened, current), !hasAnyFinal(in: directory) else { return false }
+        return renameatx_np(directory, backupName, directory, finalName, UInt32(RENAME_EXCL)) == 0
     }
 
     private func recoverSession(in folder: URL) {
-        let finalM4A = folder.appendingPathComponent("recording.m4a")
         guard RecordingSessionStore.recordingURL(in: folder) == nil else { return }
-
-        let backup = folder.appendingPathComponent("recording.audio-backup.m4a")
-        guard isValidBackup(backup) else { return }
-        guard promoteNoReplace(backup, to: finalM4A) else { return }
-
-        var metadata = RecordingSessionMetadataStore.load(in: folder)
-        metadata.recoveryState = .recoveredAfterInterruption
-        try? metadataSaver(metadata, folder)
+        for ext in Self.safetyFormats {
+            let backup = folder.appendingPathComponent("recording.audio-backup.\(ext)")
+            let final = folder.appendingPathComponent("recording.\(ext)")
+            guard isValidBackup(backup), promoteNoReplace(backup, to: final) else { continue }
+            var metadata = RecordingSessionMetadataStore.load(in: folder)
+            metadata.recoveryState = .recoveredAfterInterruption
+            try? metadataSaver(metadata, folder)
+            return
+        }
     }
 
     private func isValidBackup(_ url: URL) -> Bool {
@@ -119,12 +145,33 @@ struct IncompleteSessionRecovery {
     }
 
     private static func liveDescriptorBackupValidator(_ descriptor: Int32) -> Bool {
-        guard let file = try? AVAudioFile(forReading: URL(fileURLWithPath: "/dev/fd/\(descriptor)")),
-              file.length > 0,
-              file.processingFormat.sampleRate.isFinite,
-              file.processingFormat.sampleRate > 0,
-              file.processingFormat.channelCount >= 1 else { return false }
-        return true
+        // AudioFile probes bytes from the already admitted inode, including
+        // legacy M4A and unfinalized, packet-aligned CAF. No path is reopened.
+        var fd = descriptor
+        return withUnsafeMutablePointer(to: &fd) { context in
+            var file: AudioFileID?
+            let status = AudioFileOpenWithCallbacks(context, { context, offset, count, buffer, actual in
+                let descriptor = context.assumingMemoryBound(to: Int32.self).pointee
+                var n: Int
+                repeat { n = pread(descriptor, buffer, Int(count), offset) } while n < 0 && errno == EINTR
+                guard n >= 0 else { return kAudioFileUnspecifiedError }
+                actual.pointee = UInt32(n)
+                return noErr
+            }, nil, { context in
+                var st = stat()
+                return fstat(context.assumingMemoryBound(to: Int32.self).pointee, &st) == 0 ? st.st_size : 0
+            }, nil, 0, &file)
+            guard status == noErr, let file else { return false }
+            defer { AudioFileClose(file) }
+            var packets: UInt64 = 0
+            var size = UInt32(MemoryLayout.size(ofValue: packets))
+            guard AudioFileGetProperty(file, kAudioFilePropertyAudioDataPacketCount, &size, &packets) == noErr,
+                  packets > 0 else { return false }
+            var format = AudioStreamBasicDescription()
+            size = UInt32(MemoryLayout.size(ofValue: format))
+            return AudioFileGetProperty(file, kAudioFilePropertyDataFormat, &size, &format) == noErr
+                && format.mSampleRate.isFinite && format.mSampleRate > 0 && format.mChannelsPerFrame > 0
+        }
     }
 
     private func sameIdentity(_ lhs: stat, _ rhs: stat) -> Bool {

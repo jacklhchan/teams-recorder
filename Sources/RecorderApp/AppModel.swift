@@ -16,6 +16,7 @@ enum RecorderControlActionOutcome: Equatable {
 }
 
 private struct ActiveRecordingPublicationContext {
+    let id: UUID
     let destinationIdentity: RecordingDestinationIdentity
     let workspaceFence: WorkspacePublicationFence
     let retainedSession: RecordingPendingSession
@@ -84,7 +85,7 @@ final class AppModel: ObservableObject {
     @Published private(set) var isImportingAudioForTranscription = false
     @Published private(set) var transcriptionRequestDraft: TranscriptionRequestDraft?
     @Published var lastHealthReport: RecordingHealthReport?
-    @Published private(set) var lastRecordingSavedAsM4A = false
+    @Published private(set) var lastRecordingSavedAsAudioFallback = false
     @Published var isRunningTestRecording = false
     @Published private(set) var inputMuteControlAvailable = false
     @Published private(set) var virtualMicInstallationState: VirtualMicInstallationState = .absent
@@ -104,7 +105,7 @@ final class AppModel: ObservableObject {
     @Published private(set) var teamsManualWindowIdentity: TeamsWindowIdentity?
     @Published private(set) var teamsScreenCaptureCandidates: [TeamsWindowDescriptor] = []
 
-    let captions = MeetingCaptions()
+    let captions: MeetingCaptions
     let recorder: RecordingEngine
     let privacyModePolicy: PrivacyModePolicy
     let dotSharingFeature: DotSharingFeatureModel
@@ -478,9 +479,14 @@ final class AppModel: ObservableObject {
                 profiles: OpenAICompatibleProviderProfileStore(defaults: defaults),
                 secureStore: KeychainSecureValueStore()
             )
-        transcriptReviewService = TranscriptReviewService(
+        let activeReviewService = TranscriptReviewService(
             repository: activeProviderRepository, privacy: activePrivacyModePolicy
         )
+        transcriptReviewService = activeReviewService
+        captions = MeetingCaptions(preferences: defaults, prepareReview: {
+            let snapshot = try activeReviewService.snapshot()
+            return CaptionRevisionProvider().reviewer(snapshot: snapshot, privacy: activePrivacyModePolicy)
+        })
         aiProviderSettingsModel = AIProviderSettingsModel(
             repository: activeProviderRepository,
             thirdPartyProcessingAdmission: activePrivacyModePolicy,
@@ -1019,6 +1025,7 @@ final class AppModel: ObservableObject {
     func shutdown() {
         guard !isShutDown else { return }
         isShutDown = true
+        captions.shutdown()
         invalidateRecordingPreflight()
         stopRecordingHealthMonitoring()
         activeRecordingReadinessWarnings = []
@@ -1960,27 +1967,19 @@ final class AppModel: ObservableObject {
             return
         }
         do {
+            let publicationID = UUID()
+            let fence = workspacePublicationFence
             try await recorder.start(
                 selection: resolvedCaptureSelection,
                 microphoneUID: selectedMicDevice?.uid,
-                baseFolder: recordingFolder
+                baseFolder: recordingFolder,
+                onAdmission: captureAdmission(id: publicationID, destination: destinationIdentity, fence: fence,
+                                              source: attempt.ownership == .teamsAutomatic ? .teamsAutomatic : .manual)
             )
             guard acceptsRecordingAttempt(attempt) else {
                 await finalizeLateRecordingStart(attempt)
                 return
             }
-            guard let retainedSession = recorder.copyAdmittedPendingSession() else {
-                _ = await recorder.stop()
-                clearActiveRecordingPublicationContext()
-                statusMessage = "Recording saved locally, but publication needs attention"
-                await completeRecordingStartAttempt(attempt)
-                return
-            }
-            activeRecordingPublicationContext = .init(
-                destinationIdentity: destinationIdentity,
-                workspaceFence: workspacePublicationFence,
-                retainedSession: retainedSession
-            )
             invalidateTeamsScreenCaptureIntent()
             isTeamsScreenCaptureRequested = false
             await refreshTeamsScreenCaptureNow()
@@ -2133,23 +2132,14 @@ final class AppModel: ObservableObject {
                 return
             }
             do {
+                let publicationID = UUID()
+                let fence = workspacePublicationFence
                 try await recorder.start(
                     selection: resolvedCaptureSelection,
                     microphoneUID: selectedMicDevice?.uid,
                     baseFolder: recordingFolder,
-                    folderPrefix: "test"
-                )
-                guard let retainedSession = recorder.copyAdmittedPendingSession() else {
-                    _ = await recorder.stop()
-                    clearActiveRecordingPublicationContext()
-                    clearTestRecordingRuntimeState()
-                    statusMessage = "Recording saved locally, but publication needs attention"
-                    return
-                }
-                activeRecordingPublicationContext = .init(
-                    destinationIdentity: destinationIdentity,
-                    workspaceFence: workspacePublicationFence,
-                    retainedSession: retainedSession
+                    folderPrefix: "test",
+                    onAdmission: captureAdmission(id: publicationID, destination: destinationIdentity, fence: fence, source: .manual)
                 )
                 guard testRecordingContinues(token) else {
                     clearTestRecordingRuntimeState()
@@ -2701,11 +2691,21 @@ final class AppModel: ObservableObject {
         let publicationContext = activeRecordingPublicationContext
         let result = await recorder.stop()
         isRunningTestRecording = false
-        clearActiveRecordingPublicationContext()
+        // A concurrent stop can return nil while the first stop still owns the writer.
+        guard !recorder.isRecording else { return }
+        if activeRecordingPublicationContext?.id == publicationContext?.id {
+            activeRecordingPublicationContext = nil
+        }
+        var enqueued = false
+        defer {
+            if !enqueued, let publicationContext {
+                recordingPublicationCoordinator.recoverStoppedCapture(publicationContext.id)
+            }
+        }
         if let result {
             lastHealthReport = result.health
-            lastRecordingSavedAsM4A =
-                result.recordingURL.lastPathComponent == "recording.m4a"
+            lastRecordingSavedAsAudioFallback =
+                ["recording.m4a", "recording.caf"].contains(result.recordingURL.lastPathComponent)
             guard let publicationContext,
                   validatesRetainedPendingSession(publicationContext, result: result) else {
                 statusMessage = "Recording saved locally, but publication needs attention"
@@ -2732,7 +2732,7 @@ final class AppModel: ObservableObject {
                 return
             }
             let request = RecordingPublicationRequest(
-                id: UUID(),
+                id: publicationContext.id,
                 sessionDirectoryName: publicationContext.retainedSession.directoryName,
                 destinationIdentity: publicationContext.destinationIdentity,
                 workspaceFence: publicationContext.workspaceFence,
@@ -2750,11 +2750,27 @@ final class AppModel: ObservableObject {
             }
             statusMessage = "Saved locally"
             recordingPublicationCoordinator.enqueue(request)
+            enqueued = true
+        } else if publicationContext != nil {
+            statusMessage = "Recording stopped before finalization. Check Recovery Center for the local copy."
         } else if automaticStopToken == nil {
             statusMessage = "No active recording."
         }
         if let automaticStopToken, !recorder.isRecording {
             completeAutomaticStopIntent(automaticStopToken)
+        }
+    }
+
+    private func captureAdmission(id: UUID, destination: RecordingDestinationIdentity,
+                                  fence: WorkspacePublicationFence, source: RecordingSource) -> (RecordingPendingSession) throws -> Void {
+        { [self] session in
+            try recordingPublicationCoordinator.recordCaptureStart(.init(
+                id: id, sessionDirectoryName: session.directoryName, destinationIdentity: destination,
+                workspaceFence: fence, source: source, health: RecordingHealthReport(), metadataWarning: nil,
+                sourceIdentity: session.identity, sourceRootIdentity: session.rootIdentity
+            ))
+            activeRecordingPublicationContext = .init(id: id, destinationIdentity: destination,
+                                                     workspaceFence: fence, retainedSession: session)
         }
     }
 
@@ -2766,7 +2782,9 @@ final class AppModel: ObservableObject {
     }
 
     private func clearActiveRecordingPublicationContext() {
+        guard !recorder.isRecording, let context = activeRecordingPublicationContext else { return }
         activeRecordingPublicationContext = nil
+        recordingPublicationCoordinator.recoverStoppedCapture(context.id)
     }
 
     private func clearActiveRecordingPublicationContextIfNotRecording() {

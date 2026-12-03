@@ -4,6 +4,20 @@ import XCTest
 
 @MainActor
 final class AppModelRecordingPublicationTests: XCTestCase {
+    func testLostWriterOutputRecoversAdmittedCaptureWithoutRestart() async throws {
+        let fixture = try AppModelPublicationFixture()
+        XCTAssertEqual(fixture.model.startRecordingFromControl(), .accepted)
+        await fixture.waitForRecorderStart()
+        let id = try XCTUnwrap(fixture.publication.admissions.single)
+        // The fixture writer finalizes to this file. A directory makes its write fail.
+        let folder = try XCTUnwrap(fixture.engine.outputFolder)
+        try FileManager.default.createDirectory(at: folder.appendingPathComponent("recording.m4a"), withIntermediateDirectories: false)
+        await fixture.model.finishRecording(playAfterStop: false)
+        XCTAssertEqual(fixture.publication.recovered, [id])
+        XCTAssertTrue(fixture.publication.requests.isEmpty)
+        XCTAssertTrue(fixture.model.statusMessage.contains("Recovery Center"))
+    }
+
     func testFatalCaptureStopPublishesExactlyOnceWithOriginalDestination() async throws {
         let fixture = try AppModelPublicationFixture()
         _ = fixture.model.startRecordingFromControl()
@@ -500,6 +514,11 @@ private final class AppModelPublicationFixture {
 
 @MainActor
 private final class PublicationCoordinatorSpy: RecordingPublicationCoordinating {
+    private(set) var admissions: [UUID] = []
+    private(set) var recovered: [UUID] = []
+    func recordCaptureStart(_ request: RecordingPublicationRequest) throws { admissions.append(request.id) }
+    func recoverStoppedCapture(_ id: UUID) { recovered.append(id) }
+
     var presentation = RecordingPublicationPresentation(stateText: "Up to date", pendingCount: 0, waitingCount: 0, needsAttentionCount: 0)
     var onPresentationChange: ((RecordingPublicationPresentation) -> Void)?
     var recoveryCenterSnapshot = RecoveryCenterSnapshot(

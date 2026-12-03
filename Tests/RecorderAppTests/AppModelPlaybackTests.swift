@@ -132,7 +132,7 @@ final class AppModelPlaybackTests: XCTestCase {
         window.contentView = nil
     }
 
-    func testContentViewRetainsOnePresenterPairAndVideoPlaybackStaysOutsideWorkspace() async throws {
+    func testRuntimeRetainsOnePresenterPairAndVideoPlaybackStaysOutsideWorkspace() async throws {
         let coordinator = FakePlaybackCoordinator()
         let model = makeModel(playbackCoordinator: coordinator)
         let session = makeSession(
@@ -143,11 +143,15 @@ final class AppModelPlaybackTests: XCTestCase {
         let countdownFactory = CountdownPresenterFactorySpy()
         let playbackFactory = PlaybackPresenterFactorySpy()
         let navigationDriver = ContentViewNavigationDriver()
+        let runtime = AppRuntime(
+            model: model,
+            autoMeetingPanelFactory: countdownFactory,
+            playbackWindowPresenterFactory: playbackFactory
+        )
+        defer { runtime.shutdown() }
         let hostingView = NSHostingView(
             rootView: ContentView(
                 model: model,
-                autoMeetingPanelFactory: countdownFactory,
-                playbackWindowPresenterFactory: playbackFactory,
                 navigationOverride: Binding(
                     get: { navigationDriver.navigation },
                     set: { navigationDriver.navigation = $0 }
@@ -214,7 +218,7 @@ final class AppModelPlaybackTests: XCTestCase {
         XCTAssertEqual(playbackFactory.makeCount, 1)
     }
 
-    func testContentViewPresenterLifecycleDismissesForStateStopTerminationAndDisappearance() async throws {
+    func testMainWindowClosingKeepsPlaybackControlsAndSubsequentCountdownUntilRuntimeShutdown() async throws {
         let playbackCoordinator = FakePlaybackCoordinator()
         let autoMeetingCoordinator = TeamsAutoMeetingCoordinator()
         let model = makeModel(
@@ -227,13 +231,12 @@ final class AppModelPlaybackTests: XCTestCase {
         )
         let countdownFactory = CountdownPresenterFactorySpy()
         let playbackFactory = PlaybackPresenterFactorySpy()
-        let hostingView = NSHostingView(
-            rootView: ContentView(
-                model: model,
-                autoMeetingPanelFactory: countdownFactory,
-                playbackWindowPresenterFactory: playbackFactory
-            )
+        let runtime = AppRuntime(
+            model: model,
+            autoMeetingPanelFactory: countdownFactory,
+            playbackWindowPresenterFactory: playbackFactory
         )
+        let hostingView = NSHostingView(rootView: ContentView(model: model))
         hostingView.frame = NSRect(x: 0, y: 0, width: 1_000, height: 800)
         let window = NSWindow(
             contentRect: hostingView.frame,
@@ -248,7 +251,7 @@ final class AppModelPlaybackTests: XCTestCase {
 
         // The pre-existing non-countdown state first exercises the initial
         // dismissal path. A countdown then must present and its transition
-        // away from countdown must dismiss through ContentView's handler.
+        // away from countdown must dismiss the runtime presenter.
         await waitUntil {
             countdownFactory.presenter.dismissCount == 1 &&
                 playbackFactory.presenter.dismissCount == 1
@@ -266,40 +269,23 @@ final class AppModelPlaybackTests: XCTestCase {
         model.stopPlayback()
         await waitUntil { playbackFactory.presenter.dismissCount == 2 }
 
-        // Re-present both surfaces, then prove the termination handler
-        // dismisses each one without moving presenter ownership.
-        autoMeetingCoordinator.setEnabled(true)
-        autoMeetingCoordinator.handleMeetingState(isInMeeting: true)
         model.play(session: session)
-        await waitUntil {
-            countdownFactory.presenter.presentCount == 2 &&
-                playbackFactory.presenter.presentCount == 2
-        }
-        NotificationCenter.default.post(
-            name: NSApplication.willTerminateNotification,
-            object: nil
-        )
-        await waitUntil {
-            countdownFactory.presenter.dismissCount == 3 &&
-                playbackFactory.presenter.dismissCount == 3
-        }
-
-        // Host removal is the other teardown route: onDisappear must dismiss
-        // both presenters after they have been exercised again.
-        autoMeetingCoordinator.setEnabled(false)
-        await waitUntil { countdownFactory.presenter.dismissCount == 4 }
-        autoMeetingCoordinator.setEnabled(true)
-        autoMeetingCoordinator.handleMeetingState(isInMeeting: true)
-        model.stopPlayback()
-        await waitUntil { playbackFactory.presenter.dismissCount == 4 }
-        await waitUntil { countdownFactory.presenter.presentCount == 3 }
-        model.play(session: session)
-        await waitUntil { playbackFactory.presenter.presentCount == 3 }
+        await waitUntil { playbackFactory.presenter.presentCount == 2 }
         window.contentView = nil
-        await waitUntil {
-            countdownFactory.presenter.dismissCount == 5 &&
-                playbackFactory.presenter.dismissCount == 5
-        }
+        await Task.yield()
+        XCTAssertEqual(playbackFactory.presenter.dismissCount, 2)
+        XCTAssertEqual(model.playingSessionID, session.id)
+
+        autoMeetingCoordinator.setEnabled(true)
+        autoMeetingCoordinator.handleMeetingState(isInMeeting: true)
+        await waitUntil { countdownFactory.presenter.presentCount == 2 }
+        countdownFactory.presenter.cancel?()
+        await waitUntil { countdownFactory.presenter.dismissCount == 3 }
+        runtime.shutdown()
+        runtime.shutdown()
+        XCTAssertEqual(playbackFactory.presenter.dismissCount, 3)
+        XCTAssertEqual(countdownFactory.presenter.dismissCount, 4)
+        XCTAssertNil(model.playingSessionID)
     }
 
     func testStopSeekPauseAndStaleSnapshotDoNotPolluteReplacementPlayback() async {
@@ -483,7 +469,7 @@ final class AppModelPlaybackTests: XCTestCase {
         XCTAssertEqual(coordinator.playCount, 1)
         XCTAssertTrue(savedSessionID.lastPathComponent.hasPrefix("test-"))
         XCTAssertTrue(model.statusMessage.contains("Test saved and playing"))
-        XCTAssertTrue(model.lastRecordingSavedAsM4A)
+        XCTAssertTrue(model.lastRecordingSavedAsAudioFallback)
     }
 
     func testTestRecordingAutoplayConsumesIntentWhenCompletionFenceMismatches() async throws {
@@ -762,11 +748,15 @@ private final class CountdownPresenterSpy: TeamsAutoMeetingCountdownPresenting {
     private(set) var presentCount = 0
     private(set) var dismissCount = 0
 
-    func present(seconds _: Int, cancel _: @escaping @MainActor () -> Void) {
+    private(set) var cancel: (@MainActor () -> Void)?
+
+    func present(seconds _: Int, cancel: @escaping @MainActor () -> Void) {
+        self.cancel = cancel
         presentCount += 1
     }
 
     func dismiss() {
+        cancel = nil
         dismissCount += 1
     }
 }
@@ -878,6 +868,9 @@ private final class TestWriter: MixedAudioWriting {
 
 @MainActor
 private final class PlaybackPublicationCoordinatorSpy: RecordingPublicationCoordinating {
+    func recordCaptureStart(_ request: RecordingPublicationRequest) throws {}
+    func recoverStoppedCapture(_ id: UUID) {}
+
     var presentation = RecordingPublicationPresentation(
         stateText: "Up to date",
         pendingCount: 0,

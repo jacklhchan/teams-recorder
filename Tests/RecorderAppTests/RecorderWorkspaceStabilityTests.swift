@@ -86,11 +86,15 @@ final class RecorderWorkspaceStabilityTests: XCTestCase {
         let countdownFactory = StabilityCountdownPresenterFactory()
         let playbackFactory = StabilityPlaybackPresenterFactory()
         let navigationDriver = StabilityNavigationDriver()
+        let runtime = AppRuntime(
+            model: fixture.model,
+            autoMeetingPanelFactory: countdownFactory,
+            playbackWindowPresenterFactory: playbackFactory
+        )
+        defer { runtime.shutdown() }
         let hostingView = NSHostingView(
             rootView: ContentView(
                 model: fixture.model,
-                autoMeetingPanelFactory: countdownFactory,
-                playbackWindowPresenterFactory: playbackFactory,
                 navigationOverride: Binding(
                     get: { navigationDriver.navigation },
                     set: { navigationDriver.navigation = $0 }

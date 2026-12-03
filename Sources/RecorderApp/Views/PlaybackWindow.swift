@@ -145,6 +145,7 @@ final class PlaybackWindowController:
     func dismiss() {
         stopPlayback = nil
         window.orderOut(nil)
+        window.contentView = nil
     }
 
     func windowWillClose(_ notification: Notification) {

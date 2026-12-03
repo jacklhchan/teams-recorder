@@ -1306,6 +1306,9 @@ private struct AutoMeetingRecordingFixture {
 
 @MainActor
 private final class AutoMeetingPublicationCoordinator: RecordingPublicationCoordinating {
+    func recordCaptureStart(_ request: RecordingPublicationRequest) throws {}
+    func recoverStoppedCapture(_ id: UUID) {}
+
     var presentation = RecordingPublicationPresentation(
         stateText: "Up to date",
         pendingCount: 0,

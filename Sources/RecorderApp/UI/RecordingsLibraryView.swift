@@ -679,7 +679,7 @@ private struct SessionListView: View {
             })
         }
         if TranscriptDocumentStore.reviewedDraftURL(in: session.folderURL) != nil {
-            items.append(.init(title: "顯示 Codex 校訂稿", identifier: "recorder.row.reviewed-draft.\(rowID)") {
+            items.append(.init(title: "顯示 AI 校訂稿", identifier: "recorder.row.reviewed-draft.\(rowID)") {
                 _ = admission.perform(sessionID: session.id) { canonical in
                     if let url = TranscriptDocumentStore.reviewedDraftURL(in: canonical.folderURL) {
                         NSWorkspace.shared.activateFileViewerSelecting([url])

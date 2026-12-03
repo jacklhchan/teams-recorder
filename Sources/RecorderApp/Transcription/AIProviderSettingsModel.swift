@@ -16,7 +16,7 @@ final class AIProviderSettingsModel: ObservableObject {
     @Published var apiKeyReplacement = "" { didSet { invalidateConnectionTest() } }
     @Published var asrModel = "" { didSet { invalidateConnectionTest() } }
     @Published var llmModel = "" { didSet { invalidateConnectionTest() } }
-    @Published var language = "" { didSet { invalidateConnectionTest() } }
+    @Published var language = MeetingLanguage.cantonese.rawValue { didSet { invalidateConnectionTest() } }
     @Published var prompt = "" { didSet { invalidateConnectionTest() } }
     @Published var meetingIntelligencePrompt = "" { didSet { invalidateConnectionTest() } }
     @Published private(set) var discoveredModels: [String] = []
@@ -214,8 +214,7 @@ final class AIProviderSettingsModel: ObservableObject {
             statusIsError = false
         } catch {
             if apiKeyStatus != .present { apiKeyStatus = .unavailable }
-            status = "Could not remove API key."
-            statusIsError = true
+            present(error, fallback: "Could not remove API key.")
         }
     }
 
@@ -247,11 +246,14 @@ final class AIProviderSettingsModel: ObservableObject {
         let generation = beginConnectionTest()
         let repository = repository
         let client = client
+        let replacement = apiKeyReplacement
         let task = Task { @MainActor [weak self, repository, client] in
             do {
                 guard let self,
                       self.acceptsConnectionTestCompletion(generation) else { return }
-                let snapshot = try repository.snapshot(overriding: draft)
+                let snapshot = try replacement.isEmpty
+                    ? repository.snapshot(overriding: draft)
+                    : OpenAICompatibleProviderSnapshot.validated(profile: draft, apiKey: replacement)
                 guard self.acceptsConnectionTestCompletion(generation) else { return }
                 let report = try await client.testConnection(for: snapshot)
                 guard !Task.isCancelled,
@@ -267,7 +269,7 @@ final class AIProviderSettingsModel: ObservableObject {
                 guard let self,
                       !Task.isCancelled,
                       self.acceptsConnectionTestCompletion(generation) else { return }
-                self.present(error)
+                self.present(error, fallback: "The connection test failed.")
                 self.isTesting = false
                 self.connectionTestTask = nil
             }
@@ -439,20 +441,57 @@ final class AIProviderSettingsModel: ObservableObject {
         case .openAICompatible:
             try OpenAICompatibleProviderProfile.validated(
                 baseURLText: baseURLText, asrModel: asrModel, llmModel: llmModel,
-                language: MeetingLanguage.cantonese.rawValue, prompt: "",
+                language: language, prompt: prompt,
                 meetingIntelligencePrompt: meetingIntelligencePrompt
             )
         case .hktGenAI:
             try OpenAICompatibleProviderProfile.hktValidated(
                 groupID: groupIDText, asrModel: asrModel, llmModel: llmModel,
-                language: MeetingLanguage.cantonese.rawValue, prompt: "",
+                language: language, prompt: prompt,
                 meetingIntelligencePrompt: meetingIntelligencePrompt
             )
         }
     }
 
-    private func present(_: Error) {
-        status = "Could not update provider settings."
+    private func present(_ error: Error, fallback: String = "Could not update provider settings.") {
+        // Only show messages from known, credential-free error shapes. System
+        // errors can include the request URL, local path or server text.
+        switch error {
+        case let error as ProviderProfileValidationError:
+            status = error.localizedDescription
+        case let error as ProviderConnectionError:
+            status = error.localizedDescription
+        case ProviderRepositoryError.invalidAPIKeyEncoding:
+            status = "The API key is invalid. Check for blank text or control characters."
+        case let error as ProviderRepositoryError:
+            status = error.localizedDescription
+        case let error as ProviderHTTPTransportError:
+            status = error.localizedDescription
+        case SecureValueStoreError.operationFailed(_, let code):
+            status = "Keychain could not access the provider credential (status \(code))."
+        case SecureValueStoreError.missingResultData:
+            status = "Keychain did not return the provider credential."
+        case let error as URLError:
+            switch error.code {
+            case .timedOut:
+                status = "The provider connection timed out."
+            case .notConnectedToInternet, .networkConnectionLost:
+                status = "The network is offline or the connection was interrupted."
+            case .cannotFindHost, .dnsLookupFailed, .cannotConnectToHost:
+                status = "Could not reach the provider. Check the API base URL and network connection."
+            case .secureConnectionFailed, .serverCertificateUntrusted, .serverCertificateHasBadDate,
+                 .serverCertificateHasUnknownRoot, .serverCertificateNotYetValid:
+                status = "The secure connection failed. Check the provider’s HTTPS certificate."
+            default:
+                status = "The network request failed (code \(error.errorCode))."
+            }
+        case is DecodingError:
+            status = "The provider data could not be read. Check its format."
+        case let error as CocoaError:
+            status = "Could not access provider settings (code \(error.errorCode))."
+        default:
+            status = fallback
+        }
         statusIsError = true
     }
 

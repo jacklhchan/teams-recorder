@@ -4,6 +4,34 @@ import XCTest
 
 @MainActor
 final class AppRuntimeTests: XCTestCase {
+    func testRecordingMenuStartsManualPreflightOnceAndShowsDashboard() {
+        let fixture = makeFixture()
+        let command = RecordingMenuButton(model: fixture.model, selectDashboard: {})
+        var opened = 0
+        command.perform { opened += 1 }
+        XCTAssertTrue(fixture.model.isRecordingPreflightWorking)
+        command.perform { opened += 1 }
+        XCTAssertEqual(opened, 1)
+        fixture.model.shutdown()
+    }
+
+    func testRecordingMenuStopsActiveRecordingAndIgnoresCommandsDuringFinalization() async throws {
+        let fixture = makeFixture()
+        let directory = temporaryFolder()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        _ = try await fixture.recorder.start(selection: .allSystemAudio, microphoneUID: nil, baseFolder: directory)
+        let command = RecordingMenuButton(model: fixture.model, selectDashboard: {})
+        command.perform { XCTFail("Stopping should leave the current window in place") }
+        XCTAssertTrue(fixture.model.isFinalizingRecording)
+        XCTAssertFalse(command.isEnabled)
+        command.perform { XCTFail("Finalization should ignore another command") }
+        for _ in 0..<200 where fixture.model.isFinalizingRecording {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertFalse(fixture.recorder.isRecording)
+        fixture.model.shutdown()
+    }
+
     func testLocalRecorderControlPolicyDefaultsToDisabledAndPersistsEnable() {
         let suiteName = "LocalRecorderControlPolicyTests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
@@ -156,9 +184,20 @@ final class AppRuntimeTests: XCTestCase {
             writerFactory: { _ in AppRuntimeAudioWriter() },
             mixerBlockFrames: 4
         )
+        let directory = temporaryFolder()
+        let suite = "app-runtime-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        addTeardownBlock {
+            try? FileManager.default.removeItem(at: directory)
+            UserDefaults.standard.removePersistentDomain(forName: suite)
+        }
         let model = AppModel(
+            defaults: defaults,
+            appPaths: AppPaths(homeDirectory: directory, applicationSupportRoot: directory),
             recorder: recorder,
-            performStartupWork: false
+            performStartupWork: false,
+            initialOutputFolder: directory,
+            permissionRequestHandler: { _, _ in }
         )
         let presenter = AppRuntimePresenterSpy()
         let presenterFactory = AppRuntimePresenterFactorySpy(

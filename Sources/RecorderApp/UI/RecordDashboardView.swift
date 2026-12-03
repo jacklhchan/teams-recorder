@@ -794,8 +794,8 @@ private struct RecordDashboardFooter: View {
             }
             .font(.caption)
             .foregroundStyle(.secondary)
-            if model.lastRecordingSavedAsM4A {
-                Label("Last recording recovered as recording.m4a", systemImage: "waveform.badge.exclamationmark")
+            if model.lastRecordingSavedAsAudioFallback {
+                Label("Last recording recovered as audio", systemImage: "waveform.badge.exclamationmark")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

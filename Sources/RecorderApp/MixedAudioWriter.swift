@@ -36,12 +36,22 @@ final class AACMixedAudioWriter: MixedAudioWriting {
     private let format: AVAudioFormat
     private var file: AVAudioFile?
 
-    init(url: URL, bitRate: Int = 192_000) throws {
-        let settings = try Self.outputSettings(bitRate: bitRate)
+    convenience init(url: URL, bitRate: Int = 192_000) throws {
+        try self.init(url: url, settings: Self.outputSettings(bitRate: bitRate).avFoundationSettings)
+    }
+
+    /// CAF with fixed-size IMA4 packets stays decodable from the packets already
+    /// written if the process terminates before AVAudioFile closes the container.
+    static func safetyWriter(url: URL) throws -> AACMixedAudioWriter {
+        try .init(url: url, settings: [AVFormatIDKey: kAudioFormatAppleIMA4,
+                                       AVSampleRateKey: 48_000, AVNumberOfChannelsKey: 2])
+    }
+
+    private init(url: URL, settings: [String: Any]) throws {
         guard let format = AVAudioFormat(
             commonFormat: .pcmFormatFloat32,
-            sampleRate: settings.sampleRate,
-            channels: settings.channelCount,
+            sampleRate: 48_000,
+            channels: 2,
             interleaved: false
         ) else {
             throw RecordingEngineError.unsupportedFormat
@@ -49,7 +59,7 @@ final class AACMixedAudioWriter: MixedAudioWriting {
         self.format = format
         self.file = try AVAudioFile(
             forWriting: url,
-            settings: settings.avFoundationSettings
+            settings: settings
         )
     }
 

@@ -201,7 +201,7 @@ final class RecordingEngine: ObservableObject {
         } else if let writerFactory {
             // Compatibility injection retained for the pre-media-pipeline test seam.
             self.coordinatorFactory = { outputs, _, _, _, _ in
-                try LegacyMediaCoordinator(writer: writerFactory(outputs.recoveredM4A), outputs: outputs)
+                try LegacyMediaCoordinator(writer: writerFactory(outputs.folder.appendingPathComponent("recording.m4a")), outputs: outputs)
             }
         } else {
             self.coordinatorFactory = { outputs, sourceSessionID, epoch, revision, pixelFormat in
@@ -495,7 +495,8 @@ final class RecordingEngine: ObservableObject {
         selection: ResolvedCaptureSelection,
         microphoneUID: String?,
         baseFolder: URL,
-        folderPrefix: String = "meeting"
+        folderPrefix: String = "meeting",
+        onAdmission: ((RecordingPendingSession) throws -> Void)? = nil
     ) async throws -> URL {
         if isRecording {
             return outputFolder ?? baseFolder
@@ -511,7 +512,7 @@ final class RecordingEngine: ObservableObject {
                 selection: selection,
                 microphoneUID: microphoneUID,
                 baseFolder: baseFolder,
-                folderPrefix: folderPrefix
+                folderPrefix: folderPrefix, onAdmission: onAdmission
             )
         }
         recordingStartTransition = RecordingStartTransition(
@@ -532,7 +533,7 @@ final class RecordingEngine: ObservableObject {
         selection: ResolvedCaptureSelection,
         microphoneUID: String?,
         baseFolder: URL,
-        folderPrefix: String
+        folderPrefix: String, onAdmission: ((RecordingPendingSession) throws -> Void)?
     ) async throws -> URL {
         if isRecording {
             return outputFolder ?? baseFolder
@@ -574,6 +575,12 @@ final class RecordingEngine: ObservableObject {
                 captureSource.screenVideoFormat.pixelFormat
             )
             try pendingStore.validateRetainedSession(admittedSession)
+            if let onAdmission {
+                guard flock(admittedSession.fileDescriptor, LOCK_EX | LOCK_NB) == 0 else {
+                    throw RecordingEngineError.cannotCreateFolder
+                }
+                try onAdmission(admittedSession)
+            }
             coordinator.setVideoEventHandler { [weak self] event in
                 Task { @MainActor [weak self] in self?.receive(videoEvent: event) }
             }
@@ -701,6 +708,7 @@ final class RecordingEngine: ObservableObject {
         }
         recordingEpoch = nil
         currentRecordingURL = nil
+        if let recordingSession { _ = flock(recordingSession.fileDescriptor, LOCK_UN) }
         admittedPendingSession = nil
         startedAt = nil
         isRecording = false
@@ -1687,7 +1695,7 @@ private final class LegacyMediaCoordinator: RecordingMediaCoordinating {
     func finish() async throws -> RecordingMediaOutcome {
         try writer.close()
         return RecordingMediaOutcome(
-            finalURL: outputs.recoveredM4A,
+            finalURL: outputs.folder.appendingPathComponent("recording.m4a"),
             mediaKind: .audio,
             screenIntervals: [],
             capturedWindow: nil,

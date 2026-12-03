@@ -137,7 +137,7 @@ class Segment:
                 self.send(start=self.start, partial=value)
             self.last_decode = len(self.audio)
 
-    def feed(self, block, position):
+    def feed(self, block, position, preview=True):
         onset = voice_offset(block)
         if not self.audio and onset is None:
             self.preroll.extend(block)
@@ -152,7 +152,7 @@ class Segment:
         self.quiet = self.quiet + len(block) if onset is None else 0
         if self.quiet >= BLOCK*5 or len(self.audio) >= BLOCK*80:
             self.decode(True)
-        elif len(self.audio) - self.last_decode >= self.preview_bytes:
+        elif preview and len(self.audio) - self.last_decode >= self.preview_bytes:
             self.decode(False)
 
     def finish(self):

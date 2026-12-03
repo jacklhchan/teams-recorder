@@ -2,6 +2,8 @@
 from array import array
 import json
 import os
+import queue
+import threading
 from pathlib import Path
 import signal
 import sys
@@ -79,13 +81,50 @@ def local_stream(source, decode, send, preview_blocks=9):
     publish = publisher(send)
     channels = [Segment(decode, lambda c=c, **event: publish(c, **event), preview_blocks)
                 for c in range(2)]
+    # Thirty seconds / 1.92 MB of stereo PCM. Only the main thread performs
+    # inference and publishes results, in input order for both channels.
+    pending = queue.Queue(maxsize=300)
+    stopping = threading.Event()
+
+    def enqueue(item):
+        while not stopping.is_set():
+            try:
+                pending.put(item, timeout=0.1)
+                return True
+            except queue.Full:
+                continue
+        return False
+
+    def intake():
+        try:
+            for block in stereo_blocks(source):
+                if not enqueue(block):
+                    return
+        except Exception as error:
+            enqueue(error)
+        else:
+            enqueue(None)
+
+    threading.Thread(target=intake, name="caption-pcm-intake", daemon=True).start()
     position = 0
-    for mic, system in stereo_blocks(source):
-        channels[0].feed(mic, position)
-        channels[1].feed(system, position)
-        position += len(mic) // 2
-    for channel in channels:
-        channel.finish()
+    try:
+        while True:
+            item = pending.get()
+            if item is None:
+                break
+            if isinstance(item, Exception):
+                raise item
+            mic, system = item
+            # Intermediate previews are expendable when over two seconds behind.
+            # Continue processing every PCM frame and every final recognition.
+            preview = pending.qsize() < 20
+            channels[0].feed(mic, position, preview=preview)
+            channels[1].feed(system, position, preview=preview)
+            position += len(mic) // 2
+        for channel in channels:
+            channel.finish()
+    finally:
+        stopping.set()
 
 
 def run(engine, argument, source, send):
@@ -110,6 +149,18 @@ if __name__ == "__main__":
 
     def stop(signum, frame):
         raise SystemExit(0)
+
+    # A forced app exit bypasses Swift shutdown. Only the isolated group
+    # created by Recorder is eligible for this fallback.
+    owner = os.environ.get("RECORDER_WORKER_PARENT")
+    if owner and owner.isdigit() and os.getpgrp() == os.getpid():
+        def watch_owner():
+            import time
+            while os.getppid() == int(owner):
+                time.sleep(0.5)
+            os.killpg(os.getpid(), signal.SIGKILL)
+
+        threading.Thread(target=watch_owner, name="caption-owner", daemon=True).start()
 
     signal.signal(signal.SIGTERM, stop)
     try:

@@ -1931,6 +1931,9 @@ private struct StorageFixture {
 
 @MainActor
 private final class ScreenCapturePublicationCoordinator: RecordingPublicationCoordinating {
+    func recordCaptureStart(_ request: RecordingPublicationRequest) throws {}
+    func recoverStoppedCapture(_ id: UUID) {}
+
     var presentation = RecordingPublicationPresentation(stateText: "Up to date", pendingCount: 0, waitingCount: 0, needsAttentionCount: 0)
     var onPresentationChange: ((RecordingPublicationPresentation) -> Void)?
     var recoveryCenterSnapshot = RecoveryCenterSnapshot(

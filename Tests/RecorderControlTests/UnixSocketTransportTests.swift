@@ -33,6 +33,127 @@ final class UnixSocketTransportTests: XCTestCase {
         XCTAssertTrue(response.ok)
     }
 
+    func testConnectionLimitReleasesSlotAfterRequestFinishes() async throws {
+        let fixture = try SocketFixture()
+        defer { fixture.stop() }
+        let started = expectation(description: "first request reached its handler")
+        let gate = RequestGate()
+        let server = RecorderControlSocketServer(
+            socketPath: fixture.socketPath, maximumClients: 1
+        ) { request in
+            if request.requestID == "first" {
+                started.fulfill()
+                await gate.wait()
+            }
+            return .init(protocolVersion: RecorderControlRequest.currentProtocolVersion,
+                         requestID: request.requestID, ok: true, status: nil, error: nil)
+        }
+        fixture.server = server
+        try server.start()
+        let client = RecorderControlSocketClient()
+        let first = Task { try await client.send(.init(requestID: "first", command: .status),
+                                                to: fixture.socketPath, timeout: 3) }
+        await fulfillment(of: [started], timeout: 1)
+        do {
+            _ = try await client.send(.init(requestID: "second", command: .status),
+                                      to: fixture.socketPath, timeout: 1)
+            XCTFail("A request beyond capacity should be closed")
+        } catch {
+            XCTAssertNotEqual(error as? RecorderControlSocketError, .timedOut)
+        }
+        await gate.release()
+        let firstResponse = try await first.value
+        XCTAssertTrue(firstResponse.ok)
+        // A slot is reclaimed as soon as the first connection is closed.
+        for _ in 0..<20 {
+            if let response = try? await client.send(.init(requestID: "next", command: .status),
+                                                      to: fixture.socketPath, timeout: 1) {
+                XCTAssertEqual(response.requestID, "next")
+                return
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTFail("The next request should be admitted")
+    }
+
+    func testStatusRequestCompletesWhileAnotherHandlerIsSuspended() async throws {
+        let fixture = try SocketFixture()
+        defer { fixture.stop() }
+        let started = expectation(description: "first handler started")
+        let gate = RequestGate()
+        let server = RecorderControlSocketServer(
+            socketPath: fixture.socketPath, maximumClients: 2
+        ) { request in
+            if request.requestID == "held" {
+                started.fulfill()
+                await gate.wait()
+            }
+            return .init(protocolVersion: RecorderControlRequest.currentProtocolVersion,
+                         requestID: request.requestID, ok: true, status: nil, error: nil)
+        }
+        fixture.server = server
+        try server.start()
+        let client = RecorderControlSocketClient()
+        let held = Task {
+            try await client.send(.init(requestID: "held", command: .status),
+                                  to: fixture.socketPath, timeout: 2)
+        }
+        await fulfillment(of: [started], timeout: 1)
+        let second = try? await client.send(.init(requestID: "independent", command: .status),
+                                            to: fixture.socketPath, timeout: 1)
+        await gate.release()
+        let first = try await held.value
+        XCTAssertEqual(first.requestID, "held")
+        XCTAssertEqual(second?.requestID, "independent")
+    }
+
+    func testServerDeadlineClosesSocketAndCancelsSuspendedHandler() async throws {
+        try await checkSuspendedHandlerCancellation(stoppingServer: false)
+    }
+
+    func testStopCancelsSuspendedHandlerAndAllowsRestart() async throws {
+        try await checkSuspendedHandlerCancellation(stoppingServer: true)
+    }
+
+    private func checkSuspendedHandlerCancellation(stoppingServer: Bool) async throws {
+        let fixture = try SocketFixture()
+        defer { fixture.stop() }
+        let started = expectation(description: "handler started")
+        let cancelled = expectation(description: "handler cancelled")
+        let server = RecorderControlSocketServer(
+            socketPath: fixture.socketPath, requestTimeout: stoppingServer ? 5 : 0.2
+        ) { request in
+            if request.requestID == "slow" {
+                started.fulfill()
+                do {
+                    try await Task.sleep(for: .seconds(3))
+                } catch is CancellationError {
+                    cancelled.fulfill()
+                } catch {}
+            }
+            return .init(protocolVersion: RecorderControlRequest.currentProtocolVersion,
+                         requestID: request.requestID, ok: true, status: nil, error: nil)
+        }
+        fixture.server = server
+        try server.start()
+        let client = RecorderControlSocketClient()
+        let slow = Task { try await client.send(.init(requestID: "slow", command: .status),
+                                               to: fixture.socketPath, timeout: 2) }
+        await fulfillment(of: [started], timeout: 1)
+        if stoppingServer { server.stop() }
+        do {
+            _ = try await slow.value
+            XCTFail("The slow request should be closed")
+        } catch {
+            XCTAssertNotEqual(error as? RecorderControlSocketError, .timedOut)
+        }
+        await fulfillment(of: [cancelled], timeout: 1)
+        if stoppingServer { try server.start() }
+        let next = try await client.send(.init(requestID: "next", command: .status),
+                                         to: fixture.socketPath, timeout: 1)
+        XCTAssertEqual(next.requestID, "next")
+    }
+
     func testOversizedRequestFrameIsRejected() async throws {
         let fixture = try SocketFixture()
         defer { fixture.stop() }
@@ -327,6 +448,22 @@ final class UnixSocketTransportTests: XCTestCase {
 
         XCTAssertThrowsError(try server.start())
         XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.socketPath))
+    }
+}
+
+private actor RequestGate {
+    private var released = false
+    private var continuation: CheckedContinuation<Void, Never>?
+
+    func wait() async {
+        if released { return }
+        await withCheckedContinuation { continuation = $0 }
+    }
+
+    func release() {
+        released = true
+        continuation?.resume()
+        continuation = nil
     }
 }
 

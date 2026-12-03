@@ -348,10 +348,10 @@ enum TranscriptDocumentStore {
         firstExisting([editedDraftName], in: folder)
     }
 
-    static let reviewedDraftName = "Live Transcript - Codex.txt"
+    static let reviewedDraftName = "Live Transcript - Reviewed.txt"
 
     static func reviewedDraftURL(in folder: URL) -> URL? {
-        firstExisting([reviewedDraftName], in: folder)
+        firstExisting([reviewedDraftName, "Live Transcript - Codex.txt"], in: folder)
     }
 
     static func liveDraftURL(in folder: URL) -> URL? {

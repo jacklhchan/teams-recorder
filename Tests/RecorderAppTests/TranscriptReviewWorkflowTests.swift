@@ -90,6 +90,7 @@ private final class ReviewClipStub: TranscriptReviewClipTranscribing, @unchecked
 }
 private final class ReviewRepository: OpenAICompatibleProviderManaging {
     var llmName = "llm"
+    var language = "yue"
     var baseURLText = "http://127.0.0.1:9999"
     func loadProfile() throws -> OpenAICompatibleProviderProfile? { try profile() }
     func save(profile: OpenAICompatibleProviderProfile, replacementAPIKey: String?) throws {}
@@ -99,7 +100,7 @@ private final class ReviewRepository: OpenAICompatibleProviderManaging {
     func removeAPIKey() throws {}
     func migrateLegacyIfNeeded(settingsURL: URL) throws -> LegacyProviderMigrationOutcome { .notFound }
     private func profile() throws -> OpenAICompatibleProviderProfile {
-        try .validated(baseURLText: baseURLText, asrModel: "asr", llmModel: llmName, language: "yue", prompt: "")
+        try .validated(baseURLText: baseURLText, asrModel: "asr", llmModel: llmName, language: language, prompt: "")
     }
 }
 private struct ReviewFixture {
@@ -397,4 +398,17 @@ private actor DelayedReviewAligner: TranscriptReviewAligning {
         return issues.map { .init(sourceID: $0.sourceID, quote: $0.quote, start: 2, end: 4) }
     }
     func release() { continuation?.resume(); continuation = nil }
+}
+
+extension TranscriptReviewWorkflowTests {
+    func testDefaultLocalAlignerReadsCurrentSavedSpokenLanguage() throws {
+        let repository = ReviewRepository()
+        let privacy = PrivacyModePolicy(defaults: UserDefaults(suiteName: UUID().uuidString)!)
+        let service = TranscriptReviewService(repository: repository, privacy: privacy)
+        let aligner = try XCTUnwrap(service.aligner as? QwenTranscriptReviewAligner)
+        for language in MeetingLanguage.allCases {
+            repository.language = language.rawValue
+            XCTAssertEqual(try aligner.language(), language)
+        }
+    }
 }

@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 
 private struct CaptionEvent: Decodable {
@@ -160,8 +161,23 @@ final class MeetingCaptions: ObservableObject {
     }
 
 
+    private let prepareReview: (() throws -> LiveTranscriptRevision.Reviewer)?
+    @Published private(set) var reviewSetupIssue: String?
+
+    private func configureReview() -> Bool {
+        reviewSetupIssue = nil
+        guard let prepareReview else { return true }  // Injected reviewer.
+        do {
+            revision.setReviewer(try prepareReview())
+            return true
+        } catch {
+            reviewSetupIssue = "請先喺設定選擇可用嘅 AI 供應商，再開啟校訂。"
+            return false
+        }
+    }
+
     func enableReview() {
-        guard recorder != nil, cloudAllowed, !reviewSessionEnabled || reviewPaused else { return }
+        guard recorder != nil, cloudAllowed, !reviewSessionEnabled || reviewPaused, configureReview() else { return }
         if reviewPaused {
             revision.resume()
         } else {
@@ -183,10 +199,14 @@ final class MeetingCaptions: ObservableObject {
 
     private let runtimeRoot: URL
     private let helperScript: URL?
+    private let runtime: RecorderSpeechRuntime
 
     init(runtimeRoot: URL = AppPaths.live.appSupportDirectory.appendingPathComponent("Live Speech 1"),
          helperScript: URL? = Bundle.main.url(forResource: "dialogue_captions", withExtension: "py"),
-         preferences: UserDefaults = .standard, revision: LiveTranscriptRevision? = nil) {
+         preferences: UserDefaults = .standard, revision: LiveTranscriptRevision? = nil,
+         runtime: RecorderSpeechRuntime = .init(), prepareReview: (() throws -> LiveTranscriptRevision.Reviewer)? = nil) {
+        self.runtime = runtime
+        self.prepareReview = prepareReview
         self.revision = revision ?? LiveTranscriptRevision()
         self.preferences = preferences
         self.glossary = MeetingGlossary(preferences: preferences)
@@ -205,7 +225,11 @@ final class MeetingCaptions: ObservableObject {
     private weak var recorder: RecordingEngine?
     private var window: CaptionWidgetWindow?
     @Published private(set) var windowExpanded = false
-    private var process: Process?
+    private var process: OwnedCaptionWorker?
+    private var terminatingWorkers: [OwnedCaptionWorker] = []
+    private var writerTask: Task<Void, Never>?
+    private var readerTask: Task<Void, Never>?
+    private var timeoutTask: Task<Void, Never>?
     private var feed: AsyncStream<CaptionAudioBlock>.Continuation?
     private var sessionID = UUID()
     private var ready = false
@@ -242,12 +266,13 @@ final class MeetingCaptions: ObservableObject {
         lastEditedCheckpoint = nil
         activeEngine = selectedEngine
         reviewPaused = false
-        reviewSessionEnabled = reviewRequested && cloudAllowed
+        reviewSetupIssue = nil
+        reviewSessionEnabled = reviewRequested && cloudAllowed && configureReview()
         reviewRequested = false
         revision.begin(enabled: reviewSessionEnabled)
         self.recorder = recorder
         draftSession = recorder.copyAdmittedPendingSession()
-        recorder.finalizeSubtitles = { [self] in await finishAndSave() }
+        recorder.finalizeSubtitles = { [weak self] in await self?.finishAndSave() }
         recognitionComplete = false
         missedSpeech = false
         previousText = ""
@@ -335,6 +360,7 @@ final class MeetingCaptions: ObservableObject {
         }
         let saved = await persist(draft + "\n", seedEditableTranscript: !text.isEmpty, reviewDraft: finalReview, editableText: editableText) && editedCopySaved
         draftSession = nil
+        if prepareReview != nil { revision.setReviewer { _ in throw TranscriptReviewError.unavailable } }
         status = saved
             ? (interrupted ? "Partial live draft saved with recording" : "Live draft saved with recording")
             : "Could not save the live draft. Use Copy to keep it."
@@ -391,27 +417,22 @@ final class MeetingCaptions: ObservableObject {
     private func launch() {
         let id = UUID()
         sessionID = id
-        feed?.finish()
-        if let process, process.isRunning { process.terminate() }
-        process = nil
+        stopWorker()
         ready = false
         canRetry = false
         status = "Starting Cantonese recognition…"
 
-        let python = runtimeRoot.appendingPathComponent("python/bin/python3.12")
         let size = activeEngine == .qwenHK17 ? "1.7B" : "0.6B"
-        let folder = activeEngine == .qwenHK17 ? "Qwen HK 1.7B v2.1" : "Qwen HK 0.6B 1"
-        let model = runtimeRoot.deletingLastPathComponent().appendingPathComponent(folder)
+        let model = runtime.captionModel(root: runtimeRoot, engine: activeEngine)
         let requiredFiles = ["bin/llama-server", "Qwen3-ASR-\(size)-Cantonese-HK-Q8_0.gguf",
                              "Qwen3-ASR-\(size)-Cantonese-HK.mmproj-Q8_0.gguf"]
         let files = FileManager.default
-        guard let script = helperScript, files.isReadableFile(atPath: script.path), files.isExecutableFile(atPath: python.path),
+        guard let script = helperScript, files.isReadableFile(atPath: script.path), let python = runtime.captionPython(root: runtimeRoot),
               requiredFiles.allSatisfy({ files.isReadableFile(atPath: model.appendingPathComponent($0).path) }) else {
             fail("Missing local runtime or model for " + activeEngine.title + ".")
             return
         }
 
-        let child = Process()
         let input = Pipe()
         let output = Pipe()
         let writer = input.fileHandleForWriting
@@ -420,19 +441,16 @@ final class MeetingCaptions: ObservableObject {
             fail("Could not open the audio stream.")
             return
         }
-        child.executableURL = python
-        child.arguments = ["-I", "-B", script.path, activeEngine.rawValue, model.path]
-        child.standardInput = input
-        child.standardOutput = output
-        child.standardError = FileHandle.nullDevice
-        do { try child.run() } catch {
+        do {
+            process = try OwnedCaptionWorker(executable: python,
+                arguments: ["-I", "-B", script.path, activeEngine.rawValue, model.path], input: input, output: output)
+        } catch {
             fail("Could not start the local speech engine.")
             return
         }
-        process = child
         let (stream, continuation) = AsyncStream.makeStream(of: CaptionAudioBlock.self, bufferingPolicy: .bufferingOldest(1500))
         feed = continuation
-        Task.detached {
+        writerTask = Task.detached { [weak self] in
             defer { try? writer.close() }
             var pcm = CaptionPCMEncoder()
             do {
@@ -440,17 +458,18 @@ final class MeetingCaptions: ObservableObject {
                     try writer.write(contentsOf: pcm.encode(block))
                 }
             } catch {
-                await self.workerStopped(id: id)
+                await self?.workerStopped(id: id)
             }
         }
-        Task.detached {
+        readerTask = Task.detached { [weak self] in
             do {
                 for try await line in output.fileHandleForReading.bytes.lines {
+                    guard !Task.isCancelled else { break }
                     let event = try JSONDecoder().decode(CaptionEvent.self, from: Data(line.utf8))
-                    await self.receive(event, id: id)
+                    await self?.receive(event, id: id)
                 }
             } catch { /* EOF and invalid output take the same recovery path. */ }
-            await self.workerStopped(id: id)
+            await self?.workerStopped(id: id)
         }
         scheduleTimeout(id: id, seconds: 60, finishing: false)
     }
@@ -460,8 +479,7 @@ final class MeetingCaptions: ObservableObject {
         if let error = event.error { fail(error); return }
         if event.finished == true {
             status = text.isEmpty ? "Finished · No speech recognized" : "Finished · Live draft"
-            process = nil
-            feed = nil
+            stopWorker()
             recognitionComplete = true
             resumeDrain()
             return
@@ -492,8 +510,9 @@ final class MeetingCaptions: ObservableObject {
     }
 
     private func scheduleTimeout(id: UUID, seconds: UInt64, finishing: Bool) {
-        Task { [weak self] in
-            try? await Task.sleep(nanoseconds: seconds * 1_000_000_000)
+        timeoutTask?.cancel()
+        timeoutTask = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(seconds)) } catch { return }
             guard let self, self.sessionID == id, self.process != nil,
                   finishing ? self.recorder == nil : !self.ready else { return }
             self.fail("The speech engine timed out.")
@@ -504,11 +523,41 @@ final class MeetingCaptions: ObservableObject {
         if sessionID == id, process != nil { fail("The speech engine stopped.") }
     }
 
-    private func fail(_ message: String) {
+    private func stopWorker() {
+        timeoutTask?.cancel()
+        timeoutTask = nil
         feed?.finish()
         feed = nil
-        if let process, process.isRunning { process.terminate() }
+        writerTask?.cancel()
+        readerTask?.cancel()
+        terminatingWorkers.removeAll { $0.didFinishCleanup }
+        if let process {
+            process.stop()
+            terminatingWorkers.append(process)
+        }
         process = nil
+        writerTask = nil
+        readerTask = nil
+    }
+
+    func shutdown() {
+        sessionID = UUID()
+        checkpoint?.cancel()
+        checkpoint = nil
+        revision.cancel()
+        if prepareReview != nil { revision.setReviewer { _ in throw TranscriptReviewError.unavailable } }
+        recorder?.subtitleAudio = nil
+        recorder?.finalizeSubtitles = nil
+        recorder = nil
+        stopWorker()
+        terminatingWorkers.forEach { $0.stop(immediately: true) }
+        terminatingWorkers.removeAll()
+        resumeDrain()
+        closeWindow()
+    }
+
+    private func fail(_ message: String) {
+        stopWorker()
         canRetry = recorder != nil
         missedSpeech = true
         status = message + (canRetry ? " Recording continues." : "")
@@ -517,7 +566,7 @@ final class MeetingCaptions: ObservableObject {
 
     func showWindow() {
         if window == nil {
-            let view = MeetingCaptionWindow(captions: self, revision: revision)
+            let view = MeetingCaptionWindow(observer: CaptionWindowObserver(self), revision: revision)
             window = CaptionWidgetWindow(content: view)
         }
         window?.makeKeyAndOrderFront(nil)
@@ -529,7 +578,12 @@ final class MeetingCaptions: ObservableObject {
         window.resizeCard(expanded: expanded, animated: animated)
     }
 
-    func closeWindow() { window?.close() }
+    func closeWindow() {
+        window?.close()
+        window?.contentView = nil
+        window = nil
+        windowExpanded = false
+    }
 }
 
 private enum LiveWordingError: LocalizedError {
@@ -549,6 +603,9 @@ struct MeetingCaptionControls: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
+            if let issue = captions.reviewSetupIssue {
+                Text(issue).font(.caption).foregroundStyle(.secondary)
+            }
             if !recorder.isRecording {
                 Toggle("Live Transcript for this recording", isOn: $captions.requested)
                     .disabled(busy)
@@ -566,10 +623,10 @@ struct MeetingCaptionControls: View {
                 .disabled(busy)
             }
             if (captions.requested || recorder.isRecording) && !captions.isEnabled(on: recorder) && !recorder.isStopping {
-                Toggle("定時校訂 · Codex 6.1 Terra Light", isOn: $captions.reviewRequested)
+                Toggle("定時校訂 · 已選 AI 供應商", isOn: $captions.reviewRequested)
                     .disabled(!captions.cloudAllowed || busy)
                 if captions.reviewRequested {
-                    Text("每 30 秒將已確認嘅字幕文字送去 Codex，校訂稿會另外儲存。")
+                    Text("每 30 秒將已確認嘅字幕文字送去已選 AI 供應商，校訂稿會另外儲存。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 if !captions.cloudAllowed {
@@ -590,8 +647,8 @@ struct MeetingCaptionControls: View {
             } else if !captions.status.isEmpty {
                 HStack {
                     if recorder.isRecording && captions.isEnabled(on: recorder) && (!captions.reviewSessionEnabled || captions.reviewPaused) && captions.cloudAllowed {
-                        Button("開啟 Codex 文字校訂") { captions.enableReview() }
-                            .help("每 30 秒將已確認嘅字幕文字送去 Codex 校訂")
+                        Button("開啟 AI 文字校訂") { captions.enableReview() }
+                            .help("每 30 秒將已確認嘅字幕文字送去已選 AI 供應商 校訂")
                     }
                     if captions.finishingCaptions {
                         Button("Save Current Draft Now") { captions.saveCurrentDraftNow() }
@@ -605,34 +662,55 @@ struct MeetingCaptionControls: View {
     }
 }
 
+@MainActor
+private final class CaptionWindowObserver: ObservableObject {
+    weak var captions: MeetingCaptions?
+    private var observation: AnyCancellable?
+
+    init(_ captions: MeetingCaptions) {
+        self.captions = captions
+        observation = captions.objectWillChange.sink { [weak self] in self?.objectWillChange.send() }
+    }
+}
+
 private struct MeetingCaptionWindow: View {
-    @ObservedObject var captions: MeetingCaptions
+    @ObservedObject var observer: CaptionWindowObserver
     @ObservedObject var revision: LiveTranscriptRevision
     @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
     @Environment(\.recorderReduceMotionOverride) private var reduceMotionOverride
     private var reduceMotion: Bool { reduceMotionOverride ?? systemReduceMotion }
 
     private var retryAction: (() -> Void)? {
-        guard captions.canRetry else { return nil }
-        return { captions.retry() }
+        guard let captions = observer.captions, captions.canRetry else { return nil }
+        return { [weak captions] in captions?.retry() }
     }
 
     private var wordAction: ((UUID, Int, CaptionWordDecision) throws -> Void)? {
-        guard captions.canEdit else { return nil }
-        return { line, part, decision in try captions.resolveReviewWord(line: line, part: part, decision: decision) }
+        guard let captions = observer.captions, captions.canEdit else { return nil }
+        return { [weak captions] line, part, decision in
+            guard let captions else { throw LiveWordingError.recordingEnded }
+            try captions.resolveReviewWord(line: line, part: part, decision: decision)
+        }
     }
 
     private var editAction: ((String, String) throws -> Void)? {
-        guard captions.canEdit else { return nil }
-        return { id, text in try captions.saveLiveWording(id: id, text: text) }
+        guard let captions = observer.captions, captions.canEdit else { return nil }
+        return { [weak captions] id, text in
+            guard let captions else { throw LiveWordingError.recordingEnded }
+            try captions.saveLiveWording(id: id, text: text)
+        }
     }
 
     var body: some View {
+        if let captions = observer.captions { presentation(captions) }
+    }
+
+    private func presentation(_ captions: MeetingCaptions) -> some View {
         let turns = captions.turns
         let confirmed = turns.rows.isEmpty ? captions.displayedConfirmed : turns.confirmedText
         let partial = captions.visiblePartial
         let copy = turns.rows.isEmpty ? captions.text : [confirmed, partial].filter { !$0.isEmpty }.joined(separator: "\n")
-        ZStack {
+        return ZStack {
             if captions.windowExpanded {
                 CaptionWindowPresentation(modelTitle: captions.activeEngine.title, status: captions.status,
                                   rows: turns.rows, confirmed: confirmed, provisional: partial,
@@ -642,12 +720,12 @@ private struct MeetingCaptionWindow: View {
                                   reviewLines: revision.reviewLines,
                                   resolveWord: wordAction, reviewedProvisional: captions.reviewedProvisional,
                                   saveWording: editAction,
-                                  collapse: { captions.setWindowExpanded(false) },
-                                  dismiss: captions.closeWindow)
+                                  collapse: { [weak captions] in captions?.setWindowExpanded(false) },
+                                  dismiss: { [weak captions] in captions?.closeWindow() })
                     .transition(reduceMotion ? .identity : .opacity.combined(with: .offset(y: 4)))
             } else {
-                CompactCaptionCard(confirmed: confirmed, partial: partial, status: captions.status) {
-                    captions.setWindowExpanded(true)
+                CompactCaptionCard(confirmed: confirmed, partial: partial, status: captions.status) { [weak captions] in
+                    captions?.setWindowExpanded(true)
                 }
                 .transition(reduceMotion ? .identity : .opacity)
             }

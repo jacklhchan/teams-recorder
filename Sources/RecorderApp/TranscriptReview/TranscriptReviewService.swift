@@ -62,8 +62,12 @@ final class TranscriptReviewService {
     init(repository: any OpenAICompatibleProviderManaging, privacy: PrivacyModePolicy,
          analyzer: any TranscriptReviewAnalyzing = TranscriptReviewPipeline(),
          clips: any TranscriptReviewClipTranscribing = TranscriptReviewClipTranscriber(),
-         aligner: any TranscriptReviewAligning = QwenTranscriptReviewAligner()) {
-        self.repository = repository; self.privacy = privacy; self.analyzer = analyzer; self.clips = clips; self.aligner = aligner
+         aligner: (any TranscriptReviewAligning)? = nil) {
+        self.repository = repository; self.privacy = privacy; self.analyzer = analyzer; self.clips = clips
+        self.aligner = aligner ?? QwenTranscriptReviewAligner(language: {
+            let profile = try repository.loadProfile(for: repository.activeProviderKind())
+            return profile.flatMap { MeetingLanguage(rawValue: $0.language) } ?? .cantonese
+        })
     }
     func snapshot() throws -> OpenAICompatibleProviderSnapshot {
         guard privacy.admitThirdPartyProcessing() == .allowed else { throw TranscriptReviewError.unavailable }

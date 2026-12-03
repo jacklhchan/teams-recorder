@@ -13,6 +13,7 @@ def main():
     if request_path.stat().st_size > 2 * 1024 * 1024:
         raise ValueError('request too large')
     request = json.loads(request_path.read_text())
+    language = {'yue': 'Cantonese', 'en': 'English', 'zh': 'Chinese'}[request['language']]
     jobs = request['jobs']
     if not 1 <= len(jobs) <= 60:
         raise ValueError('job count')
@@ -36,7 +37,7 @@ def main():
         if rate != 16000:
             divisor = math.gcd(rate, 16000)
             audio = resample_poly(audio, 16000 // divisor, rate // divisor).astype(np.float32)
-        aligned = model.generate(audio=audio, text=job['text'], language='Cantonese')
+        aligned = model.generate(audio=audio, text=job['text'], language=language)
         results.append({'sourceID': job['sourceID'], 'words': [
             {'text': item.text, 'start': item.start_time, 'end': item.end_time}
             for item in aligned.items]})

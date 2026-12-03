@@ -231,7 +231,11 @@ final class RecordingEngineStateTests: XCTestCase {
         let remote = try env["RECORDER_CAPTION_TEST_REMOTE_WAV"].map(readSamples) ?? []
         let source = FakeCaptureSource()
         let engine = RecordingEngine(captureSource: source, writerFactory: { _ in FakeWriter() })
-        let captions = MeetingCaptions(helperScript: URL(fileURLWithPath: helper), preferences: UserDefaults(suiteName: UUID().uuidString)!)
+        let fixtureReview = LiveTranscriptRevision { batch in
+            batch.targets.map { .init(id: $0.id, text: $0.text) }
+        }
+        let captions = MeetingCaptions(helperScript: URL(fileURLWithPath: helper),
+            preferences: UserDefaults(suiteName: UUID().uuidString)!, revision: fixtureReview)
         captions.selectedEngine = env["RECORDER_CAPTION_TEST_ENGINE"].flatMap(LiveTranscriptEngine.init(rawValue:)) ?? .qwenHK17
         let root = temporaryFolder()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -242,7 +246,7 @@ final class RecordingEngineStateTests: XCTestCase {
         source.emit(try block(.microphone, frame: 0, samples: silence))
         await settle()
         XCTAssertNil(engine.subtitleAudio)
-        if env["RECORDER_CAPTION_TEST_CODEX"] == "1" {
+        if env["RECORDER_CAPTION_TEST_REVIEW"] == "1" {
             captions.setPrivacyMode(false)
             captions.reviewRequested = true
         }
@@ -285,12 +289,12 @@ final class RecordingEngineStateTests: XCTestCase {
         }
         XCTAssertEqual(try TranscriptDocumentStore.read(in: folder), saved)
         XCTAssertEqual(captions.status, "Live draft saved with recording")
-        if env["RECORDER_CAPTION_TEST_CODEX"] == "1" {
+        if env["RECORDER_CAPTION_TEST_REVIEW"] == "1" {
             let reviewed = try String(contentsOf: XCTUnwrap(TranscriptDocumentStore.reviewedDraftURL(in: folder)), encoding: .utf8)
             XCTAssertFalse(captions.revision.hasUnreviewedText, captions.revision.status)
             XCTAssertTrue(reviewed.hasPrefix("我："))
             XCTAssertTrue(reviewed.contains("\n對方："))
-            print("Two-source saved Codex revision: " + reviewed)
+            XCTAssertFalse(reviewed.isEmpty)
         }
 
     }

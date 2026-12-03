@@ -120,10 +120,10 @@ final class RecordingMediaCoordinatorTests: XCTestCase {
 
         let outcome = try await fixture.coordinator.finish()
 
-        XCTAssertEqual(outcome.finalURL, fixture.outputs.recoveredM4A)
+        XCTAssertEqual(outcome.finalURL, fixture.outputs.recoveredAudio)
         XCTAssertEqual(outcome.mediaKind, .audio)
         XCTAssertEqual(outcome.recoveryState, .videoLostAudioPreserved)
-        XCTAssertEqual(fixture.files.promotions, [Promotion(fixture.outputs.audioBackup, fixture.outputs.recoveredM4A)])
+        XCTAssertEqual(fixture.files.promotions, [Promotion(fixture.outputs.audioBackup, fixture.outputs.recoveredAudio)])
     }
 
     func testFailedMuxRetainsPartialMP4AsRecoveryArtifact() async throws {
@@ -379,7 +379,7 @@ final class RecordingMediaCoordinatorTests: XCTestCase {
 
         let outcome = try await fixture.coordinator.finish()
 
-        XCTAssertEqual(outcome.finalURL, fixture.outputs.recoveredM4A)
+        XCTAssertEqual(outcome.finalURL, fixture.outputs.recoveredAudio)
         XCTAssertFalse(fixture.files.promotions.contains(Promotion(fixture.outputs.partialMP4, fixture.outputs.finalMP4)))
     }
 
@@ -391,7 +391,7 @@ final class RecordingMediaCoordinatorTests: XCTestCase {
         let outcome = try await fixture.coordinator.finish()
 
         XCTAssertEqual(outcome.mediaKind, .audio)
-        XCTAssertEqual(fixture.files.promotions, [Promotion(fixture.outputs.audioBackup, fixture.outputs.recoveredM4A)])
+        XCTAssertEqual(fixture.files.promotions, [Promotion(fixture.outputs.audioBackup, fixture.outputs.recoveredAudio)])
     }
 
     func testSymlinkPromotionSourceFallsBackWithoutClaimingFinalMP4() async throws {
@@ -401,7 +401,7 @@ final class RecordingMediaCoordinatorTests: XCTestCase {
 
         let outcome = try await fixture.coordinator.finish()
 
-        XCTAssertEqual(outcome.finalURL, fixture.outputs.recoveredM4A)
+        XCTAssertEqual(outcome.finalURL, fixture.outputs.recoveredAudio)
     }
 
     func testPostRenameValidationFailureFallsBackWithoutClaimingFinalMP4() async throws {
@@ -411,7 +411,7 @@ final class RecordingMediaCoordinatorTests: XCTestCase {
 
         let outcome = try await fixture.coordinator.finish()
 
-        XCTAssertEqual(outcome.finalURL, fixture.outputs.recoveredM4A)
+        XCTAssertEqual(outcome.finalURL, fixture.outputs.recoveredAudio)
         XCTAssertTrue(fixture.files.promotions.contains(Promotion(fixture.outputs.finalMP4, fixture.outputs.partialMP4)))
     }
 
@@ -423,7 +423,7 @@ final class RecordingMediaCoordinatorTests: XCTestCase {
 
         let outcome = try await fixture.coordinator.finish()
 
-        XCTAssertEqual(outcome.finalURL, fixture.outputs.recoveredM4A)
+        XCTAssertEqual(outcome.finalURL, fixture.outputs.recoveredAudio)
         XCTAssertEqual(fixture.safety.blocks.count, 1)
         XCTAssertTrue(events.kinds.contains { if case .muxFailed = $0 { return true }; return false })
     }
@@ -662,8 +662,8 @@ final class RecordingMediaCoordinatorTests: XCTestCase {
             folder: folder,
             partialMP4: folder.appendingPathComponent("../escaped.mp4"),
             finalMP4: folder.appendingPathComponent("recording.mp4"),
-            audioBackup: folder.appendingPathComponent("recording.audio-backup.m4a"),
-            recoveredM4A: folder.appendingPathComponent("recording.m4a")
+            audioBackup: folder.appendingPathComponent("recording.audio-backup.caf"),
+            recoveredAudio: folder.appendingPathComponent("recording.caf")
         )
         XCTAssertThrowsError(try RecordingMediaCoordinator(
             outputs: outputs,
@@ -769,7 +769,7 @@ final class RecordingMediaCoordinatorTests: XCTestCase {
         _ = try await fixture.coordinator.finish()
         XCTAssertFalse(fixture.files.present.contains(fixture.outputs.finalMP4))
         XCTAssertTrue(fixture.files.present.contains(fixture.outputs.partialMP4))
-        XCTAssertTrue(fixture.files.present.contains(fixture.outputs.recoveredM4A))
+        XCTAssertTrue(fixture.files.present.contains(fixture.outputs.recoveredAudio))
     }
 
     func testRollbackFailureDoesNotPromoteBackupWhileInvalidFinalExists() async throws {
@@ -784,7 +784,7 @@ final class RecordingMediaCoordinatorTests: XCTestCase {
             guard case .aggregate = error else { return XCTFail("Expected aggregate") }
         }
         XCTAssertTrue(fixture.files.present.contains(fixture.outputs.finalMP4))
-        XCTAssertFalse(fixture.files.present.contains(fixture.outputs.recoveredM4A))
+        XCTAssertFalse(fixture.files.present.contains(fixture.outputs.recoveredAudio))
     }
 
     func testMuxSetupFailureWritesSafetyThenEmitsOnceAndClosesOnce() async throws {
@@ -796,7 +796,7 @@ final class RecordingMediaCoordinatorTests: XCTestCase {
         fixture.coordinator.enqueueAudio(audioBlock(start: 0, frames: 480))
         let outcome = try await fixture.coordinator.finish()
         events.runAll()
-        XCTAssertEqual(outcome.finalURL, fixture.outputs.recoveredM4A)
+        XCTAssertEqual(outcome.finalURL, fixture.outputs.recoveredAudio)
         XCTAssertEqual(fixture.safety.closeCalls, 1)
         XCTAssertEqual(trace.values.prefix(2), ["safety", "safety-close"])
         XCTAssertEqual(collector.events.count, 1)
@@ -1214,7 +1214,7 @@ private final class FakeFiles: RecordingMediaFileOperating {
     func validateMP4(_ url: URL) async throws {
         if failFinalMP4Validation, url.lastPathComponent == "recording.mp4" { throw TestError.invalidMedia }
     }
-    func validateM4A(_: URL) throws {}
+    func validateSafetyAudio(_: URL) throws {}
 }
 
 private final class EventCollector: @unchecked Sendable {

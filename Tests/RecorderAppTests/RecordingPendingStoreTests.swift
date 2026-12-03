@@ -4,6 +4,35 @@ import XCTest
 @testable import RecorderApp
 
 final class RecordingPendingStoreTests: XCTestCase {
+    func testDuplicateRetainedSessionClosesBothDescriptorsOnExec() throws {
+        let fixture = try PendingStoreFixture()
+        let session = try fixture.store.createSession(named: "meeting-duplicate")
+        let duplicate = try fixture.store.duplicateRetainedSession(session)
+        for fd in [duplicate.rootFileDescriptor, duplicate.fileDescriptor] {
+            let flags = fcntl(fd, F_GETFD)
+            XCTAssertGreaterThanOrEqual(flags, 0)
+            XCTAssertNotEqual(flags & FD_CLOEXEC, 0)
+        }
+    }
+
+    func testValidManifestAddsOnlyUnlistedOrphanAsAttentionAndKeepsStableIdentity() throws {
+        let fixture = try PendingStoreFixture()
+        _ = try fixture.makeSession(named: "meeting-known")
+        _ = try fixture.makeSession(named: "meeting-orphan")
+        let known = fixture.item(sessionDirectoryName: "meeting-known", state: .waitingForDestination)
+        let manifest = RecordingPublicationManifestStore(manifestURL: fixture.manifestURL)
+        try manifest.save([known])
+
+        let first = try manifest.loadOrRebuild(from: fixture.store)
+        XCTAssertEqual(first.count, 2)
+        XCTAssertEqual(first.first, known)
+        let orphan = try XCTUnwrap(first.first { $0.sessionDirectoryName == "meeting-orphan" })
+        XCTAssertEqual(orphan.state, .needsAttention)
+        XCTAssertEqual(orphan.failureCategory, "manifestRecovery")
+        XCTAssertNil(orphan.sourceIdentity)
+        XCTAssertEqual(try manifest.loadOrRebuild(from: fixture.store), first)
+    }
+
     func testDurableIdentityAllowsMountChangeButRejectsReplacement() throws {
         let fixture = try PendingStoreFixture()
         let current = try fixture.store.createSession(named: "meeting-identity").identity

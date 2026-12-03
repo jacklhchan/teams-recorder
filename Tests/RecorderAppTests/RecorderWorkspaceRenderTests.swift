@@ -3271,6 +3271,9 @@ private extension RecordingPublicationPresentation {
 
 @MainActor
 private final class RenderPublicationCoordinator: RecordingPublicationCoordinating {
+    func recordCaptureStart(_ request: RecordingPublicationRequest) throws {}
+    func recoverStoppedCapture(_ id: UUID) {}
+
     var presentation: RecordingPublicationPresentation
     var onPresentationChange: ((RecordingPublicationPresentation) -> Void)?
     var recoveryCenterSnapshot: RecoveryCenterSnapshot

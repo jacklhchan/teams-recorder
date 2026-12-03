@@ -184,13 +184,13 @@ Each session creates a folder under the selected output folder:
 ```text
 meeting-YYYY-MM-DD-HHMMSS/
 ├── recording.mp4
-├── recording.m4a             # audio-only recovery fallback, when required
+├── recording.caf             # audio-only recovery fallback, when required
 └── recording-info.json
 ```
 
-`recording.mp4` is the primary completed media file. `recording.m4a` is the
-`recording.m4a` audio-only recovery fallback and is not created for every
-successful recording.
+The recorder normally produces `recording.mp4`. If the video file cannot be
+finalized, the recorder can recover the safety audio as `recording.caf`.
+Earlier versions used `recording.m4a`, which the library still supports.
 
 `recording-info.json` follows
 `contracts/recording-session.schema.json`. It includes a `schemaVersion`,
@@ -216,6 +216,29 @@ date, meeting type, participants, and recording source; transcript matches show
 a bounded snippet. You can filter favorites, play recordings, drag the playback
 slider to seek, stop playback, transcribe with the configured provider, or open
 their folder directly from the app.
+
+## Live captions and local speech runtimes
+
+Select Live Transcript before or during a recording for local Cantonese captions.
+Optional AI review sends confirmed text and relevant wording context to the AI
+provider selected in Settings when you enable review for that recording. Local
+Only mode stops review requests. Click a corrected word to edit it or discard
+the correction.
+
+The app discovers Python in `Live Speech 1/python/bin` below its Application
+Support folder and uses the corresponding Qwen HK model folder. To use another
+installation, set `RECORDER_CAPTION_PYTHON` to the Python executable and
+`RECORDER_CAPTION_MODEL_17` or `RECORDER_CAPTION_MODEL_06` to the model
+directory containing its matching GGUF files and `bin/llama-server`.
+
+Local forced alignment uses the spoken language saved for your selected provider.
+It checks `Alignment Runtime/bin` under Recorder Application Support, then the
+oMLX app in the user and system Applications folders. The local model lives in
+`Alignment Models/Qwen3-ForcedAligner-0.6B-bf16` under Application Support.
+Override the executable, model directory or MLX site-packages directory with
+`RECORDER_ALIGNMENT_PYTHON`, `RECORDER_ALIGNMENT_MODEL`, or
+`RECORDER_ALIGNMENT_PACKAGES` in the app's launch environment. Supply an
+existing compatible installation for these local features.
 
 ## OpenAI-Compatible Transcription and Meeting Intelligence
 
@@ -373,7 +396,7 @@ entry, then use the retry button in the recorder.
 
 - Teams mute sync depends on the desktop Third-party app API being present and
   allowed by the signed-in tenant policy.
-- Transcription is post-call and file based, not streaming.
+- The post-call transcription workflow processes saved files. Live Transcript runs during recording.
 - Speaker diarization is not yet included.
 
 ## License

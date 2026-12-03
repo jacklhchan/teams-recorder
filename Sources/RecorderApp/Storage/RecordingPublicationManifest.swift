@@ -6,6 +6,9 @@ enum RecordingPublicationState: String, Codable, Equatable, Sendable {
 }
 
 struct RecordingPublicationItem: Codable, Equatable, Identifiable, Sendable {
+    static let activeCaptureCategory = "captureInProgress"
+    var isActiveCapture: Bool { state == .needsAttention && failureCategory == Self.activeCaptureCategory }
+
     let id: UUID
     let sessionDirectoryName: String
     let destinationIdentity: RecordingDestinationIdentity
@@ -83,9 +86,20 @@ struct RecordingPublicationManifestStore: RecordingPublicationManifestStoring, S
             guard var manifest = try? JSONDecoder().decode(RecordingPublicationManifest.self, from: data), manifest.version == Self.version else {
                 return try rebuild(from: pendingStore, persistRelativeTo: descriptor)
             }
-            if manifest.items.indices.contains(where: { manifest.items[$0].state == .publishing }) {
-                for index in manifest.items.indices where manifest.items[index].state == .publishing { manifest.items[index].state = .pending }
-                try writeAtomically(JSONEncoder().encode(RecordingPublicationManifest(version: Self.version, items: manifest.items)), relativeTo: descriptor)
+            var changed = false
+            for i in manifest.items.indices {
+                if manifest.items[i].state == .publishing {
+                    manifest.items[i].state = .pending
+                    changed = true
+                } else if manifest.items[i].isActiveCapture || manifest.items[i].failureCategory == "recoveryMetadata" {
+                    changed = Self.resumeInterruptedCapture(&manifest.items[i], in: pendingStore) || changed
+                }
+            }
+            let known = Set(manifest.items.map(\.sessionDirectoryName))
+            let unlisted = try pendingStore.scanSessionNames(excluding: known)
+            manifest.items.append(contentsOf: unlisted.map(orphanItem(named:)))
+            if changed || !unlisted.isEmpty {
+                try writeAtomically(JSONEncoder().encode(manifest), relativeTo: descriptor)
             }
             return manifest.items
         } catch RecordingPublicationManifestStoreError.unsafeManifest {
@@ -94,12 +108,42 @@ struct RecordingPublicationManifestStore: RecordingPublicationManifestStoring, S
         }
     }
 
-    private func rebuild(from pendingStore: RecordingPendingStore, persistRelativeTo descriptor: Int32?) throws -> [RecordingPublicationItem] {
-        let items = try pendingStore.scanSessionNames().map { name in
-            RecordingPublicationItem(id: UUID(), sessionDirectoryName: name, destinationIdentity: RecordingDestinationIdentity(id: UUID()), workspaceFenceRevision: WorkspacePublicationFence.initial.revision, recordingSource: .manual, health: RecordingHealthReport(), metadataWarning: nil, createdAt: Date(), lastAttemptAt: nil, attemptCount: 0, state: .needsAttention, failureCategory: "manifestRecovery")
+    static func resumeInterruptedCapture(_ item: inout RecordingPublicationItem, in store: RecordingPendingStore) -> Bool {
+        guard let id = item.sourceIdentity, let root = item.sourceRootIdentity,
+              let session = try? store.openSession(for: item.sessionDirectoryName),
+              session.identity.matchesPersisted(id), session.rootIdentity.matchesPersisted(root) else {
+            item.failureCategory = "sourceReplacement"
+            return true
         }
+        // The writer holds this lock from admission through stop. The kernel
+        // releases it on exit, so reopening the manifest cannot steal live audio.
+        guard flock(session.fileDescriptor, LOCK_EX | LOCK_NB) == 0 else { return false }
+        defer { _ = flock(session.fileDescriptor, LOCK_UN) }
+        do {
+            try IncompleteSessionRecovery().recoverJournaledCapture(in: session, store: store, source: item.recordingSource)
+        } catch {
+            item.state = .needsAttention
+            item.failureCategory = "recoveryMetadata"
+            return true
+        }
+        item.state = .pending
+        item.failureCategory = nil
+        return true
+    }
+
+    private func rebuild(from pendingStore: RecordingPendingStore, persistRelativeTo descriptor: Int32?) throws -> [RecordingPublicationItem] {
+        let items = try pendingStore.scanSessionNames().map(orphanItem(named:))
         if let descriptor { try writeAtomically(JSONEncoder().encode(RecordingPublicationManifest(version: Self.version, items: items)), relativeTo: descriptor) }
         return items
+    }
+
+    private func orphanItem(named name: String) -> RecordingPublicationItem {
+        RecordingPublicationItem(
+            id: UUID(), sessionDirectoryName: name, destinationIdentity: RecordingDestinationIdentity(id: UUID()),
+            workspaceFenceRevision: WorkspacePublicationFence.initial.revision, recordingSource: .manual,
+            health: RecordingHealthReport(), metadataWarning: nil, createdAt: Date(), lastAttemptAt: nil,
+            attemptCount: 0, state: .needsAttention, failureCategory: "manifestRecovery"
+        )
     }
 
     private func validateManifestName() throws {

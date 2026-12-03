@@ -3,7 +3,7 @@ import XCTest
 
 @MainActor
 final class AIProviderSettingsModelTests: XCTestCase {
-    func testSaveClearsUniversalASRValuesButKeepsMeetingIntelligencePrompt() throws {
+    func testSavingOtherSettingsPreservesExistingLanguageAndBothPrompts() throws {
         let olderProfile = try OpenAICompatibleProviderProfile.validated(
             baseURLText: "https://api.example.com/v1",
             asrModel: "asr",
@@ -20,8 +20,8 @@ final class AIProviderSettingsModelTests: XCTestCase {
 
         model.save()
 
-        XCTAssertEqual(repository.profiles[.openAICompatible]?.language, "yue")
-        XCTAssertEqual(repository.profiles[.openAICompatible]?.prompt, "")
+        XCTAssertEqual(repository.profiles[.openAICompatible]?.language, "en")
+        XCTAssertEqual(repository.profiles[.openAICompatible]?.prompt, "stored universal")
         XCTAssertEqual(
             repository.profiles[.openAICompatible]?.meetingIntelligencePrompt,
             "keep this guidance"
@@ -125,7 +125,7 @@ final class AIProviderSettingsModelTests: XCTestCase {
         XCTAssertEqual(repository.saveCount, 0)
     }
 
-    func testSaveAndReloadUsesASRCompatibilityValuesAndPreservesMeetingIntelligencePrompt() {
+    func testSaveAndReloadPreservesSelectedLanguageAndBothPrompts() {
         let repository = RecordingProviderRepository()
         let model = AIProviderSettingsModel(
             repository: repository,
@@ -147,18 +147,18 @@ final class AIProviderSettingsModelTests: XCTestCase {
 
         XCTAssertEqual(
             repository.profiles[.openAICompatible]?.language,
-            MeetingLanguage.cantonese.rawValue
+            MeetingLanguage.english.rawValue
         )
         assertSensitiveEqual(
             repository.profiles[.openAICompatible]?.prompt,
-            ""
+            "ASR guidance"
         )
         assertSensitiveEqual(
             repository.profiles[.openAICompatible]?.meetingIntelligencePrompt,
             "Summarize decisions"
         )
-        XCTAssertEqual(model.selectedLanguage, .cantonese)
-        assertSensitiveEqual(model.prompt, "")
+        XCTAssertEqual(model.selectedLanguage, .english)
+        assertSensitiveEqual(model.prompt, "ASR guidance")
         assertSensitiveEqual(model.meetingIntelligencePrompt, "Summarize decisions")
     }
 
@@ -228,8 +228,12 @@ final class AIProviderSettingsModelTests: XCTestCase {
 
         model.groupIDText = "123456"
         model.apiKeyReplacement = "hkt-key"
+        model.selectedLanguage = .mandarin
+        model.prompt = "HKT draft guidance"
         model.save()
 
+        XCTAssertEqual(repository.profiles[.hktGenAI]?.language, MeetingLanguage.mandarin.rawValue)
+        assertSensitiveEqual(repository.profiles[.hktGenAI]?.prompt, "HKT draft guidance")
         XCTAssertEqual(repository.saveCount, 1)
         XCTAssertEqual(repository.activeKind, .hktGenAI)
         XCTAssertEqual(repository.profiles[.openAICompatible], generic)
@@ -288,12 +292,47 @@ final class AIProviderSettingsModelTests: XCTestCase {
         XCTAssertTrue(model.discoveredModels.isEmpty)
     }
 
+    func testConnectionUsesReplacementOrStoredKeyWithoutSavingEitherDraft() async throws {
+        let repository = RecordingProviderRepository(profile: try makeProfile(), hasAPIKey: true)
+        let client = DeferredProviderClient()
+        let model = AIProviderSettingsModel(repository: repository, client: client)
+        for (index, replacement) in ["new-test-key", ""].enumerated() {
+            model.apiKeyReplacement = replacement
+            let task = Task { await model.testConnection() }
+            await client.waitForRequestCount(index + 1)
+            let snapshot = await client.snapshot(at: index)
+            assertSensitiveEqual(snapshot?.apiKey, replacement.isEmpty ? "saved" : replacement)
+            XCTAssertEqual(repository.draftSnapshotCount, replacement.isEmpty ? 1 : 0)
+            await client.completeNext(with: .success(.init(supportsModelDiscovery: false, models: [])))
+            await task.value
+        }
+        XCTAssertEqual(repository.saveCount, 0)
+        XCTAssertTrue(repository.keys[.openAICompatible] == true)
+    }
+
+    func testSettingsShowValidationAuthenticationAndNetworkErrorsWithoutSensitiveDetails() async {
+        let model = makeModel(client: StubProviderClient(error: ProviderConnectionError.authenticationRejected))
+        model.baseURLText = "http://remote.example"
+        model.save()
+        XCTAssertEqual(model.status, ProviderProfileValidationError.insecureRemoteURL.errorDescription)
+        model.baseURLText = "https://api.example.com"
+        await model.testConnection()
+        XCTAssertEqual(model.status, ProviderConnectionError.authenticationRejected.errorDescription)
+
+        let failure = URLError(.timedOut, userInfo: [NSLocalizedDescriptionKey: "secret endpoint or header"])
+        let timedOut = makeModel(client: StubProviderClient(error: failure))
+        await timedOut.testConnection()
+        XCTAssertTrue(timedOut.status.contains("timed out"))
+        XCTAssertFalse(timedOut.status.contains("secret"))
+    }
+
     func testConnectionUsesSelectedHKTDraftSnapshot() async throws {
         let repository = RecordingProviderRepository()
         let client = DeferredProviderClient()
         let model = AIProviderSettingsModel(repository: repository, client: client, loadImmediately: false)
         model.selectedProviderKind = .hktGenAI
         model.groupIDText = "9876"
+        model.apiKeyReplacement = "unsaved-hkt-key"
 
         let testTask = Task { await model.testConnection() }
         await client.waitForRequestCount(1)
@@ -303,6 +342,8 @@ final class AIProviderSettingsModelTests: XCTestCase {
 
         XCTAssertEqual(snapshot?.providerKind, .hktGenAI)
         XCTAssertEqual(snapshot?.authentication, .hktAPIKey)
+        assertSensitiveEqual(snapshot?.apiKey, "unsaved-hkt-key")
+        XCTAssertEqual(repository.saveCount, 0)
         XCTAssertEqual(snapshot?.profile.baseURL.absoluteString, "https://api.uat.bot-builder.pccw.com/v1/groups/9876/openai")
     }
 
@@ -1328,6 +1369,7 @@ final class RecordingProviderRepository: OpenAICompatibleProviderManaging {
     private(set) var lastReplacementAPIKey: String?
     private(set) var removeKeyCount = 0
     private(set) var saveCount = 0
+    private(set) var draftSnapshotCount = 0
 
     init(
         profile: OpenAICompatibleProviderProfile? = nil,
@@ -1390,7 +1432,8 @@ final class RecordingProviderRepository: OpenAICompatibleProviderManaging {
     func snapshot(
         overriding profile: OpenAICompatibleProviderProfile
     ) throws -> OpenAICompatibleProviderSnapshot {
-        try .validated(
+        draftSnapshotCount += 1
+        return try .validated(
             profile: profile,
             apiKey: keys[profile.providerKind] == true ? "saved" : nil
         )

@@ -48,7 +48,7 @@ struct CaptionWindowPresentation: View {
             if reviewed != nil {
                 Picker("字幕版本", selection: $showReview) {
                     Text("即時逐字稿").tag(false)
-                    Text("Codex 校訂稿").tag(true)
+                    Text("AI 校訂稿").tag(true)
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
@@ -71,7 +71,7 @@ struct CaptionWindowPresentation: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .focusable()
                 .focused($focus, equals: .transcript)
-                .accessibilityLabel(isReviewed ? "Codex 校訂稿" : "即時逐字稿")
+                .accessibilityLabel(isReviewed ? "AI 校訂稿" : "即時逐字稿")
                 .defaultScrollAnchor(.bottom, for: .initialOffset)
                 .defaultScrollAnchor(following ? .bottom : nil, for: .sizeChanges)
                 .onScrollPhaseChange { _, newPhase in
@@ -155,7 +155,7 @@ struct CaptionWindowPresentation: View {
                 Text(isReviewed ? "AI 校訂稿" : "即時逐字稿")
                     .font(.headline)
                     .fixedSize(horizontal: false, vertical: true)
-                let engine = isReviewed ? "Codex 6.1 Terra Light" : modelTitle
+                let engine = isReviewed ? "AI 文字校訂" : modelTitle
                 let state = isReviewed ? reviewStatus : status
                 Text([engine, state].filter { !$0.isEmpty }.joined(separator: " · "))
                     .font(.caption).foregroundStyle(.secondary)

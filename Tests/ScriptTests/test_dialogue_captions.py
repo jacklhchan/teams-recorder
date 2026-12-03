@@ -47,6 +47,24 @@ class DialogueTests(unittest.TestCase):
         self.assertSnapshot(events[-1], {"confirmed": "對方：提問\n我：答覆\n對方：再見", "partial": ""})
         self.assertTrue(any(e["partial"] for e in events))
 
+    def test_intake_keeps_reading_while_recognizer_is_busy(self):
+        from io import BytesIO
+        import threading
+        drained = threading.Event()
+        class Source(BytesIO):
+            def read(self, size):
+                data = super().read(size)
+                if not data:
+                    drained.set()
+                return data
+        pcm = (array("h", [800, 0]) * (1600 * 15)).tobytes()
+        def decode(audio, publish):
+            self.assertTrue(drained.wait(timeout=1), "PCM intake blocked on decode")
+            return "示例"
+        events = []
+        dialogue.local_stream(Source(pcm), decode, lambda **event: events.append(event))
+        self.assertEqual(events[-1]["confirmed"], "我：示例")
+
     def test_truncated_frame_is_reported(self):
         from io import BytesIO
         with self.assertRaisesRegex(ValueError, "frame"):

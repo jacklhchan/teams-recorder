@@ -65,21 +65,21 @@ enum TranscriptReviewAlignmentMapping {
 struct QwenTranscriptReviewAligner: TranscriptReviewAligning {
     static let modelName = "Qwen3-ForcedAligner-0.6B-bf16"
     let scriptURL: URL?
-    init(scriptURL: URL? = Bundle.main.url(forResource: "qwen_forced_aligner", withExtension: "py")) {
+    let runtime: RecorderSpeechRuntime
+    let language: @MainActor @Sendable () throws -> MeetingLanguage
+    init(scriptURL: URL? = Bundle.main.url(forResource: "qwen_forced_aligner", withExtension: "py"),
+         runtime: RecorderSpeechRuntime = .init(), language: @escaping @MainActor @Sendable () throws -> MeetingLanguage = { .cantonese }) {
+        self.language = language
         self.scriptURL = scriptURL
+        self.runtime = runtime
     }
     func align(audio: URL, sources: [TranscriptReviewSource], issues: [TranscriptReviewIssue]) async throws -> [TranscriptReviewAlignedIssue] {
-        let python = "/Applications/oMLX.app/Contents/Resources/Python/cpython-3.11/bin/python3.11"
-        let packages = "/Applications/oMLX.app/Contents/Resources/Python/framework-mlx-base/lib/python3.11/site-packages"
-        let model = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(
-            "Library/Application Support/Local Meeting Recorder/Alignment Models/\(Self.modelName)")
-        guard let scriptURL, FileManager.default.isExecutableFile(atPath: python),
-              FileManager.default.fileExists(atPath: scriptURL.path),
-              FileManager.default.fileExists(atPath: model.appendingPathComponent("config.json").path) else {
+        guard let scriptURL, FileManager.default.isReadableFile(atPath: scriptURL.path),
+              let installation = runtime.alignment(support: AppPaths.live.appSupportDirectory) else {
             throw TranscriptReviewError.alignmentUnavailable
         }
         struct Job: Encodable { let sourceID: Int; let audioPath: String; let sampleRate: Double; let text: String }
-        struct Input: Encodable { let modelPath: String; let jobs: [Job] }
+        struct Input: Encodable { let modelPath: String; let language: String; let jobs: [Job] }
         struct Output: Decodable {
             struct Source: Decodable { let sourceID: Int; let words: [TranscriptReviewAlignedWord] }
             let device: String
@@ -108,12 +108,13 @@ struct QwenTranscriptReviewAligner: TranscriptReviewAligning {
         }
         if jobs.isEmpty { return [] }
         let input = folder.appendingPathComponent("input.json"), output = folder.appendingPathComponent("output.json")
-        try JSONEncoder().encode(Input(modelPath: model.path, jobs: jobs)).write(to: input, options: .atomic)
+        let spokenLanguage = try await language()
+        try JSONEncoder().encode(Input(modelPath: installation.model.path, language: spokenLanguage.rawValue, jobs: jobs)).write(to: input, options: .atomic)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: input.path)
         let runner = AlignmentProcess()
         try await withTaskCancellationHandler(operation: {
             try await Task.detached(priority: .utility) {
-                try runner.run(python: python, script: scriptURL, input: input, output: output, packages: packages,
+                try runner.run(python: installation.python.path, script: scriptURL, input: input, output: output, packages: installation.packages?.path,
                                timeout: min(900, 90 + Double(jobs.count) * 30))
             }.value
             try Task.checkCancellation()
@@ -162,14 +163,15 @@ private final class AlignmentProcess: @unchecked Sendable {
         cancelled = true
         if process.isRunning { process.terminate() }
     }
-    func run(python: String, script: URL, input: URL, output: URL, packages: String, timeout: Double) throws {
+    func run(python: String, script: URL, input: URL, output: URL, packages: String?, timeout: Double) throws {
         lock.lock()
         if cancelled { lock.unlock(); throw CancellationError() }
         process.executableURL = URL(fileURLWithPath: python)
         process.arguments = ["-B", script.path, input.path, output.path]
         process.environment = ["PATH": "/usr/bin:/bin", "HOME": FileManager.default.homeDirectoryForCurrentUser.path,
-                               "PYTHONPATH": packages, "PYTHONDONTWRITEBYTECODE": "1", "HF_HUB_OFFLINE": "1",
+                               "PYTHONNOUSERSITE": "1", "PYTHONDONTWRITEBYTECODE": "1", "HF_HUB_OFFLINE": "1",
                                "TRANSFORMERS_OFFLINE": "1", "TOKENIZERS_PARALLELISM": "false"]
+        if let packages { process.environment?["PYTHONPATH"] = packages }
         process.standardOutput = FileHandle.nullDevice; process.standardError = FileHandle.nullDevice
         do { try process.run(); lock.unlock() } catch { lock.unlock(); throw TranscriptReviewError.alignmentUnavailable }
         let timer = DispatchWorkItem { [weak self] in self?.cancel() }

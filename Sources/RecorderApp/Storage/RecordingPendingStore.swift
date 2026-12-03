@@ -135,13 +135,14 @@ struct RecordingPendingStore: Sendable {
         } catch { Darwin.close(descriptor); Darwin.close(rootDescriptor); throw error }
     }
 
-    func scanSessionNames() throws -> [String] {
+    func scanSessionNames(excluding known: Set<String> = []) throws -> [String] {
         try prepareRoot()
         let contents = try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])
         return contents
             .filter { $0.lastPathComponent != manifestURL.lastPathComponent }
             .compactMap { url in
                 let name = url.lastPathComponent
+                guard !known.contains(name) else { return nil }
                 return (try? openSession(for: name)) == nil ? nil : name
             }
             .sorted()
@@ -190,9 +191,9 @@ struct RecordingPendingStore: Sendable {
     }
 
     func duplicateRetainedSession(_ session: RecordingPendingSession) throws -> RecordingPendingSession {
-        let rootDescriptor = dup(session.rootFileDescriptor)
+        let rootDescriptor = fcntl(session.rootFileDescriptor, F_DUPFD_CLOEXEC, 0)
         guard rootDescriptor >= 0 else { throw RecordingPendingStoreError.unsafeSession }
-        let descriptor = dup(session.fileDescriptor)
+        let descriptor = fcntl(session.fileDescriptor, F_DUPFD_CLOEXEC, 0)
         guard descriptor >= 0 else { Darwin.close(rootDescriptor); throw RecordingPendingStoreError.unsafeSession }
         return .init(
             fileDescriptor: descriptor,
@@ -245,6 +246,15 @@ struct RecordingPendingStore: Sendable {
             try OwnerOnlyArtifactWriter.writeAtomically(Data((editableText ?? text).utf8), named: TranscriptDocumentStore.editableFileName,
                                                        in: session.fileDescriptor, onlyIfMissing: true)
         }
+    }
+
+    func markAudioRecovered(in session: RecordingPendingSession, source: RecordingSource? = nil) throws {
+        try validateRetainedSession(session)
+        var (metadata, observation) = try loadMetadata(in: session)
+        if metadata.recoveryState == .recoveredAfterInterruption, source == nil || source == metadata.source { return }
+        if let source { metadata.source = source }
+        metadata.recoveryState = .recoveredAfterInterruption
+        try replaceMetadata(metadata, expected: observation, in: session, hooks: .init())
     }
 
     func saveRecordingMetadata(

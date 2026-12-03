@@ -55,32 +55,17 @@ a runtime API key, and a ChatGPT workspace that allows custom MCP plugins.
 2. Download the macOS arm64 `tunnel-client` from the
    [official latest release](https://github.com/openai/tunnel-client/releases/latest).
    Verify it against the release's `SHA256SUMS.txt` before running it.
-3. In your Terminal, set the runtime API key privately. Do not paste it into a
-   chat, project file or screenshot. This hidden input avoids shell history:
+3. Run `scripts/connect-your-dot.command --check` to check the local installation.
+   The script finds the Recorder bundle in `~/Applications` or `/Applications`,
+   the tunnel client in the project build directory or on your PATH, and Python 3
+   on your PATH. Override these with absolute paths in `RECORDER_APP_PATH`,
+   `RECORDER_TUNNEL_CLIENT`, and `RECORDER_DOT_PYTHON` when needed.
+   The bridge requires Python 3.9 or newer with `zoneinfo` and IANA time-zone data.
 
-   ```sh
-   read -r -s 'CONTROL_PLANE_API_KEY?OpenAI runtime API key: '
-   export CONTROL_PLANE_API_KEY
-   echo
-   ```
-
-4. With `tunnel-client` available on your Terminal's PATH, configure the profile
-   using your actual tunnel ID:
-
-   ```sh
-   tunnel-client init \
-     --sample sample_mcp_stdio_local \
-     --profile recorder-dot \
-     --tunnel-id YOUR_ACTUAL_TUNNEL_ID \
-     --mcp-command "/usr/bin/python3 '/Applications/Local Meeting Recorder Staging.app/Contents/Resources/your_dot_bridge.py'"
-   tunnel-client doctor --profile recorder-dot --explain
-   tunnel-client run --profile recorder-dot
-   ```
-
-   Keep this Terminal running while using the connection. The bridge requires
-   Python 3.9 or newer with `zoneinfo` and IANA time-zone data. Check
-   `/usr/bin/python3 --version`; use your installed Python's absolute path if needed.
-   Do not put an API key into `--mcp-command`. The bridge needs no API key itself.
+4. Open `scripts/connect-your-dot.command` in Terminal. Enter your tunnel ID and
+   runtime API key at the prompts. Key entry is hidden and applies to this Terminal
+   session. Keep it open while using the connection. The setup generates a local
+   profile for the selected installation when you move the app or change Python.
 
 5. Open [ChatGPT Plugins](https://chatgpt.com/plugins), choose **Add custom MCP server**,
    name it **Recorder Your dot**, choose **Tunnel**, and select/paste the new tunnel

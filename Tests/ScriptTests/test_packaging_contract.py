@@ -407,7 +407,8 @@ os.link = forbidden_destination_access
             "`URLSession`",
             "does not require Python, FFmpeg, or FFprobe",
             "`recording.mp4`",
-            "`recording.m4a` audio-only recovery fallback",
+            "`recording.caf`",
+            "Earlier versions used `recording.m4a`",
             "There is no fixed 12-session display cap",
             "`schemaVersion`",
             "Unknown metadata fields are preserved",
@@ -450,8 +451,11 @@ os.link = forbidden_destination_access
         for phrase in stale_phrases:
             with self.subTest(phrase=phrase):
                 self.assertNotIn(phrase, readme)
+        # Provider configuration accepts user-selected identifiers. The optional
+        # local alignment runtime documents its on-disk model directory separately.
+        provider_section = readme.split("## OpenAI-Compatible Transcription and Meeting Intelligence", 1)[1].split("\n## ", 1)[0]
         self.assertIsNone(
-            re.search(r"\bQwen[^\n`]*(?:4-bit|8-bit|8bit|bf16)\b", readme),
+            re.search(r"\bQwen[^\n`]*(?:4-bit|8-bit|8bit|bf16)\b", provider_section),
         )
 
     def test_macos_26_minimum_deployment_contract(self):

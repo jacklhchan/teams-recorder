@@ -27,12 +27,12 @@ public struct RecorderControlSocketClient: Sendable {
         to socketPath: String,
         timeout: TimeInterval
     ) async throws -> RecorderControlResponse {
-        try await Task.detached {
+        let deadline = SocketDeadline(timeout: timeout)
+        return try await SocketIO.perform {
             let frame = try SocketFrame.encode(request)
             let descriptor = try SocketDescriptor.make()
             defer { Darwin.close(descriptor) }
             try SocketDescriptor.setNonBlocking(descriptor)
-            let deadline = SocketDeadline(timeout: timeout)
 
             try SocketAddress.withValue(path: socketPath) { address, length in
                 if Darwin.connect(descriptor, address, length) != 0 {
@@ -69,7 +69,7 @@ public struct RecorderControlSocketClient: Sendable {
             } catch {
                 throw RecorderControlSocketError.malformedFrame
             }
-        }.value
+        }
     }
 }
 
@@ -84,6 +84,7 @@ public final class RecorderControlSocketServer: @unchecked Sendable {
     private let socketPathProvider: @Sendable () throws -> String
     private let currentUID: CurrentUID
     private let peerUID: PeerUID
+    private let maximumClients: Int
     private let clientTimeout: TimeInterval
     private let socketIdentityProvider: SocketIdentityProvider
     private let beforeBind: @Sendable () -> Void
@@ -92,7 +93,10 @@ public final class RecorderControlSocketServer: @unchecked Sendable {
     private let handler: Handler
     private let lifecycleLock = NSLock()
     private let stateLock = NSLock()
+    private let acceptQueue = DispatchQueue(label: "recorder.control.accept", qos: .utility)
+    private let acceptQueueKey = DispatchSpecificKey<Bool>()
     private let acceptGroup = DispatchGroup()
+    private var acceptSource: DispatchSourceRead?
     private var listener: Int32 = -1
     private var listenerGeneration: UInt64 = 0
     private var resolvedSocketPath: String?
@@ -110,6 +114,7 @@ public final class RecorderControlSocketServer: @unchecked Sendable {
         peerUID = { descriptor in
             try Self.actualPeerUID(descriptor)
         }
+        maximumClients = 8
         clientTimeout = 5
         socketIdentityProvider = {
             try SocketIdentity.readBoundSocket(from: $0, at: $1, ownedBy: $2)
@@ -127,6 +132,7 @@ public final class RecorderControlSocketServer: @unchecked Sendable {
             try RecorderControlSocketServer.actualPeerUID(descriptor)
         },
         requestTimeout: TimeInterval = 5,
+        maximumClients: Int = 8,
         socketIdentityProvider: @escaping SocketIdentityProvider = {
             try SocketIdentity.readBoundSocket(from: $0, at: $1, ownedBy: $2)
         },
@@ -138,6 +144,7 @@ public final class RecorderControlSocketServer: @unchecked Sendable {
         socketPathProvider = { socketPath }
         self.currentUID = currentUID
         self.peerUID = peerUID
+        self.maximumClients = max(1, maximumClients)
         clientTimeout = requestTimeout
         self.socketIdentityProvider = socketIdentityProvider
         self.beforeBind = beforeBind
@@ -176,6 +183,7 @@ public final class RecorderControlSocketServer: @unchecked Sendable {
             guard chmod(socketPath, S_IRUSR | S_IWUSR) == 0 else {
                 throw SocketDescriptor.posixError()
             }
+            try SocketDescriptor.setNonBlocking(descriptor)
             guard Darwin.listen(descriptor, 8) == 0 else {
                 throw SocketDescriptor.posixError()
             }
@@ -193,11 +201,18 @@ public final class RecorderControlSocketServer: @unchecked Sendable {
             resolvedSocketIdentity = boundIdentity
             stateLock.unlock()
 
+            acceptQueue.setSpecific(key: acceptQueueKey, value: true)
+            let source = DispatchSource.makeReadSource(fileDescriptor: descriptor, queue: acceptQueue)
+            source.setEventHandler { [weak self] in
+                self?.acceptConnections(on: descriptor, generation: generation)
+            }
             acceptGroup.enter()
-            DispatchQueue.global(qos: .utility).async { [self] in
-                acceptConnections(on: descriptor, generation: generation)
+            source.setCancelHandler { [acceptGroup] in
+                Darwin.close(descriptor)
                 acceptGroup.leave()
             }
+            acceptSource = source
+            source.resume()
         } catch {
             Darwin.close(descriptor)
             if let boundIdentity {
@@ -212,7 +227,6 @@ public final class RecorderControlSocketServer: @unchecked Sendable {
         defer { lifecycleLock.unlock() }
 
         stateLock.lock()
-        let descriptor = listener
         listener = -1
         let socketPath = resolvedSocketPath
         resolvedSocketPath = nil
@@ -222,14 +236,13 @@ public final class RecorderControlSocketServer: @unchecked Sendable {
         clients.removeAll()
         stateLock.unlock()
 
+        acceptSource?.cancel()
+        acceptSource = nil
         for client in activeClients {
-            client.close()
+            client.close(cancellingHandler: true)
         }
-        if descriptor >= 0 {
-            Darwin.shutdown(descriptor, SHUT_RDWR)
-            Darwin.close(descriptor)
-            acceptGroup.wait()
-        }
+        // The final reference may be released by the accept callback itself.
+        if DispatchQueue.getSpecific(key: acceptQueueKey) != true { acceptGroup.wait() }
         if let socketPath, let socketIdentity {
             try? removeOwnedSocket(at: socketPath, matching: socketIdentity)
         }
@@ -252,38 +265,45 @@ public final class RecorderControlSocketServer: @unchecked Sendable {
             let ownedClient = OwnedSocketDescriptor(client)
             guard register(ownedClient, for: descriptor, generation: generation) else {
                 ownedClient.close()
-                return
+                continue
             }
-            Task.detached { [self] in
-                await process(ownedClient, generation: generation)
+            let deadline = SocketDeadline(timeout: clientTimeout)
+            ownedClient.start(until: deadline) { [self] in
+                await process(ownedClient, generation: generation, deadline: deadline)
             }
         }
     }
 
-    private func process(_ client: OwnedSocketDescriptor, generation: UInt64) async {
+    private func process(
+        _ client: OwnedSocketDescriptor, generation: UInt64, deadline: SocketDeadline
+    ) async {
         defer { finishClient(client) }
         do {
-            let acceptedPeerUID = try client.withDescriptor { try peerUID($0) }
-            guard acceptedPeerUID == currentUID() else {
-                throw RecorderControlSocketError.peerUIDMismatch
+            let requestFrame = try await SocketIO.perform { [self] in
+                try client.withDescriptor { descriptor in
+                    guard try peerUID(descriptor) == currentUID() else {
+                        throw RecorderControlSocketError.peerUIDMismatch
+                    }
+                    return try SocketDescriptor.readFrame(from: descriptor, deadline: deadline)
+                }
             }
-            let deadline = SocketDeadline(timeout: clientTimeout)
-            let requestFrame = try SocketDescriptor.readFrame(
-                from: client,
-                deadline: deadline
-            )
             let request: RecorderControlRequest
             do {
                 request = try JSONDecoder().decode(RecorderControlRequest.self, from: requestFrame)
             } catch {
                 throw RecorderControlSocketError.malformedFrame
             }
-            guard isActive(client, generation: generation) else {
+            guard !Task.isCancelled, deadline.remainingMilliseconds > 0,
+                  isActive(client, generation: generation) else {
                 throw RecorderControlSocketError.connectionClosed
             }
             let response = await handler(request)
             let responseFrame = try SocketFrame.encode(response)
-            try SocketDescriptor.write(responseFrame, to: client, deadline: deadline)
+            try await SocketIO.perform {
+                try client.withDescriptor {
+                    try SocketDescriptor.write(responseFrame, to: $0, deadline: deadline)
+                }
+            }
         } catch {
             return
         }
@@ -310,7 +330,8 @@ public final class RecorderControlSocketServer: @unchecked Sendable {
     ) -> Bool {
         stateLock.lock()
         defer { stateLock.unlock() }
-        guard listener == descriptor, listenerGeneration == generation else { return false }
+        guard listener == descriptor, listenerGeneration == generation,
+              clients.count < maximumClients else { return false }
         clients[ObjectIdentifier(client)] = client
         return true
     }
@@ -460,54 +481,89 @@ private struct SocketDeadline: Sendable {
     let uptimeNanoseconds: UInt64
 
     init(timeout: TimeInterval) {
-        let nanoseconds = UInt64(max(0, timeout) * 1_000_000_000)
-        uptimeNanoseconds = DispatchTime.now().uptimeNanoseconds &+ nanoseconds
+        let now = DispatchTime.now().uptimeNanoseconds
+        let interval = timeout > 0 ? timeout * 1_000_000_000 : 0
+        uptimeNanoseconds = interval >= Double(UInt64.max - now) ? UInt64.max : now + UInt64(interval)
     }
 
     var remainingMilliseconds: Int32 {
         let now = DispatchTime.now().uptimeNanoseconds
         guard now < uptimeNanoseconds else { return 0 }
-        let remaining = (uptimeNanoseconds - now) / 1_000_000
+        let remaining = (uptimeNanoseconds - now - 1) / 1_000_000 + 1
         return Int32(min(UInt64(Int32.max), max(1, remaining)))
+    }
+}
+
+// poll/read/write are blocking syscalls. Reserve the cooperative executor for async handlers.
+private enum SocketIO {
+    private static let queue = DispatchQueue(
+        label: "recorder.control.io", qos: .utility, attributes: .concurrent
+    )
+
+    static func perform<Value: Sendable>(
+        _ operation: @escaping @Sendable () throws -> Value
+    ) async throws -> Value {
+        try await withCheckedThrowingContinuation { continuation in
+            queue.async { continuation.resume(with: Result(catching: operation)) }
+        }
     }
 }
 
 private final class OwnedSocketDescriptor: @unchecked Sendable {
     private let lock = NSLock()
+    private let inFlightIO = DispatchGroup()
     private var descriptor: Int32?
+    private var handlerTask: Task<Void, Never>?
+    private var deadlineTimer: DispatchSourceTimer?
 
     init(_ descriptor: Int32) {
         self.descriptor = descriptor
     }
 
-    func withDescriptor<Result>(_ body: (Int32) throws -> Result) throws -> Result {
+    func start(until deadline: SocketDeadline, operation: @escaping @Sendable () async -> Void) {
         lock.lock()
         defer { lock.unlock() }
+        guard descriptor != nil else { return }
+        let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
+        timer.schedule(deadline: DispatchTime(uptimeNanoseconds: deadline.uptimeNanoseconds))
+        timer.setEventHandler { [weak self] in self?.close(cancellingHandler: true) }
+        deadlineTimer = timer
+        handlerTask = Task { await operation() }
+        timer.resume()
+    }
+
+    func withDescriptor<Result>(_ body: (Int32) throws -> Result) throws -> Result {
+        lock.lock()
         guard let descriptor else {
+            lock.unlock()
             throw RecorderControlSocketError.connectionClosed
         }
+        inFlightIO.enter()
+        lock.unlock()
+        defer { inFlightIO.leave() }
         return try body(descriptor)
     }
 
-    func snapshot() throws -> Int32 {
-        try withDescriptor { $0 }
-    }
-
-    func validate(_ candidate: Int32) throws {
+    func close(cancellingHandler: Bool = false) {
         lock.lock()
-        defer { lock.unlock() }
-        guard descriptor == candidate else {
-            throw RecorderControlSocketError.connectionClosed
+        guard let descriptor else {
+            lock.unlock()
+            return
         }
-    }
-
-    func close() {
-        lock.lock()
-        defer { lock.unlock() }
-        guard let descriptor else { return }
         self.descriptor = nil
+        deadlineTimer?.cancel()
+        deadlineTimer = nil
+        let task = handlerTask
+        handlerTask = nil
+        // Wake all reads and writes first. A borrowed fd cannot be reused while poll is running.
         Darwin.shutdown(descriptor, SHUT_RDWR)
+        inFlightIO.wait()
         Darwin.close(descriptor)
+        lock.unlock()
+        if cancellingHandler, let task {
+            // Cancellation handlers may re-enter server lifecycle operations.
+            DispatchQueue.global(qos: .utility).async { task.cancel() }
+        }
     }
 }
 
@@ -551,29 +607,9 @@ private enum SocketDescriptor {
     ) throws {
         while true {
             var item = pollfd(fd: descriptor, events: events, revents: 0)
-            let result = Darwin.poll(&item, 1, deadline.remainingMilliseconds)
-            if result > 0 {
-                if item.revents & events != 0 { return }
-                guard item.revents & (Int16(POLLERR) | Int16(POLLHUP) | Int16(POLLNVAL)) == 0 else {
-                    throw RecorderControlSocketError.connectionClosed
-                }
-                return
-            }
-            if result == 0 { throw RecorderControlSocketError.timedOut }
-            if errno != EINTR { throw posixError() }
-        }
-    }
-
-    static func wait(
-        _ owner: OwnedSocketDescriptor,
-        events: Int16,
-        deadline: SocketDeadline
-    ) throws {
-        while true {
-            let descriptor = try owner.snapshot()
-            var item = pollfd(fd: descriptor, events: events, revents: 0)
-            let result = Darwin.poll(&item, 1, deadline.remainingMilliseconds)
-            try owner.validate(descriptor)
+            let remaining = deadline.remainingMilliseconds
+            guard remaining > 0 else { throw RecorderControlSocketError.timedOut }
+            let result = Darwin.poll(&item, 1, remaining)
             if result > 0 {
                 if item.revents & events != 0 { return }
                 guard item.revents & (Int16(POLLERR) | Int16(POLLHUP) | Int16(POLLNVAL)) == 0 else {
@@ -588,49 +624,17 @@ private enum SocketDescriptor {
 
     static func readFrame(
         from descriptor: Int32,
-        deadline: SocketDeadline? = nil
-    ) throws -> Data {
-        var frame = Data()
-        var buffer = [UInt8](repeating: 0, count: 4_096)
-        while frame.count < RecorderControlSocketServer.maximumFrameSize {
-            if let deadline {
-                try wait(descriptor, events: Int16(POLLIN), deadline: deadline)
-            }
-            let capacity = min(
-                buffer.count,
-                RecorderControlSocketServer.maximumFrameSize - frame.count
-            )
-            let count = Darwin.read(descriptor, &buffer, capacity)
-            if count > 0 {
-                frame.append(buffer, count: count)
-                if let newline = frame.firstIndex(of: 0x0A) {
-                    return frame.prefix(upTo: newline)
-                }
-                continue
-            }
-            if count == 0 { throw RecorderControlSocketError.connectionClosed }
-            if errno == EINTR { continue }
-            if deadline != nil, errno == EAGAIN || errno == EWOULDBLOCK { continue }
-            throw posixError()
-        }
-        throw RecorderControlSocketError.oversizedFrame
-    }
-
-    static func readFrame(
-        from owner: OwnedSocketDescriptor,
         deadline: SocketDeadline
     ) throws -> Data {
         var frame = Data()
         var buffer = [UInt8](repeating: 0, count: 4_096)
         while frame.count < RecorderControlSocketServer.maximumFrameSize {
-            try wait(owner, events: Int16(POLLIN), deadline: deadline)
+            try wait(descriptor, events: Int16(POLLIN), deadline: deadline)
             let capacity = min(
                 buffer.count,
                 RecorderControlSocketServer.maximumFrameSize - frame.count
             )
-            let count = try owner.withDescriptor {
-                Darwin.read($0, &buffer, capacity)
-            }
+            let count = Darwin.read(descriptor, &buffer, capacity)
             if count > 0 {
                 frame.append(buffer, count: count)
                 if let newline = frame.firstIndex(of: 0x0A) {
@@ -648,15 +652,13 @@ private enum SocketDescriptor {
     static func write(
         _ data: Data,
         to descriptor: Int32,
-        deadline: SocketDeadline? = nil
+        deadline: SocketDeadline
     ) throws {
         var offset = 0
         try data.withUnsafeBytes { rawBuffer in
             guard let baseAddress = rawBuffer.baseAddress else { return }
             while offset < data.count {
-                if let deadline {
-                    try wait(descriptor, events: Int16(POLLOUT), deadline: deadline)
-                }
+                try wait(descriptor, events: Int16(POLLOUT), deadline: deadline)
                 let count = Darwin.write(
                     descriptor,
                     baseAddress.advanced(by: offset),
@@ -666,37 +668,7 @@ private enum SocketDescriptor {
                     offset += count
                     continue
                 }
-                if count < 0, errno == EINTR { continue }
-                if deadline != nil, count < 0, errno == EAGAIN || errno == EWOULDBLOCK { continue }
-                throw posixError()
-            }
-        }
-    }
-
-    static func write(
-        _ data: Data,
-        to owner: OwnedSocketDescriptor,
-        deadline: SocketDeadline
-    ) throws {
-        var offset = 0
-        try data.withUnsafeBytes { rawBuffer in
-            guard let baseAddress = rawBuffer.baseAddress else { return }
-            while offset < data.count {
-                try wait(owner, events: Int16(POLLOUT), deadline: deadline)
-                let count = try owner.withDescriptor {
-                    Darwin.write(
-                        $0,
-                        baseAddress.advanced(by: offset),
-                        data.count - offset
-                    )
-                }
-                if count > 0 {
-                    offset += count
-                    continue
-                }
-                if count < 0, errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK {
-                    continue
-                }
+                if count < 0, errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK { continue }
                 throw posixError()
             }
         }

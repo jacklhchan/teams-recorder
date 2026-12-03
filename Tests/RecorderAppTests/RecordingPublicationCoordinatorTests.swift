@@ -5,6 +5,76 @@ import XCTest
 
 @MainActor
 final class RecordingPublicationCoordinatorTests: XCTestCase {
+    func testLiveCaptureWaitsForWriterAndRelaunchPublishesOnceToOriginalDestination() async throws {
+        let f = try CoordinatorFixture()
+        let session = try f.pending.openSession(for: f.request.sessionDirectoryName)
+        XCTAssertEqual(flock(session.fileDescriptor, LOCK_EX | LOCK_NB), 0)
+        try f.coordinator.recordCaptureStart(f.request)
+        XCTAssertEqual(f.coordinator.recoveryCenterSnapshot.items.count, 0)
+        let held = try XCTUnwrap(f.manifest.loadOrRebuild(from: f.pending).first)
+        XCTAssertTrue(held.isActiveCapture)
+        XCTAssertEqual(held.destinationIdentity, f.request.destinationIdentity)
+        XCTAssertEqual(f.publisher.attemptCount, 0)
+        XCTAssertEqual(flock(session.fileDescriptor, LOCK_UN), 0)
+        let relaunched = RecordingPublicationCoordinator(manifestStore: f.manifest, destinationStore: f.destination,
+                                                        publisher: f.publisher, pendingStore: f.pending)
+        relaunched.resume()
+        await f.waitForIdle()
+        relaunched.resume()
+        await f.waitForIdle()
+        XCTAssertEqual(f.publisher.publishedIDs, [f.request.id])
+        XCTAssertFalse(f.sourceExists)
+    }
+
+    func testRetryNowRewritesRecoveryMetadataAndPublishesWithoutRelaunch() async throws {
+        let f = try CoordinatorFixture(destinationAvailable: false)
+        let folder = f.pending.root.appendingPathComponent(f.request.sessionDirectoryName)
+        let metadata = folder.appendingPathComponent(RecordingSessionMetadataStore.fileName)
+        try Data([1]).write(to: folder.appendingPathComponent("recording.caf"))
+        try FileManager.default.createDirectory(at: metadata, withIntermediateDirectories: false)
+        try f.coordinator.recordCaptureStart(f.request)
+        f.coordinator.recoverStoppedCapture(f.request.id)
+
+        XCTAssertEqual(f.coordinator.recoveryCenterSnapshot.items.first?.canRetry, true)
+        f.coordinator.retryNow()
+        await f.waitForIdle()
+        XCTAssertEqual(f.coordinator.presentation.needsAttentionCount, 1)
+        XCTAssertEqual(f.publisher.attemptCount, 0)
+
+        try FileManager.default.removeItem(at: metadata)
+        f.coordinator.retryNow()
+        await f.waitForIdle()
+        XCTAssertEqual(RecordingSessionMetadataStore.load(in: folder).recoveryState, .recoveredAfterInterruption)
+        XCTAssertEqual(f.coordinator.presentation.waitingCount, 1)
+        f.destinationAvailable = true
+        f.coordinator.retryNow()
+        await f.waitForIdle()
+        XCTAssertEqual(f.publisher.publishedIDs, [f.request.id])
+    }
+
+    func testFailedStopReleasesJournalToWorkerWithoutRestart() async throws {
+        let f = try CoordinatorFixture(destinationAvailable: false)
+        try f.coordinator.recordCaptureStart(f.request)
+        f.coordinator.recoverStoppedCapture(f.request.id)
+        await f.waitForIdle()
+        XCTAssertEqual(f.coordinator.recoveryCenterSnapshot.items.map(\.id), [f.request.id])
+        XCTAssertEqual(f.coordinator.presentation.waitingCount, 1)
+        f.destinationAvailable = true
+        f.coordinator.retryNow()
+        await f.waitForIdle()
+        XCTAssertEqual(f.publisher.publishedIDs, [f.request.id])
+    }
+
+    func testNormalStopReplacesCaptureJournalWithFinalHealthAndPublishesOnlyOnce() async throws {
+        let f = try CoordinatorFixture()
+        try f.coordinator.recordCaptureStart(f.request)
+        f.coordinator.enqueue(f.request)
+        f.coordinator.enqueue(f.request)
+        await f.waitForIdle()
+        XCTAssertEqual(f.publisher.publishedIDs, [f.request.id])
+        XCTAssertTrue(f.persistedItems.isEmpty)
+    }
+
     func testRecoverySnapshotGroupsMixedDurableStatesAndRetainedCount() throws {
         let fixture = try CoordinatorFixture()
         let pending = recoveryItem(from: fixture.request, name: "private-pending", state: .pending)
@@ -102,6 +172,20 @@ final class RecordingPublicationCoordinatorTests: XCTestCase {
         XCTAssertTrue(fixture.sourceExists)
         XCTAssertEqual(presentations.last?.stateText, "Publish failed")
     }
+    func testRetryNowDuringPublishLetsOriginalAttemptFinishExactlyOnce() async throws {
+        let fixture = try CoordinatorFixture()
+        fixture.publisher.suspendNextPublish = true
+        fixture.coordinator.enqueue(fixture.request)
+        await fixture.publisher.waitUntilSuspended()
+        fixture.coordinator.retryNow()
+        fixture.publisher.completeSuspendedPublish()
+        await fixture.waitForIdle()
+
+        XCTAssertEqual(fixture.publisher.attemptCount, 1)
+        XCTAssertEqual(fixture.completions.values.map(\.itemID), [fixture.request.id])
+        XCTAssertFalse(fixture.sourceExists)
+    }
+
     func testOfflineAttemptRetainsSourceAndManualRetryPublishesThenCleansUp() async throws {
         let fixture = try CoordinatorFixture(destinationAvailable: false)
         fixture.coordinator.enqueue(fixture.request)
@@ -667,7 +751,12 @@ private final class CoordinatorPublisher: RecordingSessionPublishing, @unchecked
         return .init(itemID: item.id, folderURL: folder, recordingURL: folder.appendingPathComponent("recording.m4a"), sourceDevice: source.identity.device, sourceInode: source.identity.inode, sourceRootDevice: source.rootIdentity.device, sourceRootInode: source.rootIdentity.inode)
     }
     func waitUntilSuspended() async {
-        for _ in 0..<100 where suspendedContinuation == nil { await Task.yield() }
+        let deadline = ContinuousClock.now + .seconds(2)
+        while ContinuousClock.now < deadline {
+            if withLockResult({ suspendedContinuation != nil }) { return }
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        XCTFail("Publisher did not reach its suspended operation")
     }
     func completeSuspendedPublish() {
         completeSuspendedPublish(throwing: nil)

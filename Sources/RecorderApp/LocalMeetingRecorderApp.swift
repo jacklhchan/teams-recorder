@@ -15,13 +15,14 @@ enum AppLaunchMode: Equatable {
 @main
 struct LocalMeetingRecorderApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+    @State private var navigation = RecorderNavigationState(selection: .record)
 
     var body: some Scene {
         Window("Local Meeting Recorder", id: "main") {
             if CommandLine.arguments.contains("--teams-screen-viability-probe") {
                 TeamsCaptureViabilityProbeView()
             } else {
-                ContentView(model: appDelegate.runtime.model)
+                ContentView(model: appDelegate.runtime.model, navigationOverride: $navigation)
                     .background(
                         MainWindowIdentifierView()
                             .frame(width: 0, height: 0)
@@ -31,18 +32,45 @@ struct LocalMeetingRecorderApp: App {
         .windowStyle(.titleBar)
         .commands {
             CommandMenu("Recording") {
-                Button("Start / Stop Recording") {
-                    NSApp.sendAction(#selector(AppCommands.startStopRecording), to: nil, from: nil)
+                if !CommandLine.arguments.contains("--teams-screen-viability-probe") {
+                    RecordingMenuButton(model: appDelegate.runtime.model) {
+                        navigation.select(.record, hasUnsavedChanges: false)
+                    }
                 }
-                .keyboardShortcut("r", modifiers: [.command, .shift])
             }
         }
     }
 }
 
-@objc
-private protocol AppCommands {
-    func startStopRecording()
+struct RecordingMenuButton: View {
+    @ObservedObject var model: AppModel
+    let selectDashboard: () -> Void
+    @Environment(\.openWindow) private var openWindow
+
+    var isEnabled: Bool {
+        !model.isFinalizingRecording && (model.recorder.isRecording ||
+            (!model.isCaptureLifecycleWorking && !model.isRecordingPreflightWorking))
+    }
+
+    var body: some View {
+        Button("Start / Stop Recording") {
+            perform {
+                selectDashboard()
+                openWindow(id: "main")
+            }
+        }
+        .keyboardShortcut("r", modifiers: [.command, .shift])
+        .disabled(!isEnabled)
+    }
+
+    func perform(showDashboard: () -> Void) {
+        guard isEnabled else { return }
+        if !model.recorder.isRecording {
+            showDashboard()
+            if case .warning = model.recordingPreflightState { return }
+        }
+        model.startOrStop()
+    }
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {

@@ -3,6 +3,22 @@ import XCTest
 @testable import RecorderApp
 
 final class OpenAICompatibleTranscriptionClientTests: XCTestCase {
+    func testVerboseResponseRetainsSegmentsAndToleratesUnsupportedMetrics() async throws {
+        let transport = RecordingTranscriptionTransport(responses: [
+            .http(status: 200, body: #"{"text":"hello","segments":[{"text":"hello","start":1.5,"end":2.5,"no_speech_prob":0.9,"avg_logprob":-2,"compression_ratio":3.5},null,{"text":"world","no_speech_prob":"unsupported"}]}"#)
+        ])
+        let result = try await makeClient(transport: transport).transcribe(
+            audioData: Data("audio".utf8), fileName: "meeting.m4a",
+            snapshot: try makeSnapshot(), prompt: "")
+        XCTAssertEqual(result.segments.count, 2)
+        XCTAssertEqual(result.segments.first?.start, 1.5)
+        XCTAssertEqual(result.segments.first?.noSpeechProbability, 0.9)
+        XCTAssertEqual(result.segments.first?.averageLogProbability, -2)
+        XCTAssertEqual(result.segments.first?.compressionRatio, 3.5)
+        XCTAssertNil(result.segments.last?.noSpeechProbability)
+        XCTAssertEqual(result.text, "hello")
+    }
+
     func testUploadUsesOnlySnapshotSelectedHKTHeader() async throws {
         let transport = RecordingTranscriptionTransport(responses: [
             .http(status: 200, body: #"{"text":"done"}"#)

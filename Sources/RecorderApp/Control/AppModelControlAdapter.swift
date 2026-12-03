@@ -207,6 +207,7 @@ final class AppModelControlAdapter {
         case .confirming: "confirming"
         case .detected: "detected"
         case .ending: "ending"
+        case .windowUnavailable: "windowUnavailable"
         case .ambiguous: "ambiguous"
         }
     }
@@ -214,6 +215,7 @@ final class AppModelControlAdapter {
     private func virtualMicState() -> String {
         switch model.virtualMicInstallationState {
         case .absent: "absent"
+        case .upgradeRequired: "upgradeRequired"
         case .installedNeedsReboot: "installedNeedsReboot"
         case .ready: "ready"
         case .removalNeedsReboot: "removalNeedsReboot"

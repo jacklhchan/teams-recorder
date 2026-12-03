@@ -4,6 +4,125 @@ import XCTest
 
 @MainActor
 final class AppModelRecordingPublicationTests: XCTestCase {
+    func testFatalCaptureStopPublishesExactlyOnceWithOriginalDestination() async throws {
+        let fixture = try AppModelPublicationFixture()
+        _ = fixture.model.startRecordingFromControl()
+        await fixture.waitForRecorderStart()
+        let capturedIdentity = try XCTUnwrap(fixture.model.recordingDestinationIdentity)
+        fixture.model.setOutputFolder(fixture.otherDestination)
+        fixture.captureSource.onEvent?(.streamFailed)
+        await fixture.waitForRecorderStop()
+        let request = try XCTUnwrap(fixture.publication.requests.single)
+        XCTAssertEqual(request.sessionDirectoryName, fixture.localResultFolderName)
+        XCTAssertEqual(request.health.streamFailures, 1)
+        XCTAssertEqual(request.destinationIdentity, capturedIdentity)
+        XCTAssertEqual(request.workspaceFence, .initial)
+        await fixture.model.finishRecording(playAfterStop: false)
+        XCTAssertEqual(fixture.publication.requests.count, 1)
+    }
+
+    func testQuitProtectionTracksRecordingFinalizationAndRetainedCopies() async throws {
+        let fixture = try AppModelPublicationFixture()
+        XCTAssertEqual(fixture.model.terminationState, .ready)
+        XCTAssertEqual(fixture.model.startRecordingFromControl(), .accepted)
+        await fixture.waitForRecorderStart()
+        XCTAssertEqual(fixture.model.terminationState, .recording)
+        fixture.model.startOrStop()
+        XCTAssertTrue(fixture.model.isFinalizingRecording)
+        XCTAssertEqual(fixture.model.terminationState, .finalizing)
+        await fixture.waitForRecorderStop()
+        fixture.publication.emitPresentation(.init(stateText: "Publishing", pendingCount: 1, waitingCount: 0, needsAttentionCount: 0))
+        XCTAssertEqual(fixture.model.terminationState, .ready)
+        fixture.publication.emitPresentation(.init(stateText: "Needs attention", pendingCount: 0, waitingCount: 0, needsAttentionCount: 1))
+        XCTAssertEqual(fixture.model.recordingPublicationPresentation.retainedLocalCount, 1)
+        XCTAssertEqual(fixture.model.terminationState, .ready)
+    }
+
+    func testPlainLanguageStatusShowsSavedLocallyAfterFinalization() async throws {
+        let fixture = try AppModelPublicationFixture()
+
+        XCTAssertEqual(fixture.model.startRecordingFromControl(), .accepted)
+        await fixture.waitForRecorderStart()
+        fixture.model.startOrStop()
+        await fixture.waitForRecorderStop()
+
+        XCTAssertEqual(fixture.model.statusMessage, "Saved locally")
+    }
+
+    func testManifestFailureIsShownEvenWhenNoItemsCouldBeLoaded() throws {
+        let fixture = try AppModelPublicationFixture()
+        fixture.publication.emitPresentation(.init(stateText: "Publish failed", pendingCount: 0, waitingCount: 0, needsAttentionCount: 0))
+        XCTAssertEqual(fixture.model.statusMessage, "Saved locally — publication queue could not be saved; needs attention")
+    }
+
+    func testPlainLanguageStatusShowsSafeDestinationLabelWhilePublishing() throws {
+        let fixture = try AppModelPublicationFixture()
+
+        fixture.publication.emitPresentation(.init(
+            stateText: "Publishing raw-path-sentinel raw-error-sentinel",
+            pendingCount: 1,
+            waitingCount: 0,
+            needsAttentionCount: 0
+        ))
+
+        XCTAssertEqual(fixture.model.statusMessage, "Publishing to OneDrive")
+    }
+
+    func testPlainLanguageStatusShowsPublishedAfterVerifiedCompletion() async throws {
+        let fixture = try AppModelPublicationFixture()
+        _ = fixture.model.startRecordingFromControl()
+        await fixture.waitForRecorderStart()
+        fixture.model.startOrStop()
+        await fixture.waitForRecorderStop()
+
+        let request = try XCTUnwrap(fixture.publication.requests.single)
+        fixture.publication.complete(with: try fixture.makeDestinationCompletion(for: request))
+
+        XCTAssertEqual(fixture.model.statusMessage, "Published")
+    }
+
+    func testPlainLanguageStatusDistinguishesWaitingAndNeedsAttention() throws {
+        let fixture = try AppModelPublicationFixture()
+
+        fixture.publication.emitPresentation(.init(
+            stateText: "Waiting for destination",
+            pendingCount: 0,
+            waitingCount: 1,
+            needsAttentionCount: 0
+        ))
+        XCTAssertEqual(
+            fixture.model.statusMessage,
+            "Saved locally — waiting for destination"
+        )
+
+        fixture.publication.emitPresentation(.init(
+            stateText: "Needs attention",
+            pendingCount: 0,
+            waitingCount: 0,
+            needsAttentionCount: 1
+        ))
+        XCTAssertEqual(
+            fixture.model.statusMessage,
+            "Saved locally — needs attention"
+        )
+    }
+
+    func testPlainLanguageStatusExcludesHealthRawErrorAndPathSentinels() throws {
+        let fixture = try AppModelPublicationFixture()
+
+        fixture.publication.emitPresentation(.init(
+            stateText: "Publishing raw-health-error-sentinel raw-path-sentinel",
+            pendingCount: 1,
+            waitingCount: 0,
+            needsAttentionCount: 0
+        ))
+
+        XCTAssertEqual(fixture.model.statusMessage, "Publishing to OneDrive")
+        XCTAssertFalse(fixture.model.statusMessage.contains("raw-health-error-sentinel"))
+        XCTAssertFalse(fixture.model.statusMessage.contains("raw-path-sentinel"))
+        XCTAssertFalse(fixture.model.statusMessage.contains("raw-device-uid-sentinel"))
+    }
+
     func testCoordinatorRecoverySnapshotIsProjectedWithoutPendingStoreRead() throws {
         let fixture = try AppModelPublicationFixture()
         let snapshot = RecoveryCenterSnapshot(
@@ -113,7 +232,7 @@ final class AppModelRecordingPublicationTests: XCTestCase {
         XCTAssertEqual(request.sourceIdentity, admitted.identity)
         XCTAssertEqual(request.sourceRootIdentity, admitted.rootIdentity)
         XCTAssertTrue(fixture.library.sessions.isEmpty)
-        XCTAssertEqual(fixture.model.statusMessage, "Recording saved locally; publishing")
+        XCTAssertEqual(fixture.model.statusMessage, "Saved locally")
     }
 
     func testCurrentPublishedCompletionFinalizesDestinationWithCapturedFence() async throws {
@@ -269,6 +388,7 @@ private final class AppModelPublicationFixture {
     let pendingRoot: URL
     let pendingStore: RecordingPendingStore
     let engine: RecordingEngine
+    let captureSource = PublicationCaptureSource()
     let publication = PublicationCoordinatorSpy()
     let destinationStore: PublicationDestinationStore
     let library: LibraryFeatureModel
@@ -289,7 +409,7 @@ private final class AppModelPublicationFixture {
         pendingStore = RecordingPendingStore(root: pendingRoot)
         metadataCounter = PublicationMetadataCounter()
         destinationStore = PublicationDestinationStore(url: destination, state: destinationState)
-        engine = RecordingEngine(captureSource: PublicationCaptureSource(), writerFactory: { PublicationWriter(outputURL: $0) }, mixerBlockFrames: 4)
+        engine = RecordingEngine(captureSource: captureSource, writerFactory: { PublicationWriter(outputURL: $0) }, mixerBlockFrames: 4)
         library = LibraryFeatureModel(
             sessionLoader: { RecordingSessionStore.load(from: $0) },
             sessionReloader: { RecordingSessionStore.session(for: $0.folderURL, recordingURL: $0.recordingURL) },
@@ -338,7 +458,11 @@ private final class AppModelPublicationFixture {
     deinit { try? FileManager.default.removeItem(at: root) }
     var localResultFolderName: String { engine.outputFolder!.lastPathComponent }
 
-    func waitForRecorderStart() async { await waitUntil { self.engine.isRecording } }
+    func waitForRecorderStart() async {
+        // Publication tests exercise an admitted recording, not cancellation
+        // during the gap between the engine's start and AppModel registration.
+        await waitUntil { self.engine.isRecording && !self.model.isCaptureLifecycleWorking }
+    }
     func waitForRecorderStop() async { await waitUntil { !self.engine.isRecording && !self.publication.requests.isEmpty } }
     func waitForStoppedWithoutPublication() async { await waitUntil { !self.engine.isRecording } }
     func waitForLibraryFinalization() async { await waitUntil { !self.library.sessions.isEmpty } }
@@ -391,6 +515,10 @@ private final class PublicationCoordinatorSpy: RecordingPublicationCoordinating 
     func retryNow() { retryNowCalls += 1 }
     func shutdown() {}
     func complete(with completion: RecordingPublicationCompleted) { onCompleted?(completion) }
+    func emitPresentation(_ presentation: RecordingPublicationPresentation) {
+        self.presentation = presentation
+        onPresentationChange?(presentation)
+    }
     func emitRecoveryCenterSnapshot(_ snapshot: RecoveryCenterSnapshot) {
         recoveryCenterSnapshot = snapshot
         onRecoveryCenterSnapshotChange?(snapshot)
@@ -422,12 +550,13 @@ private final class PublicationMetadataCounter {
 }
 
 private final class PublicationCaptureSource: CaptureSourceProtocol {
+    var onEvent: ((CaptureEvent) -> Void)?
     let screenVideoFormat = ScreenVideoFormat(width: 1, height: 1, pixelFormat: 0)
     func refreshContent() async throws -> [CaptureApplication] { [] }
     func refreshTeamsWindows() async throws -> [TeamsWindowSnapshot] { [] }
     func reconnect(selection _: ResolvedCaptureSelection) async throws {}
     func updateVideoTarget(_: TeamsWindowIdentity?) async throws -> CaptureFilterRevision { .init(sessionGeneration: 0, revision: 0) }
-    func start(selection _: ResolvedCaptureSelection, microphoneUID _: String?, onAudio _: @escaping (AudioFrameBlock) -> Void, onVideo _: @escaping (ScreenVideoFrame) -> Void, onEvent _: @escaping (CaptureEvent) -> Void) async throws {}
+    func start(selection _: ResolvedCaptureSelection, microphoneUID _: String?, onAudio _: @escaping (AudioFrameBlock) -> Void, onVideo _: @escaping (ScreenVideoFrame) -> Void, onEvent: @escaping (CaptureEvent) -> Void) async throws { self.onEvent = onEvent }
     func stop() async {}
 }
 

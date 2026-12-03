@@ -100,6 +100,33 @@ final class AppModelTeamsAutoMeetingTests: XCTestCase {
         XCTAssertEqual(fixture.model.teamsAutoMeetingState, .waitingForMeeting)
     }
 
+    func testSharingWindowLossKeepsAutomaticRecordingUntilTeamsTerminates() async {
+        let fixture = makeRecordingFixture()
+        let app = CaptureApplication(processID: 42, bundleIdentifier: "com.microsoft.teams2", name: "Microsoft Teams")
+        fixture.model.captureSelection = .init(mode: .selectedApplication, selectedBundleIdentifier: app.bundleIdentifier)
+        fixture.model.availableCaptureApplications = [app]
+        fixture.model.resolvedCaptureSelection = .application(app)
+        fixture.source.teamsWindows = [localTeamsWindow(id: 71)]
+        fixture.model.setTeamsAutoMeetingEnabled(true)
+        await waitUntil { fixture.model.teamsLocalMeetingDetectionState == .confirming(secondsRemaining: 2) }
+        for _ in 0..<2 { await fixture.model.refreshTeamsScreenCaptureNow() }
+        await fire(fixture.ticker, count: 5)
+        await waitUntil { fixture.engine.isRecording && !fixture.model.isCaptureLifecycleWorking }
+        let original = fixture.engine.continuitySnapshot
+        fixture.source.teamsWindows = []
+        for _ in 0..<60 { await fixture.model.refreshTeamsScreenCaptureNow() }
+        await Task.yield()
+        XCTAssertTrue(fixture.engine.isRecording)
+        XCTAssertEqual(fixture.model.teamsAutoMeetingState, .automaticRecording)
+        XCTAssertEqual(fixture.engine.continuitySnapshot.recordingEpoch, original.recordingEpoch)
+        XCTAssertEqual(fixture.engine.continuitySnapshot.recordingURL, original.recordingURL)
+        fixture.source.teamsWindows = [localTeamsWindow(id: 72)]
+        await fixture.model.refreshTeamsScreenCaptureNow()
+        XCTAssertTrue(fixture.engine.isRecording)
+        fixture.model.handleTeamsApplicationLifecycleChange(processID: 42, isTerminated: true)
+        await waitUntil { !fixture.engine.isRecording && !fixture.model.isCaptureLifecycleWorking }
+    }
+
     func testCalendarEndRearmsASecondMeetingUsingTheSameWindowIdentity() async {
         let fixture = makeRecordingFixture()
         let teamsApplication = CaptureApplication(

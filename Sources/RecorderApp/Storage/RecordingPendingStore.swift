@@ -10,6 +10,22 @@ enum RecordingPendingStoreError: Error, Equatable, Sendable {
 struct RecordingPendingSessionIdentity: Codable, Equatable, Sendable {
     let device: Int64
     let inode: Int64
+    var volumeUUID: String? = nil
+    var birthSeconds: Int64? = nil
+    var birthNanoseconds: Int64? = nil
+
+    /// Persisted mount device numbers can change at reboot. Legacy identities
+    /// remain fail-closed; only complete durable identities permit rebinding.
+    func matchesPersisted(_ expected: Self) -> Bool {
+        guard inode == expected.inode else { return false }
+        if let volumeUUID = expected.volumeUUID,
+           let seconds = expected.birthSeconds,
+           let nanoseconds = expected.birthNanoseconds {
+            return self.volumeUUID == volumeUUID && birthSeconds == seconds
+                && birthNanoseconds == nanoseconds
+        }
+        return device == expected.device
+    }
 }
 
 final class RecordingPendingSession: @unchecked Sendable {
@@ -202,6 +218,35 @@ struct RecordingPendingStore: Sendable {
         try replaceMetadata(metadata, expected: loaded.observation, in: session, hooks: hooks)
     }
 
+    func saveReviewedCaptionDraft(_ text: String, in session: RecordingPendingSession) throws {
+        try validateRetainedSession(session)
+        try OwnerOnlyArtifactWriter.writeAtomically(Data(text.utf8), named: TranscriptDocumentStore.reviewedDraftName,
+                                                   in: session.fileDescriptor)
+    }
+
+    func saveGoogleCaptionDraft(_ text: String, in session: RecordingPendingSession) throws {
+        try validateRetainedSession(session)
+        try OwnerOnlyArtifactWriter.writeAtomically(Data(text.utf8), named: "Live Transcript - Google.txt",
+                                                   in: session.fileDescriptor)
+    }
+
+    func saveEditedCaptionDraft(_ text: String, in session: RecordingPendingSession) throws {
+        try validateRetainedSession(session)
+        try OwnerOnlyArtifactWriter.writeAtomically(Data(text.utf8), named: TranscriptDocumentStore.editedDraftName,
+                                                   in: session.fileDescriptor)
+    }
+
+    func saveLiveCaptionDraft(_ text: String, in session: RecordingPendingSession, seedEditableTranscript: Bool = false,
+                              editableText: String? = nil) throws {
+        try validateRetainedSession(session)
+        try OwnerOnlyArtifactWriter.writeAtomically(Data(text.utf8), named: TranscriptDocumentStore.liveDraftName,
+                                                   in: session.fileDescriptor)
+        if seedEditableTranscript {
+            try OwnerOnlyArtifactWriter.writeAtomically(Data((editableText ?? text).utf8), named: TranscriptDocumentStore.editableFileName,
+                                                       in: session.fileDescriptor, onlyIfMissing: true)
+        }
+    }
+
     func saveRecordingMetadata(
         _ metadata: RecordingSessionMetadata,
         in session: RecordingPendingSession,
@@ -305,7 +350,23 @@ struct RecordingPendingStore: Sendable {
         guard fstat(descriptor, &value) == 0, (value.st_mode & S_IFMT) == S_IFDIR else {
             throw RecordingPendingStoreError.unsafeSession
         }
-        return RecordingPendingSessionIdentity(device: Int64(value.st_dev), inode: Int64(value.st_ino))
+        var attributes = attrlist()
+        attributes.bitmapcount = UInt16(ATTR_BIT_MAP_COUNT)
+        attributes.volattr = UInt32(ATTR_VOL_INFO) | UInt32(ATTR_VOL_UUID)
+        var bytes = [UInt8](repeating: 0, count: 20)
+        let volumeUUID: String?
+        if fgetattrlist(descriptor, &attributes, &bytes, bytes.count, 0) == 0,
+           bytes[4..<20].contains(where: { $0 != 0 }) {
+            volumeUUID = bytes[4..<20].map { String(format: "%02x", $0) }.joined()
+        } else {
+            volumeUUID = nil
+        }
+        return RecordingPendingSessionIdentity(
+            device: Int64(value.st_dev), inode: Int64(value.st_ino),
+            volumeUUID: volumeUUID,
+            birthSeconds: Int64(value.st_birthtimespec.tv_sec),
+            birthNanoseconds: Int64(value.st_birthtimespec.tv_nsec)
+        )
     }
 
     private func readAll(from descriptor: Int32) throws -> Data {
@@ -388,14 +449,19 @@ struct RecordingPendingStore: Sendable {
     }
 
     private func entryNames(in directory: Int32) throws -> [String] {
-        let duplicate = dup(directory)
+        let duplicate = openat(directory, ".", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard duplicate >= 0, let stream = fdopendir(duplicate) else {
             if duplicate >= 0 { Darwin.close(duplicate) }
             throw RecordingPendingStoreError.unsafeSession
         }
         defer { closedir(stream) }
         var names: [String] = []
-        while let entry = readdir(stream) {
+        while true {
+            errno = 0
+            guard let entry = readdir(stream) else {
+                guard errno == 0 else { throw RecordingPendingStoreError.unsafeSession }
+                break
+            }
             let name = withUnsafePointer(to: &entry.pointee.d_name) {
                 $0.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN)) { String(cString: $0) }
             }

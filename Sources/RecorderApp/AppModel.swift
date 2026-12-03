@@ -55,6 +55,7 @@ final class AppModel: ObservableObject {
     @Published var selectedMicDevice: AudioDevice?
     @Published private(set) var selectedMicrophoneUID: String?
     @Published private(set) var isMicrophoneSwitchPending = false
+    @Published private(set) var microphoneSwitchMessage: String?
     private var microphoneSwitchGeneration: UInt64 = 0
     @Published var availableCaptureApplications: [CaptureApplication] = []
     @Published var captureSelection = CaptureSelection()
@@ -103,11 +104,14 @@ final class AppModel: ObservableObject {
     @Published private(set) var teamsManualWindowIdentity: TeamsWindowIdentity?
     @Published private(set) var teamsScreenCaptureCandidates: [TeamsWindowDescriptor] = []
 
+    let captions = MeetingCaptions()
     let recorder: RecordingEngine
     let privacyModePolicy: PrivacyModePolicy
+    let dotSharingFeature: DotSharingFeatureModel
     private let recordingDataLifecyclePolicyStore: RecordingDataLifecyclePolicyStore
     private let recordingRetentionAggregateStore: RecordingRetentionAggregateStore
     let localRecorderControlPolicy: LocalRecorderControlPolicy
+    let transcriptReviewService: TranscriptReviewService
     let aiProviderSettingsModel: AIProviderSettingsModel
     private let recordingSessionCoordinator:
         RecordingSessionCoordinator
@@ -364,11 +368,17 @@ final class AppModel: ObservableObject {
                     .updateRecordingSourceMetadata(source, in: session)
             }
         },
-        teamsAutoMeetingCoordinator: TeamsAutoMeetingCoordinator? = nil
+        teamsAutoMeetingCoordinator: TeamsAutoMeetingCoordinator? = nil,
+        dotManualSharingClient: DotManualSharingClient? = nil
     ) {
         let activePrivacyModePolicy = privacyModePolicy
             ?? PrivacyModePolicy(defaults: defaults)
         self.privacyModePolicy = activePrivacyModePolicy
+        dotSharingFeature = DotSharingFeatureModel(
+            store: .init(root: appPaths.appSupportDirectory.appendingPathComponent("Your dot", isDirectory: true)),
+            privacyPolicy: activePrivacyModePolicy,
+            manualSharingClient: dotManualSharingClient
+        )
         privacyModeEnabled = activePrivacyModePolicy.isEnabled
         let activeLifecyclePolicyStore = RecordingDataLifecyclePolicyStore(defaults: defaults)
         recordingDataLifecyclePolicyStore = activeLifecyclePolicyStore
@@ -468,6 +478,9 @@ final class AppModel: ObservableObject {
                 profiles: OpenAICompatibleProviderProfileStore(defaults: defaults),
                 secureStore: KeychainSecureValueStore()
             )
+        transcriptReviewService = TranscriptReviewService(
+            repository: activeProviderRepository, privacy: activePrivacyModePolicy
+        )
         aiProviderSettingsModel = AIProviderSettingsModel(
             repository: activeProviderRepository,
             thirdPartyProcessingAdmission: activePrivacyModePolicy,
@@ -640,6 +653,8 @@ final class AppModel: ObservableObject {
                 if self.privacyModeEnabled != enabled {
                     self.privacyModeEnabled = enabled
                 }
+                self.captions.setPrivacyMode(enabled)
+                self.dotSharingFeature.synchronizePrivacyMode(enabled: enabled)
                 guard enabled else { return }
                 self.transcriptionFeature.cancelForPrivacyMode()
                 self.meetingIntelligenceFeature.cancelThirdPartyProcessingForPrivacyMode()
@@ -649,6 +664,12 @@ final class AppModel: ObservableObject {
         self.playbackFeature.onStatusMessage = { [weak self] message in
             self?.statusMessage = message
         }
+        self.recorder.$screenThumbnail.dropFirst()
+            .sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &cancellables)
+        self.recorder.$isStopping.dropFirst()
+            .sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &cancellables)
         recordingSessionCoordinator.objectWillChange
             .sink { [weak self] in
                 self?.objectWillChange.send()
@@ -709,6 +730,9 @@ final class AppModel: ObservableObject {
         self.recordingPublicationCoordinator.onCompleted = { [weak self] completion in
             self?.acceptRecordingPublicationCompletion(completion)
         }
+        activeRecorder.onUnexpectedStopRequested = { [weak self] in
+            self?.stopCaptureLifecycle(playAfterStop: false)
+        }
         autoCoordinator.onStateChange = { [weak self] state in
             self?.teamsAutoMeetingState = state
         }
@@ -738,6 +762,7 @@ final class AppModel: ObservableObject {
         observeRecorderRecordingState()
         refreshDevices()
         guard performStartupWork else { return }
+        dotSharingFeature.start()
         installTeamsApplicationLifecycleMonitoring()
         do {
             try LegacyTeamsIntegrationCleaner(
@@ -1090,7 +1115,7 @@ final class AppModel: ObservableObject {
     func selectMicrophone(_ device: AudioDevice?) {
         if recorder.isRecording {
             guard recorder.supportsLiveMicrophoneSwitch,
-                  !isCaptureLifecycleWorking else {
+                  !isCaptureLifecycleWorking, device != nil else {
                 return
             }
             if let device,
@@ -1101,27 +1126,42 @@ final class AppModel: ObservableObject {
             microphoneSwitchGeneration &+= 1
             let generation = microphoneSwitchGeneration
             isMicrophoneSwitchPending = true
+            microphoneSwitchMessage = nil
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 let outcome = await recorder.switchMicrophone(to: device?.uid)
                 guard generation == self.microphoneSwitchGeneration else { return }
                 self.isMicrophoneSwitchPending = false
-                if case .switched(_, let currentUID) = outcome,
-                   currentUID == device?.uid {
+                switch outcome {
+                case .switched(_, let currentUID), .unchanged(let currentUID):
+                    guard currentUID == device?.uid else {
+                        self.microphoneSwitchMessage = "Microphone switch could not be confirmed. Check the input meter."
+                        return
+                    }
                     self.selectedMicDevice = device
-                    self.selectedMicrophoneUID = device?.uid
-                    self.capturePersistence.saveMicrophoneUID(device?.uid)
-                } else if case .failed = outcome {
+                    self.selectedMicrophoneUID = currentUID
+                    self.capturePersistence.saveMicrophoneUID(currentUID)
+                    self.microphoneSwitchMessage = "Microphone changed. Check the input meter before continuing."
+                case .configurationUncertain:
+                    self.selectedMicDevice = nil
+                    self.selectedMicrophoneUID = nil
+                    self.microphoneSwitchMessage = "Microphone could not be restored. Select an input again and check the meter; the recording is still running."
+                case .failed:
+                    self.adoptConfirmedMicrophoneAfterFailedSwitch()
+                    self.microphoneSwitchMessage = "Microphone switch failed. Check the previous input's meter."
                     self.statusMessage = "Microphone switch failed"
-                } else if case .unavailable = outcome {
+                case .unavailable:
+                    self.adoptConfirmedMicrophoneAfterFailedSwitch()
+                    self.microphoneSwitchMessage = "Selected microphone is unavailable or sent no audio. Check the previous input's meter."
                     self.statusMessage = "Selected microphone is unavailable"
-                } else if case .switched = outcome {
-                    self.statusMessage = "Microphone switch failed"
+                case .superseded:
+                    break
                 }
             }
             return
         }
         guard sourceControlsEnabled else { return }
+        microphoneSwitchMessage = nil
         invalidateRecordingPreflight()
         selectedMicDevice = device
         selectedMicrophoneUID = device?.uid
@@ -1129,13 +1169,29 @@ final class AppModel: ObservableObject {
         refreshCaptureApplications()
     }
 
+    private func adoptConfirmedMicrophoneAfterFailedSwitch() {
+        let uid = recorder.continuitySnapshot.microphoneUID
+        guard let uid, let device = devices.first(where: { $0.uid == uid }) else { return }
+        selectedMicDevice = device
+        selectedMicrophoneUID = uid
+        capturePersistence.saveMicrophoneUID(uid)
+    }
+
     var sourceControlsEnabled: Bool {
         !recorder.isRecording && !isCaptureLifecycleWorking
     }
 
+    var terminationState: RecorderTerminationState {
+        RecorderTerminationState.make(
+            isRecording: recorder.isRecording,
+            isFinalizing: isFinalizingRecording,
+            isStarting: recordingLifecycleOperation == .start || recordingLifecycleOperation == .test
+        )
+    }
+
     var microphoneSelectionEnabled: Bool {
         if recorder.isRecording {
-            return recorder.supportsLiveMicrophoneSwitch && !isMicrophoneSwitchPending
+            return recorder.supportsLiveMicrophoneSwitch && !isMicrophoneSwitchPending && !isCaptureLifecycleWorking && !recorder.isStopping
         }
         return sourceControlsEnabled
     }
@@ -1173,7 +1229,7 @@ final class AppModel: ObservableObject {
         switch resolvedCaptureSelection {
         case .allSystemAudio: "All System Audio"
         case .application(let app): app.name
-        case .disconnected: "App audio disconnected"
+        case .disconnected(let bundleID): bundleID.isEmpty ? "Selected App" : bundleID
         }
     }
 
@@ -1182,8 +1238,7 @@ final class AppModel: ObservableObject {
     }
 
     var isFinalizingRecording: Bool {
-        recorder.isRecording &&
-            recordingSessionCoordinator.activeOperation == .stop
+        recorder.isStopping || recordingSessionCoordinator.activeOperation == .stop
     }
 
     var isTeamsScreenCaptureToggleDisabled: Bool {
@@ -1198,6 +1253,8 @@ final class AppModel: ObservableObject {
         default: return false
         }
     }
+
+    var teamsScreenThumbnail: CGImage? { recorder.screenThumbnail }
 
     var teamsScreenStatusText: String {
         if !isScreenCaptureAllowedByStorage { return TeamsScreenStatusText.unavailable }
@@ -1297,13 +1354,15 @@ final class AppModel: ObservableObject {
         if teamsAutoMeetingEnabled {
             let observation: TeamsLocalMeetingObservation
             switch outcome {
+            case .resolved(.ready(let match)) where TeamsMeetingWindowResolver.isMeetingJoinTitle(match.window.title):
+                observation = .resolved(.waiting)
             case .resolved(let resolution):
                 observation = .resolved(resolution)
             case .unknown:
                 observation = .unknown
             }
             applyLocalMeetingUpdate(
-                teamsLocalMeetingDetector.observe(observation)
+                teamsLocalMeetingDetector.observe(observation, isRecording: recorder.isRecording)
             )
         }
         guard generation == teamsScreenRefreshGeneration else { return }
@@ -1719,6 +1778,21 @@ final class AppModel: ObservableObject {
         guard recorder.isRecording,
               recorder.currentRecordingEpoch == epoch else {
             return
+        }
+        // Startup warnings are a snapshot. Retire resolved audio issues; the
+        // live-health tracker below handles any subsequent sustained silence.
+        let microphoneMuted = recorder.micMuted || localMicMuted || nativeInputMicMuted
+        activeRecordingReadinessWarnings.removeAll { issue in
+            switch issue.code {
+            case .microphoneSilent, .microphoneSignalUnavailable:
+                return microphoneMuted || (recorder.isMicrophoneCaptureConnected && !recorder.micLevel.isSilent)
+            case .systemAudioSilent, .systemAudioSignalUnavailable:
+                return recorder.isSystemCaptureConnected && !recorder.systemLevel.isSilent
+            case .microphoneNotSelected:
+                return microphoneMuted || selectedMicDevice != nil
+            default:
+                return false
+            }
         }
         liveRecordingWarnings = recordingLiveHealthTracker.update(
             .init(
@@ -2539,6 +2613,19 @@ final class AppModel: ObservableObject {
         return outcome
     }
 
+    func saveReviewedTranscript(_ commit: TranscriptReviewCommit, for session: RecordingSession) async -> LibrarySaveOutcome {
+        let fence = workspacePublicationFence
+        let outcome = await libraryFeature.saveTranscript(commit.revised, for: session, fence: fence, review: commit)
+        guard canPresentWorkspaceResult(for: fence) else { return outcome }
+        if outcome.savedArtifacts.contains(.transcript) {
+            transcriptionFeature.setTranscriptURL(TranscriptDocumentStore.editableURL(in: session.folderURL), for: session.id)
+            statusMessage = "Reviewed transcript revision saved"
+        } else {
+            statusMessage = outcome.failures.first?.userMessage ?? "Cannot save transcript revision."
+        }
+        return outcome
+    }
+
     func exportTranscript(for session: RecordingSession) {
         let panel = NSSavePanel()
         panel.nameFieldStringValue = "\(session.displayName).txt"
@@ -2661,8 +2748,8 @@ final class AppModel: ObservableObject {
                     workspaceFence: request.workspaceFence
                 )
             }
+            statusMessage = "Saved locally"
             recordingPublicationCoordinator.enqueue(request)
-            statusMessage = "Recording saved locally; publishing"
         } else if automaticStopToken == nil {
             statusMessage = "No active recording."
         }
@@ -2690,11 +2777,22 @@ final class AppModel: ObservableObject {
     private func projectRecordingPublicationStatus(
         _ presentation: RecordingPublicationPresentation
     ) {
-        if presentation.needsAttentionCount > 0 {
-            statusMessage = "Recording saved locally; publication needs attention"
+        if presentation.stateText == "Publish failed" {
+            statusMessage = "Saved locally — publication queue could not be saved; needs attention"
+        } else if presentation.needsAttentionCount > 0 {
+            statusMessage = "Saved locally — needs attention"
         } else if presentation.waitingCount > 0 {
-            statusMessage = "Recording saved locally; waiting for OneDrive"
+            statusMessage = "Saved locally — waiting for destination"
+        } else if presentation.pendingCount > 0 {
+            statusMessage = "Publishing to \(safeRecordingDestinationLabel)"
         }
+    }
+
+    private var safeRecordingDestinationLabel: String {
+        let label = outputFolder.lastPathComponent.trimmingCharacters(
+            in: .whitespacesAndNewlines
+        )
+        return label.isEmpty ? "selected destination" : label
     }
 
     private func acceptRecordingPublicationCompletion(
@@ -2714,7 +2812,7 @@ final class AppModel: ObservableObject {
             metadataOutcome: completion.metadataWarning.map { .warning($0) } ?? .saved,
             source: completion.source
         ))
-        statusMessage = "Recording published: \(completion.health.summary)"
+        statusMessage = "Published"
         guard let autoplayIntent,
               autoplayIntent.destinationIdentity == completion.destinationIdentity,
               autoplayIntent.workspaceFence == completion.workspaceFence else { return }
@@ -2968,7 +3066,13 @@ final class AppModel: ObservableObject {
             .dropFirst()
             .sink { [weak self] isRecording in
                 guard let self else { return }
-                guard !isRecording else { return }
+                if isRecording {
+                    self.captions.beginIfRequested(on: self.recorder)
+                    return
+                }
+                self.captions.endRecording()
+                self.captions.glossary.resetMeeting()
+                self.microphoneSwitchMessage = nil
                 self.invalidateStorageMonitoring()
                 self.stopRecordingHealthMonitoring()
                 self.invalidateTeamsScreenRefresh()

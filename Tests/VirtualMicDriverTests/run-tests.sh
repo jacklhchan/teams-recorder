@@ -30,6 +30,7 @@ DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}" \
     -Wextra \
     -Werror \
     -Wno-unused-parameter \
+    -DLOCAL_RECORDER_VIRTUAL_MIC_TESTING \
     -I "$ROOT_DIR/Sources/VirtualMicBridge/include" \
     -c \
     "$ROOT_DIR/Driver/LocalRecorderVirtualMic/LocalRecorderVirtualMic.c" \
@@ -51,6 +52,7 @@ DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}" \
     "$TEST_OBJECT" \
     "$DRIVER_OBJECT" \
     "$BRIDGE_OBJECT" \
+    -framework SystemConfiguration \
     -framework CoreAudio \
     -framework CoreFoundation \
     -o "$TEST_BINARY"

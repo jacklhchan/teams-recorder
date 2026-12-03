@@ -1,3 +1,4 @@
+import AVFoundation
 import CoreMedia
 import CoreVideo
 import XCTest
@@ -5,6 +6,313 @@ import XCTest
 
 @MainActor
 final class RecordingEngineStateTests: XCTestCase {
+    func testCaptionFinalizationSavesLateTextBeforeStopReturnsAndIsScopedToOneRecording() async throws {
+        let runtimeFolder = temporaryFolder()
+        defer { try? FileManager.default.removeItem(at: runtimeFolder) }
+        let runtime = try createCaptionRuntime(in: runtimeFolder)
+        let worker = runtime.appendingPathComponent("python/bin/python3.12")
+        try """
+        #!/bin/sh
+        bytes=$(wc -c)
+        [ "$bytes" -gt 0 ] || exit 1
+        echo '{"confirmed":"大家早晨","partial":""}'
+        echo '{"finished":true}'
+        """.write(to: worker, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: worker.path)
+        let captions = MeetingCaptions(runtimeRoot: runtime, helperScript: worker, preferences: UserDefaults(suiteName: UUID().uuidString)!)
+        let (engine, _, source) = coordinatorEngine()
+        let root = temporaryFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let first = try await engine.start(selection: .allSystemAudio, microphoneUID: "A", baseFolder: root)
+        captions.requested = true
+        captions.beginIfRequested(on: engine)
+        source.emit(try block(.system, frame: 0, samples: [0.2, 0.2, 0.2, 0.2]))
+        source.emit(try block(.microphone, frame: 0, samples: [0.1, 0.1, 0.1, 0.1]))
+        await settle()
+        _ = await engine.stop()
+        XCTAssertEqual(try String(contentsOf: first.appendingPathComponent(TranscriptDocumentStore.liveDraftName), encoding: .utf8), "大家早晨\n")
+        XCTAssertEqual(try TranscriptDocumentStore.read(in: first), "大家早晨\n")
+        let second = try await engine.start(selection: .allSystemAudio, microphoneUID: "A", baseFolder: root)
+        captions.beginIfRequested(on: engine)
+        _ = await engine.stop()
+        XCTAssertNil(TranscriptDocumentStore.liveDraftURL(in: second))
+    }
+
+    func testLiveEditSurvivesNewCaptionAndSeedsMinutesWithoutOverwritingRawSpeech() async throws {
+        let root = temporaryFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let runtime = try createCaptionRuntime(in: root)
+        let worker = runtime.appendingPathComponent("python/bin/python3.12")
+        try #"""
+        #!/bin/sh
+        printf '%s\n' '{"confirmed":"我：咪高風","partial":"","committedRows":[{"id":"0:0","speaker":"我","text":"咪高風"}]}'
+        cat >/dev/null
+        printf '%s\n' '{"confirmed":"我：咪高風\n對方：好","partial":"","committedRows":[{"id":"0:0","speaker":"我","text":"咪高風"},{"id":"1000:1","speaker":"對方","text":"好"}]}'
+        printf '%s\n' '{"finished":true}'
+        """#.write(to: worker, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: worker.path)
+        let review = LiveTranscriptRevision { batch in
+            XCTAssertTrue(batch.preceding.contains { $0.contains("咪高峰") })
+            XCTAssertFalse(batch.preceding.contains { $0.contains("咪高風") })
+            XCTAssertEqual(batch.targets.map(\.text), ["好"])
+            return batch.targets.map { .init(id: $0.id, text: "好。") }
+        }
+        let captions = MeetingCaptions(runtimeRoot: runtime, helperScript: worker,
+                                      preferences: UserDefaults(suiteName: UUID().uuidString)!, revision: review)
+        captions.setPrivacyMode(false)
+        captions.reviewRequested = true
+        let (engine, _, _) = coordinatorEngine()
+        let folder = try await engine.start(selection: .allSystemAudio, microphoneUID: "A", baseFolder: root)
+        captions.enableDuringRecording(on: engine)
+        for _ in 0..<200 where captions.turns.rows.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+        let row = try XCTUnwrap(captions.turns.rows.first)
+        try captions.saveLiveWording(id: row.id, text: "咪高峰")
+        XCTAssertEqual(try String(contentsOf: folder.appendingPathComponent("Live Transcript - Edited.txt"), encoding: .utf8), "我：咪高峰\n")
+        _ = await engine.stop()
+        XCTAssertEqual(try TranscriptDocumentStore.read(in: folder), "我：咪高峰\n對方：好。\n")
+        XCTAssertEqual(review.reviewedText, "我：咪高峰\n對方：好。")
+        XCTAssertEqual(try String(contentsOf: folder.appendingPathComponent(TranscriptDocumentStore.liveDraftName), encoding: .utf8), "我：咪高風\n對方：好\n")
+    }
+
+    func testWordEditsDiscardAndDefaultAcceptanceReachFinalTranscriptAndKeepRawDraft() async throws {
+        let root = temporaryFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let runtime = try createCaptionRuntime(in: root)
+        let worker = runtime.appendingPathComponent("python/bin/python3.12")
+        try #"""
+        #!/bin/sh
+        printf '%s\n' '{"confirmed":"我：use forty and aruba today","partial":"","committedRows":[{"id":"turn","speaker":"我","text":"use forty and aruba today"}]}'
+        cat >/dev/null
+        printf '%s\n' '{"finished":true}'
+        """#.write(to: worker, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: worker.path)
+        let review = LiveTranscriptRevision(interval: .milliseconds(10)) { batch in
+            batch.targets.map { .init(id: $0.id, text: "use FortiGate and Aruba tomorrow") }
+        }
+        let captions = MeetingCaptions(runtimeRoot: runtime, helperScript: worker,
+                                      preferences: UserDefaults(suiteName: UUID().uuidString)!, revision: review)
+        captions.setPrivacyMode(false)
+        captions.reviewRequested = true
+        let (engine, _, _) = coordinatorEngine()
+        let folder = try await engine.start(selection: .allSystemAudio, microphoneUID: "A", baseFolder: root)
+        captions.enableDuringRecording(on: engine)
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while review.reviewedText.isEmpty, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let line = try XCTUnwrap(review.reviewLines.first)
+        let changes = line.parts.filter(\.isChange)
+        XCTAssertEqual(changes.count, 3)
+        guard changes.count == 3 else { _ = await engine.stop(); return }
+        try captions.resolveReviewWord(line: line.id, part: changes[0].id, decision: .edit("Fortinet"))
+        try captions.resolveReviewWord(line: line.id, part: changes[1].id, decision: .discard)
+        let expected = "我：use Fortinet and aruba tomorrow"
+        let file = folder.appendingPathComponent(TranscriptDocumentStore.reviewedDraftName)
+        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), expected)
+        _ = await engine.stop()
+        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), expected)
+        XCTAssertEqual(try TranscriptDocumentStore.read(in: folder), expected + "\n")
+        let raw = folder.appendingPathComponent(TranscriptDocumentStore.liveDraftName)
+        XCTAssertEqual(try String(contentsOf: raw, encoding: .utf8), "我：use forty and aruba today\n")
+    }
+
+    func testSaveCurrentDraftWhileWorkerIsStillFinishing() async throws {
+        let root = temporaryFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let runtime = try createCaptionRuntime(in: root)
+        let worker = runtime.appendingPathComponent("python/bin/python3.12")
+        try """
+        #!/bin/sh
+        echo '{"confirmed":"大家好","partial":"開會"}'
+        cat >/dev/null
+        exec sleep 30
+        """.write(to: worker, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: worker.path)
+        let captions = MeetingCaptions(runtimeRoot: runtime, helperScript: worker, preferences: UserDefaults(suiteName: UUID().uuidString)!)
+        let (engine, _, _) = coordinatorEngine()
+        let folder = try await engine.start(selection: .allSystemAudio, microphoneUID: "A", baseFolder: root)
+        captions.enableDuringRecording(on: engine)
+        for _ in 0..<200 where captions.text.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(captions.displayedPartial, "開會")
+        let stop = Task { await engine.stop() }
+        for _ in 0..<200 where !captions.finishingCaptions { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(captions.finishingCaptions)
+        captions.saveCurrentDraftNow()
+        _ = await stop.value
+        XCTAssertFalse(captions.finishingCaptions)
+        let saved = try String(contentsOf: folder.appendingPathComponent(TranscriptDocumentStore.liveDraftName), encoding: .utf8)
+        XCTAssertTrue(saved.contains("大家好"))
+        XCTAssertTrue(saved.contains("開會"))
+        XCTAssertTrue(saved.contains("辨識曾中斷"))
+    }
+
+    func testWithdrawingPreRecordingCaptionsClearsCloudReviewConsent() {
+        let captions = MeetingCaptions(preferences: UserDefaults(suiteName: UUID().uuidString)!)
+        captions.requested = true
+        captions.reviewRequested = true
+        captions.requested = false
+        XCTAssertFalse(captions.reviewRequested)
+    }
+
+    func testLivePickerContainsOnlyQwenAndMigratesRetiredChoices() {
+        XCTAssertEqual(LiveTranscriptEngine.allCases.map(\.rawValue), ["qwenHK", "qwenHK17"])
+        for previous in [nil, "google", "whisper", "unknown", "qwenHK17", "qwenHK"] as [String?] {
+            let prefs = UserDefaults(suiteName: UUID().uuidString)!
+            prefs.set(previous, forKey: "liveTranscriptEngine")
+            let captions = MeetingCaptions(preferences: prefs)
+            let expected = previous == "qwenHK" ? "qwenHK" : "qwenHK17"
+            XCTAssertEqual(captions.selectedEngine.rawValue, expected)
+            XCTAssertEqual(prefs.string(forKey: "liveTranscriptEngine"), expected)
+        }
+    }
+
+    func testLocalEngineSelectionIsScopedToOneRecording() async throws {
+        let root = temporaryFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let prefs = UserDefaults(suiteName: UUID().uuidString)!
+        let captions = MeetingCaptions(runtimeRoot: root, helperScript: nil, preferences: prefs)
+        XCTAssertEqual(captions.selectedEngine, .qwenHK17)
+        captions.selectedEngine = .qwenHK
+        let next = MeetingCaptions(runtimeRoot: root, helperScript: nil, preferences: prefs)
+        XCTAssertEqual(next.selectedEngine, .qwenHK)
+        let (engine, _, _) = coordinatorEngine()
+        _ = try await engine.start(selection: .allSystemAudio, microphoneUID: "A", baseFolder: root)
+        captions.enableDuringRecording(on: engine)
+        XCTAssertEqual(captions.activeEngine, .qwenHK)
+        captions.selectedEngine = .qwenHK17
+        XCTAssertEqual(captions.activeEngine, .qwenHK)
+        _ = await engine.stop()
+    }
+
+    func testEnableLiveTranscriptDuringRecordingKeepsSessionAndDoesNotArmNextRecording() async throws {
+        let (engine, media, source) = coordinatorEngine()
+        let root = temporaryFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let captions = MeetingCaptions(runtimeRoot: root, helperScript: nil)
+        captions.enableDuringRecording(on: engine)
+        XCTAssertFalse(captions.isEnabled(on: engine))
+        let folder = try await engine.start(selection: .allSystemAudio, microphoneUID: "A", baseFolder: root)
+        source.emit(try block(.system, frame: 0, samples: [0.2, 0.2, 0.2, 0.2]))
+        source.emit(try block(.microphone, frame: 0, samples: [0.1, 0.1, 0.1, 0.1]))
+        await settle()
+        let original = engine.continuitySnapshot
+        XCTAssertFalse(captions.isEnabled(on: engine))
+        captions.enableDuringRecording(on: engine)
+        captions.enableDuringRecording(on: engine)
+        XCTAssertTrue(captions.isEnabled(on: engine))
+        XCTAssertTrue(captions.canRetry)
+        XCTAssertFalse(captions.requested)
+        XCTAssertEqual(engine.currentRecordingEpoch, original.recordingEpoch)
+        XCTAssertEqual(engine.outputFolder, folder)
+        XCTAssertEqual(source.startCount, 1)
+        XCTAssertEqual(source.stopCount, 0)
+        XCTAssertEqual(media.finishCount, 0)
+        _ = await engine.stop()
+        XCTAssertFalse(captions.isEnabled(on: engine))
+        XCTAssertEqual(media.finishCount, 1)
+    }
+
+    /// Workstation acceptance test using the installed runtime and an explicitly supplied Cantonese clip.
+    func testInstalledCaptionWorkerSavesCantoneseFixture() async throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let clip = env["RECORDER_CAPTION_TEST_WAV"], let helper = env["RECORDER_CAPTION_TEST_HELPER"],
+              let expected = env["RECORDER_CAPTION_TEST_EXPECTED"], !expected.isEmpty else {
+            throw XCTSkip("Requires a local speech runtime, a 16 kHz mono fixture and its expected phrase.")
+        }
+        func readSamples(_ path: String) throws -> [Float] {
+            let file = try AVAudioFile(forReading: URL(fileURLWithPath: path))
+            XCTAssertEqual(file.processingFormat.sampleRate, 16_000)
+            XCTAssertEqual(file.processingFormat.channelCount, 1)
+            let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(file.length)))
+            try file.read(into: buffer)
+            return Array(UnsafeBufferPointer(start: try XCTUnwrap(buffer.floatChannelData)[0], count: Int(buffer.frameLength)))
+        }
+        let samples = try readSamples(clip)
+        let remote = try env["RECORDER_CAPTION_TEST_REMOTE_WAV"].map(readSamples) ?? []
+        let source = FakeCaptureSource()
+        let engine = RecordingEngine(captureSource: source, writerFactory: { _ in FakeWriter() })
+        let captions = MeetingCaptions(helperScript: URL(fileURLWithPath: helper), preferences: UserDefaults(suiteName: UUID().uuidString)!)
+        captions.selectedEngine = env["RECORDER_CAPTION_TEST_ENGINE"].flatMap(LiveTranscriptEngine.init(rawValue:)) ?? .qwenHK17
+        let root = temporaryFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let folder = try await engine.start(selection: .allSystemAudio, microphoneUID: "A", baseFolder: root)
+        // Start the recording without captions, then enable them after real mixer input.
+        let silence = Array(repeating: Float.zero, count: 960)
+        source.emit(try block(.system, frame: 0, samples: silence))
+        source.emit(try block(.microphone, frame: 0, samples: silence))
+        await settle()
+        XCTAssertNil(engine.subtitleAudio)
+        if env["RECORDER_CAPTION_TEST_CODEX"] == "1" {
+            captions.setPrivacyMode(false)
+            captions.reviewRequested = true
+        }
+        captions.enableDuringRecording(on: engine)
+        XCTAssertEqual(engine.outputFolder, folder)
+        // Feed a different phrase into each input. Both travel through the real caption
+        // mixer, encoder, engine process, floating window model and recording store.
+        let remoteStart = samples.count + 8_000
+        let frames = remote.isEmpty ? samples.count : remoteStart + remote.count
+        var shown = ""
+        var startByRole = [String: Date]()
+        var delayByRole = [String: Double]()
+        for index in stride(from: 0, to: frames + 32000, by: 320) {
+            func channel(_ source: [Float], offset: Int = 0) -> [Float] {
+                (index..<index + 320).flatMap { position in
+                    Array(repeating: source.indices.contains(position - offset) ? source[position - offset] : 0, count: 3)
+                }
+            }
+            if index == 0 { startByRole["我"] = Date() }
+            if !remote.isEmpty && index <= remoteStart && remoteStart < index + 320 { startByRole["對方"] = Date() }
+            source.emit(try block(.microphone, frame: Int64(index * 3 + 960), samples: channel(samples)))
+            source.emit(try block(.system, frame: Int64(index * 3 + 960), samples: channel(remote, offset: remoteStart)))
+            try await Task.sleep(for: .milliseconds(20))
+            shown = captions.displayedConfirmed + "\n" + captions.displayedPartial
+            for (role, start) in startByRole where delayByRole[role] == nil {
+                if shown.contains(role + "：") { delayByRole[role] = Date().timeIntervalSince(start) }
+            }
+        }
+        _ = await engine.stop()
+        let saved = try String(contentsOf: folder.appendingPathComponent(TranscriptDocumentStore.liveDraftName), encoding: .utf8)
+        XCTAssertTrue(saved.contains(expected), "Expected fixture phrase in the saved live draft.")
+        if let otherPhrase = env["RECORDER_CAPTION_TEST_REMOTE_EXPECTED"], !remote.isEmpty {
+            for (label, phrase) in [("我：", expected), ("對方：", otherPhrase)] {
+                XCTAssertTrue(shown.components(separatedBy: .newlines).contains { $0.hasPrefix(label) && $0.contains(phrase) },
+                              "Missing live labelled phrase: " + shown)
+                XCTAssertTrue(saved.components(separatedBy: .newlines).contains { $0.hasPrefix(label) && $0.contains(phrase) },
+                              "Missing saved labelled phrase: " + saved)
+            }
+            print("Two-source fixture before Stop: " + shown + " | input-to-first-caption " + String(describing: delayByRole))
+        }
+        XCTAssertEqual(try TranscriptDocumentStore.read(in: folder), saved)
+        XCTAssertEqual(captions.status, "Live draft saved with recording")
+        if env["RECORDER_CAPTION_TEST_CODEX"] == "1" {
+            let reviewed = try String(contentsOf: XCTUnwrap(TranscriptDocumentStore.reviewedDraftURL(in: folder)), encoding: .utf8)
+            XCTAssertFalse(captions.revision.hasUnreviewedText, captions.revision.status)
+            XCTAssertTrue(reviewed.hasPrefix("我："))
+            XCTAssertTrue(reviewed.contains("\n對方："))
+            print("Two-source saved Codex revision: " + reviewed)
+        }
+
+    }
+
+    func testSubtitleFeedSeparatesBothSourcesAndHonorsMuteWhileRecordingStaysMixed() async throws {
+        let (engine, writer, source) = coordinatorEngine()
+        XCTAssertNil(engine.subtitleAudio)
+        var observed = [CaptionAudioBlock]()
+        engine.subtitleAudio = { observed.append($0) }
+        _ = try await engine.start(selection: .allSystemAudio, microphoneUID: "A", baseFolder: temporaryFolder())
+        for frame: Int64 in [0, 4] {
+            if frame == 4 { engine.toggleMicMute() }
+            source.emit(try block(.system, frame: frame, samples: [0.25, 0.25, 0, 0]))
+            source.emit(try block(.microphone, frame: frame, samples: [0, 0, 0.5, 0.5]))
+            await settle()
+        }
+        _ = await engine.stop()
+        XCTAssertEqual(observed.flatMap(\.microphone), [0, 0, 0.5, 0.5, 0, 0, 0, 0])
+        XCTAssertEqual(observed.flatMap(\.system), [0.25, 0.25, 0, 0, 0.25, 0.25, 0, 0])
+        XCTAssertEqual(writer.audioBlocks.flatMap(\.left), [0.12, 0.12, 0.24, 0.24, 0.12, 0.12, 0, 0])
+    }
+
     func testLiveMicrophoneSwitchSuccessPreservesRecordingContinuityAndDoesNotRestartSource() async throws {
         let (engine, coordinator, source) = coordinatorEngine()
         _ = try await engine.start(selection: .allSystemAudio, microphoneUID: "A", baseFolder: temporaryFolder())
@@ -23,6 +331,33 @@ final class RecordingEngineStateTests: XCTestCase {
         XCTAssertTrue(engine.micMuted)
         XCTAssertEqual(engine.continuitySnapshot.microphoneUID, "B")
         _ = await engine.stop()
+    }
+
+    func testMicrophoneAToBToAKeepsOneRecordingAndWritesAudioWhileSwitchIsPending() async throws {
+        let (engine, coordinator, source) = coordinatorEngine()
+        _ = try await engine.start(selection: .allSystemAudio, microphoneUID: "A", baseFolder: temporaryFolder())
+        let before = engine.continuitySnapshot
+        source.pauseMicrophoneSwitch = true
+        let toB = Task { await engine.switchMicrophone(to: "B") }
+        await waitUntil { source.microphoneSwitchCount == 1 }
+        source.emit(try block(.system, frame: 0, samples: [0.1, 0.1, 0.1, 0.1]))
+        source.emit(try block(.microphone, frame: 0, samples: [0.2, 0.2, 0.2, 0.2]))
+        await settle()
+        XCTAssertFalse(coordinator.audioBlocks.isEmpty)
+        source.completeNextMicrophoneSwitch(with: .switched(previousUID: "A", currentUID: "B"))
+        let b = await toB.value
+        XCTAssertEqual(b, .switched(previousUID: "A", currentUID: "B"))
+        source.pauseMicrophoneSwitch = false
+        let a = await engine.switchMicrophone(to: "A")
+        XCTAssertEqual(a, .switched(previousUID: "B", currentUID: "A"))
+        XCTAssertEqual(engine.continuitySnapshot.recordingURL, before.recordingURL)
+        XCTAssertEqual(engine.continuitySnapshot.recordingEpoch, before.recordingEpoch)
+        XCTAssertEqual(engine.continuitySnapshot.sourceSessionID, before.sourceSessionID)
+        XCTAssertEqual(source.startCount, 1)
+        XCTAssertEqual(source.stopCount, 0)
+        XCTAssertEqual(coordinator.finishCount, 0)
+        _ = await engine.stop()
+        XCTAssertEqual(coordinator.finishCount, 1)
     }
 
     func testLiveMicrophoneSwitchFailureLeavesOldActiveUIDAndRecordingRunning() async throws {
@@ -47,7 +382,7 @@ final class RecordingEngineStateTests: XCTestCase {
         source.pauseMicrophoneSwitch = true
 
         let first = Task { await engine.switchMicrophone(to: "B") }
-        await settle()
+        await waitUntil { source.microphoneSwitchCount == 1 }
         let second = Task { await engine.switchMicrophone(to: "C") }
         await settle()
         source.pauseMicrophoneSwitch = false
@@ -57,7 +392,7 @@ final class RecordingEngineStateTests: XCTestCase {
         let firstOutcome = await first.value
         let secondOutcome = await second.value
         XCTAssertEqual(firstOutcome, .superseded(requestedUID: "B"))
-        XCTAssertEqual(secondOutcome, .switched(previousUID: "A", currentUID: "C"))
+        XCTAssertEqual(secondOutcome, .switched(previousUID: "B", currentUID: "C"))
         XCTAssertEqual(engine.continuitySnapshot.microphoneUID, "C")
         XCTAssertEqual(source.startCount, 1)
         XCTAssertEqual(source.stopCount, 0)
@@ -85,8 +420,40 @@ final class RecordingEngineStateTests: XCTestCase {
         let firstOutcome = await first.value
         let secondOutcome = await second.value
         XCTAssertEqual(firstOutcome, .superseded(requestedUID: "B"))
-        XCTAssertEqual(secondOutcome, .switched(previousUID: "A", currentUID: "C"))
+        XCTAssertEqual(secondOutcome, .switched(previousUID: "B", currentUID: "C"))
         XCTAssertEqual(engine.continuitySnapshot.microphoneUID, "C")
+        _ = await engine.stop()
+    }
+
+    func testQueuedFailureRetainsTheActualPreviouslySwitchedMicrophone() async throws {
+        let (engine, _, source) = coordinatorEngine()
+        _ = try await engine.start(selection: .allSystemAudio, microphoneUID: "A", baseFolder: temporaryFolder())
+        source.pauseMicrophoneSwitch = true
+        let first = Task { await engine.switchMicrophone(to: "B") }
+        await waitUntil { source.microphoneSwitchCount == 1 }
+        let second = Task { await engine.switchMicrophone(to: "C") }
+        await settle()
+        source.microphoneSwitchOutcome = .failed(requestedUID: "C", message: "failed")
+        source.pauseMicrophoneSwitch = false
+        source.completeNextMicrophoneSwitch(with: .switched(previousUID: "A", currentUID: "B"))
+        _ = await first.value
+        _ = await second.value
+        XCTAssertEqual(engine.continuitySnapshot.microphoneUID, "B")
+        XCTAssertTrue(engine.isRecording)
+        _ = await engine.stop()
+    }
+
+    func testUncertainMicrophoneClearsIdentityAndAllowsRetryOfPreviousDevice() async throws {
+        let (engine, _, source) = coordinatorEngine()
+        _ = try await engine.start(selection: .allSystemAudio, microphoneUID: "A", baseFolder: temporaryFolder())
+        source.microphoneSwitchOutcome = .configurationUncertain(requestedUID: "B")
+        _ = await engine.switchMicrophone(to: "B")
+        XCTAssertNil(engine.continuitySnapshot.microphoneUID)
+        XCTAssertTrue(engine.isRecording)
+        source.microphoneSwitchOutcome = .switched(previousUID: nil, currentUID: "A")
+        _ = await engine.switchMicrophone(to: "A")
+        XCTAssertEqual(source.microphoneSwitchCount, 2)
+        XCTAssertEqual(engine.continuitySnapshot.microphoneUID, "A")
         _ = await engine.stop()
     }
 
@@ -95,7 +462,7 @@ final class RecordingEngineStateTests: XCTestCase {
         _ = try await engine.start(selection: .allSystemAudio, microphoneUID: "A", baseFolder: temporaryFolder())
         source.pauseMicrophoneSwitch = true
         let switchTask = Task { await engine.switchMicrophone(to: "B") }
-        await settle()
+        await waitUntil { source.microphoneSwitchCount == 1 }
 
         let stopTask = Task { await engine.stop() }
         await settle()
@@ -260,12 +627,54 @@ final class RecordingEngineStateTests: XCTestCase {
         _ = await engine.stop()
     }
 
+    func testAudioMixAndDeliveryRunOnCapturePathWithoutMainActorHop() async throws {
+        let (engine, coordinator, source) = coordinatorEngine()
+        _ = try await engine.start(selection: .allSystemAudio, microphoneUID: nil, baseFolder: temporaryFolder())
+        let system = try block(.system, frame: 0, samples: [0.25, 0.25, 0, 0])
+        let mic = try block(.microphone, frame: 0, samples: [0, 0, 0.5, 0.5])
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                source.emit(system)
+                source.emit(mic)
+                continuation.resume()
+            }
+        }
+        _ = await engine.stop()
+        XCTAssertEqual(coordinator.enqueueAudioOnMainThread, [false])
+        XCTAssertEqual(coordinator.audioBlocks.first?.left, [0.12, 0.12, 0.24, 0.24])
+    }
+
     func testVideoIngressForwardsWithoutMainActorHop() async throws {
         let (engine, coordinator, source) = coordinatorEngine()
         _ = try await engine.start(selection: .allSystemAudio, microphoneUID: nil, baseFolder: temporaryFolder())
         await source.emitVideoOnBackground(try videoFrame(seconds: 0))
         XCTAssertEqual(coordinator.videoFrames.count, 1)
         XCTAssertEqual(coordinator.enqueueVideoOnMainActor, [false])
+        _ = await engine.stop()
+    }
+
+    func testThumbnailUsesRecordedFrameAndClearsWhenDisabled() async throws {
+        let (engine, coordinator, source) = coordinatorEngine()
+        source.windows = [teamsWindow(id: 11)]
+        _ = try await engine.start(selection: .allSystemAudio, microphoneUID: nil, baseFolder: temporaryFolder())
+        await engine.refreshTeamsWindows(selectedTeamsProcessID: teamsProcessID, meetingActive: true, manualOverride: nil)
+        await engine.setScreenCaptureRequested(true)
+        let original = try videoFrame(seconds: 0)
+        let frame = ScreenVideoFrame(pixelBuffer: original.pixelBuffer, sourcePTS: original.sourcePTS,
+                                     status: .complete, filterRevision: try XCTUnwrap(coordinator.screenRequests.last?.revision))
+        source.emit(video: frame)
+        for _ in 0..<100 {
+            if engine.screenThumbnail != nil { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertNotNil(engine.screenThumbnail)
+        XCTAssertEqual(coordinator.videoFrames.count, 1)
+        XCTAssertEqual(source.startCount, 1)
+        await engine.setScreenCaptureRequested(false)
+        XCTAssertNil(engine.screenThumbnail)
+        source.emit(video: frame)
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertNil(engine.screenThumbnail)
         _ = await engine.stop()
     }
 
@@ -1955,6 +2364,17 @@ final class RecordingEngineStateTests: XCTestCase {
         _ = await engine.stop()
     }
 
+    private func createCaptionRuntime(in root: URL) throws -> URL {
+        let runtime = root.appendingPathComponent("Live Speech 1")
+        try FileManager.default.createDirectory(at: runtime.appendingPathComponent("python/bin"), withIntermediateDirectories: true)
+        let model = root.appendingPathComponent("Qwen HK 1.7B v2.1")
+        try FileManager.default.createDirectory(at: model.appendingPathComponent("bin"), withIntermediateDirectories: true)
+        for name in ["bin/llama-server", "Qwen3-ASR-1.7B-Cantonese-HK-Q8_0.gguf", "Qwen3-ASR-1.7B-Cantonese-HK.mmproj-Q8_0.gguf"] {
+            try Data().write(to: model.appendingPathComponent(name))
+        }
+        return runtime
+    }
+
     private func temporaryFolder() -> URL {
         URL(fileURLWithPath: NSTemporaryDirectory())
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -2375,6 +2795,7 @@ private final class FakeMediaCoordinator: RecordingMediaCoordinating, @unchecked
     private(set) var audioBlocks: [MixedAudioBlock] = []
     private(set) var finishCount = 0
     private(set) var videoFrames: [ScreenVideoFrame] = []
+    private(set) var enqueueAudioOnMainThread: [Bool] = []
     private(set) var enqueueVideoOnMainActor: [Bool] = []
     private(set) var screenUnavailableCount = 0
     private(set) var screenRequests: [(requested: Bool, revision: CaptureFilterRevision?, window: RecordedTeamsWindowIdentity?)] = []
@@ -2399,6 +2820,7 @@ private final class FakeMediaCoordinator: RecordingMediaCoordinating, @unchecked
     func enqueueAudio(_ block: MixedAudioBlock) {
         lock.lock()
         audioBlocks.append(block)
+        enqueueAudioOnMainThread.append(Thread.isMainThread)
         events.append("audio")
         lock.unlock()
     }

@@ -86,7 +86,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
-        true
+        false
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        let state = runtimeStorage?.model.terminationState ?? .ready
+        guard state != .ready else { return .terminateNow }
+        sender.activate(ignoringOtherApps: true)
+        mainWindow?.makeKeyAndOrderFront(nil)
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        switch state {
+        case .starting:
+            alert.messageText = "Recording is starting"
+            alert.informativeText = "Wait for recording to start, then stop it before quitting. Closing the window keeps the app running."
+        case .recording:
+            alert.messageText = "Recording is still active"
+            alert.informativeText = "Stop the recording and allow the local file to finish before quitting. You can close the window and keep recording."
+        case .finalizing:
+            alert.messageText = "Finishing your recording"
+            alert.informativeText = "The local recording file is still being finalized. Keep the app running until this finishes. You can close the window; processing will continue."
+        case .ready:
+            return .terminateNow
+        }
+        alert.addButton(withTitle: "Keep App Running")
+        alert.runModal()
+        return .terminateCancel
     }
 
     func applicationWillTerminate(_ notification: Notification) {

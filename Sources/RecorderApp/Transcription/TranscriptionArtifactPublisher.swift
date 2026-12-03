@@ -8,6 +8,7 @@ struct TranscriptionPublicationManifest: Codable, Equatable, Sendable {
     let language: String
     let chunkCount: Int
     let responseFormats: [String]
+    let quality: TranscriptQualityReport?
 
     init(
         schemaVersion: Int = 1,
@@ -15,7 +16,8 @@ struct TranscriptionPublicationManifest: Codable, Equatable, Sendable {
         model: String,
         language: String,
         chunkCount: Int,
-        responseFormats: [String]
+        responseFormats: [String],
+        quality: TranscriptQualityReport? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.createdAt = createdAt
@@ -23,6 +25,7 @@ struct TranscriptionPublicationManifest: Codable, Equatable, Sendable {
         self.language = language
         self.chunkCount = chunkCount
         self.responseFormats = responseFormats
+        self.quality = quality
     }
 }
 
@@ -175,6 +178,13 @@ struct TranscriptionArtifactPublisher: @unchecked Sendable {
         self.lifecyclePolicyProvider = lifecyclePolicyProvider ?? { lifecyclePolicy }
         self.modeMutation = modeMutation
         self.onOwnerOnlyCapability = onOwnerOnlyCapability
+    }
+
+    static func readQualityManifest(in folder: URL) throws -> Data {
+        try OwnerOnlyArtifactWriter.readRegularFile(
+            at: folder.appendingPathComponent("transcription.json"),
+            maximumBytes: 32 * 1_024 * 1_024
+        )
     }
 
     func publish(
@@ -462,7 +472,7 @@ private extension TranscriptionFailureDiagnosticCode {
     }
 }
 
-private enum OwnerOnlyArtifactWriter {
+enum OwnerOnlyArtifactWriter {
     static func createDirectory(
         at url: URL,
         enforceOwnerOnly: Bool = true,
@@ -506,6 +516,21 @@ private enum OwnerOnlyArtifactWriter {
         }
         defer { Darwin.close(directory) }
 
+        try writeAtomically(data, named: destination.lastPathComponent, in: directory,
+                            enforceOwnerOnly: enforceOwnerOnly, modeMutation: modeMutation,
+                            onOwnerOnlyCapability: onOwnerOnlyCapability)
+    }
+
+    static func writeAtomically(
+        _ data: Data, named name: String, in directory: Int32,
+        onlyIfMissing: Bool = false,
+        enforceOwnerOnly: Bool = true,
+        modeMutation: (Int32, mode_t) -> Int32 = fchmod,
+        onOwnerOnlyCapability: (OwnerOnlyArtifactCapability) -> Void = { _ in }
+    ) throws {
+        guard !name.isEmpty, name != ".", name != "..", !name.contains("/"), !name.contains("\0") else {
+            throw TranscriptionArtifactPublicationError.artifactWriteFailed
+        }
         let temporaryName = ".owner-only-artifact-\(UUID().uuidString).tmp"
         let descriptor = openat(
             directory,
@@ -527,19 +552,20 @@ private enum OwnerOnlyArtifactWriter {
             onOwnerOnlyCapability(modeMutation(descriptor, 0o600) == 0 ? .ownerOnlyApplied : .ownerOnlyUnavailable)
         }
         try writeAll(data, to: descriptor)
-        guard fsync(descriptor) == 0,
-              renameat(
-                directory,
-                temporaryName,
-                directory,
-                destination.lastPathComponent
-              ) == 0 else {
+        guard fsync(descriptor) == 0 else {
+            throw TranscriptionArtifactPublicationError.artifactWriteFailed
+        }
+        let result = onlyIfMissing
+            ? renameatx_np(directory, temporaryName, directory, name, UInt32(RENAME_EXCL))
+            : renameat(directory, temporaryName, directory, name)
+        if result != 0 {
+            if onlyIfMissing && errno == EEXIST { return }
             throw TranscriptionArtifactPublicationError.artifactWriteFailed
         }
         _ = fsync(directory)
     }
 
-    static func readRegularFile(at url: URL) throws -> Data {
+    static func readRegularFile(at url: URL, maximumBytes: Int? = nil) throws -> Data {
         let descriptor = open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
         guard descriptor >= 0 else {
             throw TranscriptionArtifactPublicationError.artifactWriteFailed
@@ -552,6 +578,9 @@ private enum OwnerOnlyArtifactWriter {
               attributes.st_nlink == 1 else {
             throw TranscriptionArtifactPublicationError.artifactWriteFailed
         }
+        if let maximumBytes, attributes.st_size > maximumBytes {
+            throw TranscriptionArtifactPublicationError.artifactWriteFailed
+        }
         var data = Data()
         var buffer = [UInt8](repeating: 0, count: 64 * 1_024)
         while true {
@@ -560,6 +589,9 @@ private enum OwnerOnlyArtifactWriter {
                 throw TranscriptionArtifactPublicationError.artifactWriteFailed
             }
             guard count > 0 else { return data }
+            if let maximumBytes, count > maximumBytes - data.count {
+                throw TranscriptionArtifactPublicationError.artifactWriteFailed
+            }
             data.append(buffer, count: Int(count))
         }
     }

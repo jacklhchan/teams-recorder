@@ -259,6 +259,24 @@ final class RecordingPublicationCoordinatorTests: XCTestCase {
         XCTAssertEqual(fixture.coordinator.presentation.pendingCount, 1)
     }
 
+    func testFailedEnqueueRemainsVisibleAndCanRetryAfterManifestRepair() async throws {
+        let fixture = try CoordinatorFixture()
+        let store = ScriptedCoordinatorManifestStore(items: [], failingSaveCalls: [1])
+        let coordinator = RecordingPublicationCoordinator(manifestStore: store, destinationStore: fixture.destination, publisher: fixture.publisher, pendingStore: fixture.pending)
+        coordinator.enqueue(fixture.request)
+        await fixture.waitForIdle()
+        XCTAssertEqual(coordinator.recoveryCenterSnapshot.items.map(\.id), [fixture.request.id])
+        XCTAssertEqual(coordinator.presentation.needsAttentionCount, 1)
+        XCTAssertEqual(coordinator.recoveryCenterSnapshot.items.first?.canRetry, true)
+        XCTAssertEqual(fixture.publisher.attemptCount, 0)
+        store.failingSaveCalls = []
+        coordinator.retryNow()
+        await fixture.waitForIdle()
+        XCTAssertEqual(fixture.publisher.attemptCount, 1)
+        XCTAssertTrue(coordinator.recoveryCenterSnapshot.items.isEmpty)
+        XCTAssertFalse(fixture.sourceExists)
+    }
+
     func testScriptedManifestPublishingTransitionSaveFailureStopsBeforePublisher() async throws {
         let fixture = try CoordinatorFixture()
         let store = ScriptedCoordinatorManifestStore(items: [], failingSaveCalls: [2])

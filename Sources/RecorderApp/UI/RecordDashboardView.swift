@@ -3,21 +3,26 @@ import SwiftUI
 struct RecordDashboardView: View {
     @ObservedObject var model: AppModel
     let openCaptureSettings: () -> Void
+    @AppStorage("recordDashboardAcknowledgedAttention") private var acknowledgedAttention = ""
 
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 1)) { timeline in
-            let presentation = RecordDashboardPresentation.make(
-                isRecording: model.recorder.isRecording,
-                startedAt: model.recorder.startedAt,
-                now: timeline.date,
-                isCaptureLifecycleWorking: model.isCaptureLifecycleWorking,
-                isRunningTestRecording: model.isRunningTestRecording,
-                localMicMuted: model.localMicMuted,
-                nativeInputMicMuted: model.nativeInputMicMuted,
-                recordingPreflightState: model.recordingPreflightState
-            )
-            dashboard(presentation: presentation)
+        let presentation = RecordDashboardPresentation.make(
+            isRecording: model.recorder.isRecording,
+            isCaptureLifecycleWorking: model.isCaptureLifecycleWorking,
+            isRunningTestRecording: model.isRunningTestRecording,
+            localMicMuted: model.localMicMuted,
+            nativeInputMicMuted: model.nativeInputMicMuted,
+            recordingPreflightState: model.recordingPreflightState
+        )
+        dashboard(presentation: presentation)
+    }
+
+    private var meetingWindowTitle: String? {
+        let candidates = model.teamsScreenCaptureCandidates
+        if let selected = model.teamsManualWindowIdentity {
+            return candidates.first { $0.identity == selected }?.title
         }
+        return candidates.count == 1 ? candidates.first?.title : nil
     }
 
     private func dashboard(presentation: RecordDashboardPresentation) -> some View {
@@ -27,33 +32,62 @@ struct RecordDashboardView: View {
             dashboard: presentation
         )
 
-        return VStack(alignment: .leading, spacing: 10) {
-            RecordDashboardHeader(model: model, presentation: presentation)
-                .accessibilityIdentifier("record-state")
-                .background(RecordDashboardFrameMarker(identifier: "record-state"))
-            RecordDashboardReadiness(
-                model: model,
-                recordingPreflightState: model.recordingPreflightState,
-                activeWarnings: model.activeRecordingReadinessWarnings,
-                openCaptureSettings: openCaptureSettings
-            )
-            if !isRecordingPreflightBlocked, let message = blockingCaptureMessage {
-                RecordDashboardCaptureRecovery(
-                    message: message,
-                    openCaptureSettings: openCaptureSettings
-                )
+        // Warning and recovery banners can exceed a small window's height.
+        // Bound the viewport and scroll its content instead of allowing the
+        // detail's intrinsic height to push the split view above the window.
+        return ScrollView(.vertical) {
+            VStack(alignment: .leading, spacing: 10) {
+                GroupBox {
+                    VStack(alignment: .leading, spacing: 12) {
+                        RecordDashboardHeader(
+                            status: model.statusMessage,
+                            isRecording: model.recorder.isRecording,
+                            startedAt: model.recorder.startedAt
+                        )
+                        .accessibilityIdentifier("record-state")
+                        .background(RecordDashboardFrameMarker(identifier: "record-state"))
+                        RecordDashboardControls(model: model, presentation: presentation)
+                    }
+                    .padding(4)
+                }
+                if model.isFinalizingRecording {
+                    ProgressView("Saving recording…").controlSize(.small)
+                } else if showCaptureBlocker, let message = blockingCaptureMessage {
+                    RecordDashboardCaptureRecovery(message: message, openCaptureSettings: openCaptureSettings)
+                } else {
+                    RecordDashboardReadiness(
+                        model: model,
+                        recordingPreflightState: model.recordingPreflightState,
+                        activeWarnings: model.activeRecordingReadinessWarnings,
+                        openCaptureSettings: openCaptureSettings
+                    )
+                }
+                MeetingCaptionControls(captions: model.captions, recorder: model.recorder, busy: model.isCaptureLifecycleWorking)
+                MeetingGlossaryControls(glossary: model.captions.glossary, windowTitle: meetingWindowTitle)
+                    .disabled(model.isCaptureLifecycleWorking || model.recorder.isStopping)
+                let acknowledgmentKey = model.recoveryCenterSnapshot.dashboardAcknowledgmentKey
+                if model.recordingPublicationPresentation.retainedLocalCount > 0 && acknowledgmentKey != acknowledgedAttention {
+                    RecordDashboardPendingPublicationBanner(model: model, dismiss: acknowledgmentKey.map { key in
+                        { acknowledgedAttention = key }
+                    })
+                }
+                if model.recorder.isRecording,
+                   model.teamsLocalMeetingDetectionState == .windowUnavailable {
+                    Label("Meeting window not visible — recording continues. Stop recording manually when the meeting ends.",
+                          systemImage: "rectangle.dashed")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .accessibilityIdentifier("recorder.meeting-window-unavailable")
+                }
+                RecordDashboardMeters(model: model, recorder: model.recorder)
+                RecordDashboardHealth(model: model)
+                    .accessibilityIdentifier("capture-health")
+                    .background(RecordDashboardFrameMarker(identifier: "capture-health"))
+                RecordDashboardFooter(model: model)
             }
-            if model.recordingPublicationPresentation.retainedLocalCount > 0 {
-                RecordDashboardPendingPublicationBanner(model: model)
-            }
-            RecordDashboardMeters(model: model, recorder: model.recorder)
-            RecordDashboardControls(model: model, presentation: presentation)
-            RecordDashboardHealth(model: model)
-                .accessibilityIdentifier("capture-health")
-                .background(RecordDashboardFrameMarker(identifier: "capture-health"))
-            RecordDashboardFooter(model: model)
+            .padding(16)
+            .frame(maxWidth: .infinity, alignment: .topLeading)
         }
-        .padding(16)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(
             RecorderDestinationAccessibilityMarker(
@@ -133,11 +167,12 @@ struct RecordDashboardView: View {
         return "Mute Recorder Mic"
     }
 
-    private var isRecordingPreflightBlocked: Bool {
-        if case .blocked = model.recordingPreflightState {
-            return true
+    private var showCaptureBlocker: Bool {
+        guard !model.recorder.isRecording else { return false }
+        switch model.recordingPreflightState {
+        case .idle, .ready: return blockingCaptureMessage != nil
+        case .checking, .warning, .blocked: return false
         }
-        return false
     }
 
     private var blockingCaptureMessage: String? {
@@ -154,7 +189,9 @@ struct RecordDashboardView: View {
             return "Microphone permission is required before recording."
         }
         if case .disconnected = model.resolvedCaptureSelection {
-            return "The selected application is disconnected. Review Capture settings."
+            return model.captureSelection.selectedBundleIdentifier == nil
+                ? "Choose an application under System Audio."
+                : "The selected application is disconnected. Choose an available system audio source."
         }
         return nil
     }
@@ -287,6 +324,9 @@ private struct RecordDashboardReadiness: View {
         if model.recorder.isRecording, !activeWarnings.isEmpty {
             return .currentSession(warnings: activeWarnings)
         }
+        if model.recorder.isRecording {
+            return .init(title: "Recording", tone: .ready, issues: [], requestID: nil, showsStartAnyway: false, showsCancel: false)
+        }
         return .make(state: recordingPreflightState)
     }
 
@@ -371,6 +411,7 @@ private struct RecordDashboardReadiness: View {
 
 private struct RecordDashboardPendingPublicationBanner: View {
     @ObservedObject var model: AppModel
+    let dismiss: (() -> Void)?
 
     var body: some View {
         let publication = model.recordingPublicationPresentation
@@ -393,6 +434,10 @@ private struct RecordDashboardPendingPublicationBanner: View {
                     .background(RecorderDestinationAccessibilityMarker(
                         identifier: RecorderActionID.storageOpenLocal
                     ))
+                if let dismiss {
+                    Button("Dismiss", action: dismiss)
+                        .help("Hide this notice on Record. The local copy stays available in Recovery.")
+                }
             }
             .buttonStyle(.bordered)
         }
@@ -415,32 +460,55 @@ private struct RecordDashboardPendingPublicationBanner: View {
 }
 
 private struct RecordDashboardHeader: View {
-    @ObservedObject var model: AppModel
-    let presentation: RecordDashboardPresentation
+    let status: String
+    let isRecording: Bool
+    let startedAt: Date?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        HStack(spacing: 12) {
-            Circle()
-                .fill(model.recorder.isRecording ? RecorderVisualStyle.recording : Color.secondary.opacity(0.45))
-                .frame(width: 12, height: 12)
+        HStack(spacing: 10) {
+            Image(systemName: isRecording ? "record.circle.fill" : "record.circle")
+                .font(.title2)
+                .foregroundStyle(isRecording ? RecorderVisualStyle.recording : .secondary)
+                .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
+                .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: isRecording)
+                .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
                 Text("Local Meeting Recorder")
-                    .font(.system(size: 20, weight: .semibold))
-                Text(model.statusMessage)
+                    .font(.title3.weight(.semibold))
+                    .accessibilityAddTraits(.isHeader)
+                Text(status)
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                    .lineLimit(2)
+                    .contentTransition(reduceMotion ? .identity : .opacity)
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: status)
             }
-            Spacer()
-            Text(presentation.elapsedText)
-                .font(.system(.title3, design: .monospaced, weight: .medium))
-                .foregroundStyle(model.recorder.isRecording ? RecorderVisualStyle.recording : .secondary)
-                .frame(width: 88, alignment: .trailing)
-                .accessibilityIdentifier("elapsed-time")
-                .background(RecordDashboardFrameMarker(identifier: "elapsed-time"))
+            Spacer(minLength: 8)
+            Group {
+                if let startedAt, isRecording {
+                    TimelineView(.periodic(from: startedAt, by: 1)) { timeline in
+                        elapsedTime(at: timeline.date)
+                    }
+                } else {
+                    elapsedTime(at: .now)
+                }
+            }
+            .fixedSize()
+            .accessibilityIdentifier("elapsed-time")
+            .background(RecordDashboardFrameMarker(identifier: "elapsed-time"))
         }
     }
 
+    private func elapsedTime(at date: Date) -> some View {
+        let value = RecordDashboardPresentation.elapsedText(startedAt: isRecording ? startedAt : nil, now: date)
+        return Text(verbatim: value)
+            .font(.title3.weight(.medium))
+            .monospacedDigit()
+            .foregroundStyle(isRecording ? RecorderVisualStyle.recording : .secondary)
+            .accessibilityLabel("Elapsed time")
+            .accessibilityValue(value)
+    }
 }
 
 private struct RecordDashboardMeters: View {
@@ -449,29 +517,66 @@ private struct RecordDashboardMeters: View {
 
     var body: some View {
         VStack(spacing: 8) {
-            RecordDashboardMeter(
-                title: "System Audio",
-                subtitle: model.systemAudioSubtitle,
-                level: recorder.systemLevel,
-                tint: RecorderVisualStyle.systemAudio
-            )
-            .accessibilityIdentifier("system-meter")
-            .background(RecordDashboardFrameMarker(identifier: "system-meter"))
-            RecordDashboardMeter(
-                title: "Mic Input",
-                subtitle: recorder.micMuted ? "Recorder mic track muted" : (model.selectedMicDevice?.name ?? "Select microphone"),
-                level: recorder.micLevel,
-                tint: recorder.micMuted ? .secondary : RecorderVisualStyle.microphone
-            )
-            .accessibilityIdentifier("microphone-meter")
-            .background(RecordDashboardFrameMarker(identifier: "microphone-meter"))
+            GroupBox {
+                VStack(alignment: .leading, spacing: 8) {
+                    RecordDashboardMeter(
+                        title: "System Audio",
+                        subtitle: model.systemAudioSubtitle,
+                        state: systemState,
+                        level: recorder.systemLevel,
+                        tint: RecorderVisualStyle.systemAudio
+                    )
+                    .accessibilityIdentifier("system-meter")
+                    .background(RecordDashboardFrameMarker(identifier: "system-meter"))
+                    CaptureSourceControlsView(model: model, content: .recording)
+                }
+                .padding(4)
+            }
+            GroupBox {
+                VStack(alignment: .leading, spacing: 8) {
+                    RecordDashboardMeter(
+                        title: "Mic Input",
+                        subtitle: model.selectedMicDevice?.name ?? "Microphone",
+                        state: microphoneState,
+                        level: recorder.micLevel,
+                        tint: recorder.micMuted ? .secondary : RecorderVisualStyle.microphone
+                    )
+                    .accessibilityIdentifier("microphone-meter")
+                    .background(RecordDashboardFrameMarker(identifier: "microphone-meter"))
+                    RecordingMicrophonePicker(model: model)
+                }
+                .padding(4)
+            }
         }
+    }
+
+    private var systemState: String? {
+        if model.captureSelection.mode == .selectedApplication && model.captureSelection.selectedBundleIdentifier == nil {
+            return "No application selected"
+        }
+        if model.systemAudioPermission != .granted { return "System audio permission required" }
+        if case .disconnected = model.resolvedCaptureSelection { return "Application disconnected" }
+        if !recorder.isSystemCaptureConnected { return "System audio disconnected" }
+        return recorder.isMonitoring ? nil : "Waiting for capture"
+    }
+
+    private var microphoneState: String? {
+        guard let device = model.selectedMicDevice else {
+            return model.selectedMicrophoneUID == nil ? "No microphone selected" : "Microphone disconnected"
+        }
+        if model.microphonePermission != .granted { return "Microphone permission required" }
+        if !model.devices.contains(where: { $0.uid == device.uid }) || !recorder.isMicrophoneCaptureConnected {
+            return "Microphone disconnected"
+        }
+        if recorder.micMuted || model.nativeInputMicMuted { return "Microphone muted" }
+        return recorder.isMonitoring ? nil : "Waiting for capture"
     }
 }
 
 private struct RecordDashboardMeter: View {
     let title: String
     let subtitle: String
+    let state: String?
     let level: LevelSnapshot
     let tint: Color
 
@@ -499,9 +604,12 @@ private struct RecordDashboardMeter: View {
             WaveformView(samples: level.samples, tint: tint)
                 .frame(height: 32)
             HStack(spacing: 14) {
-                if level.isSilent {
-                    Label("No signal detected", systemImage: "speaker.slash.fill")
-                        .foregroundStyle(.orange)
+                if let state {
+                    Text(state).foregroundStyle(.secondary)
+                } else if level.isSilent {
+                    Label("Connected · Quiet", systemImage: "speaker.wave.1").foregroundStyle(.secondary)
+                } else {
+                    Label("Receiving audio", systemImage: "waveform").foregroundStyle(.secondary)
                 }
                 if level.isClipping {
                     Label("Clipping", systemImage: "waveform.path.badge.exclamationmark")
@@ -513,9 +621,6 @@ private struct RecordDashboardMeter: View {
                     .font(.system(.caption, design: .monospaced))
             }
         }
-        .padding(10)
-        .background(.background, in: RoundedRectangle(cornerRadius: 8))
-        .overlay(RoundedRectangle(cornerRadius: 8).stroke(.separator.opacity(0.6), lineWidth: 1))
     }
 
     private var normalizedLevel: Double {
@@ -553,23 +658,28 @@ private struct RecordDashboardControls: View {
     let presentation: RecordDashboardPresentation
 
     var body: some View {
-        Button(action: model.startOrStop) {
+        let needsPermission = !model.recorder.isRecording &&
+            (model.systemAudioPermission != .granted || model.microphonePermission != .granted)
+        Button {
+            if needsPermission {
+                if model.systemAudioPermission != .granted { model.requestSystemAudioPermission() }
+                else { model.requestMicrophonePermission() }
+            } else {
+                model.startOrStop()
+            }
+        } label: {
             Label(
-                model.recorder.isRecording
+                model.isFinalizingRecording ? "Saving recording…" : model.recorder.isRecording
                     ? "Stop Recording"
-                    : "Start Recording",
-                systemImage: model.recorder.isRecording
+                    : (needsPermission ? "Set Up Recording Access" : "Start Recording"),
+                systemImage: model.isFinalizingRecording ? "clock" : model.recorder.isRecording
                     ? "stop.fill"
                     : "record.circle"
             )
             .frame(minWidth: 180)
         }
-        .buttonStyle(
-            RecorderMotionButtonStyle(
-                prominence: .prominent,
-                tint: model.recorder.isRecording ? .red : .accentColor
-            )
-        )
+        .buttonStyle(.borderedProminent)
+        .tint(model.recorder.isRecording && !model.isFinalizingRecording ? .red : .accentColor)
         .controlSize(.large)
         .accessibilityIdentifier(RecorderActionID.startStop)
         .background(
@@ -580,7 +690,7 @@ private struct RecordDashboardControls: View {
                 identifier: RecorderActionID.primaryActionCluster
             )
         )
-        .disabled(presentation.startStopDisabled)
+        .disabled(presentation.startStopDisabled || model.isFinalizingRecording)
     }
 }
 

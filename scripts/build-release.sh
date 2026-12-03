@@ -187,6 +187,7 @@ APP="$WORK_DIR/Local Meeting Recorder.app"
     --bundle-name "Local Meeting Recorder" --output "$APP" --sign none
 ) >/dev/null || fail_execution "Release build failed."
 
+run_checked "$CODESIGN_BIN" --force --sign "$SIGNING_IDENTITY" --options runtime --timestamp "$APP/Contents/Helpers/recorderctl"
 run_checked "$CODESIGN_BIN" --force --sign "$SIGNING_IDENTITY" --options runtime --timestamp --entitlements "$ROOT_DIR/Config/LocalMeetingRecorder.entitlements" "$APP/Contents/MacOS/LocalMeetingRecorder"
 run_checked "$CODESIGN_BIN" --force --sign "$SIGNING_IDENTITY" --options runtime --timestamp --entitlements "$ROOT_DIR/Config/LocalMeetingRecorder.entitlements" "$APP"
 run_checked "$CODESIGN_BIN" --verify --deep --strict --verbose=2 "$APP"

@@ -407,6 +407,8 @@ private final class AVFoundationMuxedBackend: MuxedMediaWriterBackend, @unchecke
     let videoInput: AVAssetWriterInput
     let audioInput: AVAssetWriterInput
     let videoAdaptor: AVAssetWriterInputPixelBufferAdaptor
+    private var readinessObservation: NSKeyValueObservation?
+    private var failureObservation: NSKeyValueObservation?
     var isAudioReady: Bool { audioInput.isReadyForMoreMediaData }
     var failureDescription: String? { writer.status == .failed ? (writer.error?.localizedDescription ?? "writer status failed") : nil }
     var outputURL: URL? { writer.outputURL }
@@ -427,14 +429,38 @@ private final class AVFoundationMuxedBackend: MuxedMediaWriterBackend, @unchecke
         guard writer.startWriting() else { throw MuxedMediaWriterError.writerSetupFailed }
         writer.startSession(atSourceTime: .zero)
     }
-    func installReadinessHandler(on queue: DispatchQueue, _ handler: @escaping () -> Void) { audioInput.requestMediaDataWhenReady(on: queue, using: handler) }
+    func installReadinessHandler(on queue: DispatchQueue, _ handler: @escaping () -> Void) {
+        // Capture pushes batches via appendAudio. A persistent media-data request
+        // repeatedly calls back even when our FIFO is empty. Observe readiness
+        // transitions instead, so queued audio resumes after encoder backpressure.
+        // KVO can arrive on any thread; always drain on the writer's serial queue.
+        readinessObservation = audioInput.observe(\.isReadyForMoreMediaData, options: [.old, .new]) { _, change in
+            guard change.newValue == true, change.oldValue != true else { return }
+            queue.async(execute: handler)
+        }
+        failureObservation = writer.observe(\.status, options: [.new]) { _, change in
+            guard change.newValue == .failed else { return }
+            queue.async(execute: handler)
+        }
+    }
+
+    private func stopObserving() {
+        readinessObservation?.invalidate()
+        readinessObservation = nil
+        failureObservation?.invalidate()
+        failureObservation = nil
+    }
     func appendAudio(_ sample: CMSampleBuffer) -> Bool { audioInput.append(sample) }
     func appendVideo(_ pixelBuffer: CVPixelBuffer, at time: CMTime) -> Bool { videoInput.isReadyForMoreMediaData && videoAdaptor.append(pixelBuffer, withPresentationTime: time) }
     func endSession(at time: CMTime) { writer.endSession(atSourceTime: time) }
     func markInputsFinished() {
+        stopObserving()
         videoInput.markAsFinished()
         audioInput.markAsFinished()
     }
     func finish(_ completion: @escaping () -> Void) { writer.finishWriting(completionHandler: completion) }
-    func cancel() { writer.cancelWriting() }
+    func cancel() {
+        stopObserving()
+        writer.cancelWriting()
+    }
 }

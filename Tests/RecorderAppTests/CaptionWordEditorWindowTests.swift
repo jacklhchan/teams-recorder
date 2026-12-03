@@ -1,0 +1,105 @@
+#if DEBUG
+import AppKit
+import SwiftUI
+import XCTest
+@testable import RecorderApp
+
+@MainActor
+private final class WordWindowFixture: ObservableObject {
+    let line = CaptionReviewLine(prefix: "我：", parts: [.init(id: 0, original: "forty", text: "Forti")])
+    @Published var visible = true
+    var submitted: String?
+}
+
+private struct WordWindowRoot: View {
+    @ObservedObject var data: WordWindowFixture
+
+    var body: some View {
+        CaptionWindowPresentation(
+            modelTitle: "Test", status: "", rows: [], confirmed: data.visible ? "我：forty" : "",
+            provisional: "", effectiveText: "", reviewed: data.visible ? data.line.text : "",
+            reviewStatus: "", reviewLines: data.visible ? [data.line] : [],
+            resolveWord: { id, part, decision in
+                guard data.visible, id == data.line.id, part == 0 else { throw CaptionWordError.stale }
+                if case .edit(let value) = decision { data.submitted = value }
+            },
+            reviewedProvisional: data.visible ? nil : "我：Forti"
+        )
+    }
+}
+
+@MainActor
+final class CaptionWordEditorWindowTests: XCTestCase {
+    func testDetachedWordEditorKeepsTypingWhenItsTurnDisappearsAndReturns() async throws {
+        try XCTSkipIf(NSScreen.main == nil, "This interaction needs a macOS window-server display.")
+        let data = WordWindowFixture()
+        let window = CaptionWidgetWindow(content: WordWindowRoot(data: data))
+        defer { window.close() }
+        window.resizeCard(expanded: true, animated: false)
+        window.makeKeyAndOrderFront(nil)
+
+        try await press("caption.word.\(data.line.id).0")
+        try await press("caption.word.edit")
+        guard let editor = try await fieldEditor(in: window) else {
+            return XCTFail("The word editor did not receive keyboard focus")
+        }
+        editor.selectAll(nil)
+        editor.insertText("FortiGate", replacementRange: editor.selectedRange())
+        data.visible = false
+        try await Task.sleep(for: .milliseconds(100))
+        try await press("caption.word.save")
+        XCTAssertNil(data.submitted)
+        XCTAssertEqual(editor.string, "FortiGate")
+        XCTAssertNotNil(window.attachedSheet)
+        data.visible = true
+        try await Task.sleep(for: .milliseconds(100))
+        try await press("caption.word.save")
+        XCTAssertEqual(data.submitted, "FortiGate")
+    }
+
+    private func fieldEditor(in window: NSWindow) async throws -> NSTextView? {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+        repeat {
+            if let field = window.attachedSheet?.firstResponder as? NSTextView { return field }
+            try await Task.sleep(for: .milliseconds(25))
+        } while ContinuousClock.now < deadline
+        return nil
+    }
+
+    private func press(_ id: String) async throws {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+        repeat {
+            for window in NSApp.windows where window.isVisible {
+                guard let root = window.contentView,
+                      let marker = marker(id + ".marker", in: root) else { continue }
+                let location = marker.convert(CGPoint(x: marker.bounds.midX, y: marker.bounds.midY), to: nil)
+                let down = try XCTUnwrap(NSEvent.mouseEvent(
+                    with: .leftMouseDown, location: location, modifierFlags: [],
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                    context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
+                let up = try XCTUnwrap(NSEvent.mouseEvent(
+                    with: .leftMouseUp, location: location, modifierFlags: [],
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                    context: nil, eventNumber: 1, clickCount: 1, pressure: 0))
+                NSApp.postEvent(up, atStart: true)
+                window.sendEvent(down)
+                if let release = NSApp.nextEvent(matching: .leftMouseUp, until: .now, inMode: .default, dequeue: true) {
+                    window.sendEvent(release)
+                }
+                return
+            }
+            try await Task.sleep(for: .milliseconds(25))
+        } while ContinuousClock.now < deadline
+        throw NSError(domain: "CaptionWordEditorWindowTests", code: 1,
+                      userInfo: [NSLocalizedDescriptionKey: "Missing control " + id])
+    }
+
+    private func marker(_ id: String, in view: NSView) -> NSView? {
+        if view.accessibilityIdentifier() == id { return view }
+        for child in view.subviews {
+            if let match = marker(id, in: child) { return match }
+        }
+        return nil
+    }
+}
+#endif

@@ -118,8 +118,24 @@ struct RecordingsLibraryView: View {
             metadataSession: $metadataSession,
             sessionPendingTrash: $sessionPendingTrash,
             canonicalSessions: { libraryFeature.snapshot.sessions },
-            systemColorScheme: systemColorScheme
+            systemColorScheme: systemColorScheme,
+            dotSharingFeature: model.dotSharingFeature
         )
+        .environment(\.transcriptReviewActions, TranscriptReviewActions(
+            service: model.transcriptReviewService,
+            canProcess: {
+                !model.privacyModeEnabled && !model.recorder.isRecording && !model.recorder.isStopping
+                    && transcriptionFeature.presentation.transcribingSessionID == nil
+            },
+            save: { session, commit in
+                await model.saveReviewedTranscript(commit, for: session)
+            }
+        ))
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if case .list = route {
+                LocalRecordingProgressView(model: model)
+            }
+        }
         .navigationTitle("Recordings")
         .searchable(
             text: $searchText,
@@ -247,6 +263,7 @@ private struct SessionListView: View {
     @Binding var sessionPendingTrash: RecordingSession?
     let canonicalSessions: () -> [RecordingSession]
     let systemColorScheme: ColorScheme
+    var dotSharingFeature: DotSharingFeatureModel? = nil
 
     private var admission: RecordingsCanonicalActionAdmission {
         .init(currentSessions: canonicalSessions)
@@ -629,6 +646,33 @@ private struct SessionListView: View {
                 _ = admission.perform(sessionID: session.id) { metadataSession = $0 }
             }
         ]
+        if TranscriptDocumentStore.liveDraftURL(in: session.folderURL) != nil {
+            items.append(.init(title: "Show Live Draft in Finder", identifier: "recorder.row.live-draft.\(rowID)") {
+                _ = admission.perform(sessionID: session.id) { canonical in
+                    if let url = TranscriptDocumentStore.liveDraftURL(in: canonical.folderURL) {
+                        NSWorkspace.shared.activateFileViewerSelecting([url])
+                    }
+                }
+            })
+        }
+        if TranscriptDocumentStore.editedDraftURL(in: session.folderURL) != nil {
+            items.append(.init(title: "顯示人手修訂稿", identifier: "recorder.row.edited-draft.\(rowID)") {
+                _ = admission.perform(sessionID: session.id) { canonical in
+                    if let url = TranscriptDocumentStore.editedDraftURL(in: canonical.folderURL) {
+                        NSWorkspace.shared.activateFileViewerSelecting([url])
+                    }
+                }
+            })
+        }
+        if TranscriptDocumentStore.reviewedDraftURL(in: session.folderURL) != nil {
+            items.append(.init(title: "顯示 Codex 校訂稿", identifier: "recorder.row.reviewed-draft.\(rowID)") {
+                _ = admission.perform(sessionID: session.id) { canonical in
+                    if let url = TranscriptDocumentStore.reviewedDraftURL(in: canonical.folderURL) {
+                        NSWorkspace.shared.activateFileViewerSelecting([url])
+                    }
+                }
+            })
+        }
         if transcribingSessionID == session.id {
             items.append(
                 .init(
@@ -807,7 +851,9 @@ private struct SessionListView: View {
                         suggestedTitle: suggestedTitle,
                         save: saveMeetingIntelligenceEdit
                     )
-                }
+                },
+                dotSharingFeature: dotSharingFeature,
+                dotSharingAdmission: { canonicalSessions().contains(where: { $0.id == session.id }) }
             )
             .environment(\.colorScheme, systemColorScheme)
         } else {

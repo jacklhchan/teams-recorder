@@ -24,6 +24,9 @@ A minimal user-space driver.
 #include <stdint.h>
 #include <string.h>
 #include <sys/syslog.h>
+#include <sys/sysctl.h>
+#include <SystemConfiguration/SystemConfiguration.h>
+#include <stdlib.h>
 
 #include "VirtualMicBridge.h"
 
@@ -123,21 +126,62 @@ static CFStringRef							gBox_Name						= NULL;
 static Boolean								gBox_Acquired					= true;
 
 	#define										kDevice_UID						"local.meeting.recorder.virtual-mic.v1"
-	#define										kDevice_ModelUID				"local.meeting.recorder.virtual-mic.model.v1"
+	#define										kDevice_ModelUID				"local.meeting.recorder.virtual-mic.model.v2"
 static pthread_mutex_t						gDevice_IOMutex					= PTHREAD_MUTEX_INITIALIZER;
 	static Float64								gDevice_SampleRate				= 48000.0;
 static UInt64								gDevice_IOIsRunning				= 0;
 static const UInt32							kDevice_RingBufferSize			= 16384;
 static Float64								gDevice_HostTicksPerFrame		= 0.0;
-static UInt64								gDevice_NumberTimeStamps		= 0;
-static Float64								gDevice_AnchorSampleTime		= 0.0;
-static UInt64								gDevice_AnchorHostTime			= 0;
+static _Atomic(UInt64)								gDevice_AnchorHostTime			= 0;
 static dispatch_source_t					gDevice_ConsumerReconnectTimer	= NULL;
 
 enum
 {
 	kDevice_MaxIOClients = 32
 };
+
+// HAL supplies the client process ID when it registers the client. Bind the
+// recording account here; a background client must never follow a login switch.
+typedef struct RegisteredClient {
+    UInt32 clientID;
+    uid_t owner;
+    struct RegisteredClient *next;
+} RegisteredClient;
+static RegisteredClient *gRegisteredClients = NULL; // gDevice_IOMutex
+static _Atomic(uid_t) gConsoleOwner = (uid_t)-1;
+static _Atomic(UInt64) gConsoleGeneration = 1;
+#ifndef LOCAL_RECORDER_VIRTUAL_MIC_TESTING
+static SCDynamicStoreRef gConsoleStore;
+#endif
+
+static void SetConsoleOwner(uid_t owner) {
+    uid_t previous = atomic_exchange_explicit(&gConsoleOwner, owner, memory_order_acq_rel);
+    if(previous != owner) atomic_fetch_add_explicit(&gConsoleGeneration, 1, memory_order_acq_rel);
+}
+
+#ifdef LOCAL_RECORDER_VIRTUAL_MIC_TESTING
+void LocalRecorderVirtualMic_TestSetConsoleUser(uid_t uid) { SetConsoleOwner(uid); }
+#endif
+
+#ifndef LOCAL_RECORDER_VIRTUAL_MIC_TESTING
+static void UpdateConsoleOwner(SCDynamicStoreRef store, CFArrayRef keys, void *info) {
+    (void)keys; (void)info;
+    uid_t owner = (uid_t)-1;
+    CFStringRef name = SCDynamicStoreCopyConsoleUser(store, &owner, NULL);
+    if(name) CFRelease(name);
+    SetConsoleOwner(name && owner != 0 ? owner : (uid_t)-1);
+}
+
+#endif
+
+static uid_t ClientOwnerForPID(pid_t pid) {
+    if(pid <= 0) return (uid_t)-1;
+    int mib[] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, pid};
+    struct kinfo_proc process = {0};
+    size_t size = sizeof(process);
+    if(sysctl(mib, 4, &process, &size, NULL, 0) != 0 || size != sizeof(process)) return (uid_t)-1;
+    return process.kp_eproc.e_ucred.cr_uid;
+}
 
 typedef struct LocalRecorderVirtualMicClientState
 {
@@ -146,6 +190,8 @@ typedef struct LocalRecorderVirtualMicClientState
 	_Atomic(UInt32)						mReaders;
 	_Atomic(VMConsumerHandle*)			mConsumer;
 	UInt32								mStartCount;
+	uid_t mOwner;
+	_Atomic(UInt64) mConsoleGeneration;
 } LocalRecorderVirtualMicClientState;
 
 static LocalRecorderVirtualMicClientState	gDevice_IOClients[kDevice_MaxIOClients]	= { 0 };
@@ -441,6 +487,25 @@ static OSStatus	LocalRecorderVirtualMic_Initialize(AudioServerPlugInDriverRef in
 	theHostClockFrequency *= 1000000000.0;
 	gDevice_HostTicksPerFrame = theHostClockFrequency / gDevice_SampleRate;
 
+#ifdef LOCAL_RECORDER_VIRTUAL_MIC_TESTING
+    SetConsoleOwner(geteuid());
+#else
+    gConsoleStore = SCDynamicStoreCreate(NULL, CFSTR("Local Recorder Virtual Mic"), UpdateConsoleOwner, NULL);
+    if(gConsoleStore) {
+        CFStringRef key = SCDynamicStoreKeyCreateConsoleUser(NULL);
+        if(key) {
+            CFArrayRef keys = CFArrayCreate(NULL, (const void **)&key, 1, &kCFTypeArrayCallBacks);
+            if(keys) {
+                if(SCDynamicStoreSetNotificationKeys(gConsoleStore, keys, NULL) &&
+                   SCDynamicStoreSetDispatchQueue(gConsoleStore, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0)))
+                    UpdateConsoleOwner(gConsoleStore, NULL, NULL);
+                CFRelease(keys);
+            }
+            CFRelease(key);
+        }
+    }
+#endif
+
 Done:
 	return theAnswer;
 }
@@ -482,43 +547,38 @@ Done:
 	return theAnswer;
 }
 
-static OSStatus	LocalRecorderVirtualMic_AddDeviceClient(AudioServerPlugInDriverRef inDriver, AudioObjectID inDeviceObjectID, const AudioServerPlugInClientInfo* inClientInfo)
-{
-	//	This method is used to inform the driver about a new client that is using the given device.
-	//	This allows the device to act differently depending on who the client is. This driver does
-	//	not need to track the clients using the device, so we just check the arguments and return
-	//	successfully.
-
-	#pragma unused(inClientInfo)
-
-	//	declare the local variables
-	OSStatus theAnswer = 0;
-
-	//	check the arguments
-	FailWithAction(inDriver != gAudioServerPlugInDriverRef, theAnswer = kAudioHardwareBadObjectError, Done, "LocalRecorderVirtualMic_AddDeviceClient: bad driver reference");
-	FailWithAction(inDeviceObjectID != kObjectID_Device, theAnswer = kAudioHardwareBadObjectError, Done, "LocalRecorderVirtualMic_AddDeviceClient: bad device ID");
-
-Done:
-	return theAnswer;
+static OSStatus LocalRecorderVirtualMic_AddDeviceClient(AudioServerPlugInDriverRef driver, AudioObjectID device,
+                                                      const AudioServerPlugInClientInfo* info) {
+    if(driver != gAudioServerPlugInDriverRef || device != kObjectID_Device) return kAudioHardwareBadObjectError;
+    if(!info) return kAudioHardwareIllegalOperationError;
+    RegisteredClient *client = calloc(1, sizeof(*client));
+    if(!client) return kAudioHardwareUnspecifiedError;
+    client->clientID = info->mClientID;
+    client->owner = ClientOwnerForPID(info->mProcessID);
+    pthread_mutex_lock(&gDevice_IOMutex);
+    client->next = gRegisteredClients;
+    gRegisteredClients = client;
+    pthread_mutex_unlock(&gDevice_IOMutex);
+    return noErr;
 }
 
-static OSStatus	LocalRecorderVirtualMic_RemoveDeviceClient(AudioServerPlugInDriverRef inDriver, AudioObjectID inDeviceObjectID, const AudioServerPlugInClientInfo* inClientInfo)
-{
-	//	This method is used to inform the driver about a client that is no longer using the given
-	//	device. This driver does not track clients, so we just check the arguments and return
-	//	successfully.
-
-	#pragma unused(inClientInfo)
-
-	//	declare the local variables
-	OSStatus theAnswer = 0;
-
-	//	check the arguments
-	FailWithAction(inDriver != gAudioServerPlugInDriverRef, theAnswer = kAudioHardwareBadObjectError, Done, "LocalRecorderVirtualMic_RemoveDeviceClient: bad driver reference");
-	FailWithAction(inDeviceObjectID != kObjectID_Device, theAnswer = kAudioHardwareBadObjectError, Done, "LocalRecorderVirtualMic_RemoveDeviceClient: bad device ID");
-
-Done:
-	return theAnswer;
+static OSStatus LocalRecorderVirtualMic_RemoveDeviceClient(AudioServerPlugInDriverRef driver, AudioObjectID device,
+                                                         const AudioServerPlugInClientInfo* info) {
+    if(driver != gAudioServerPlugInDriverRef || device != kObjectID_Device) return kAudioHardwareBadObjectError;
+    if(!info) return kAudioHardwareIllegalOperationError;
+    pthread_mutex_lock(&gDevice_IOMutex);
+    RegisteredClient **link = &gRegisteredClients;
+    while(*link) {
+        RegisteredClient *client = *link;
+        if(client->clientID == info->mClientID) {
+            *link = client->next;
+            free(client);
+            break;
+        }
+        link = &client->next;
+    }
+    pthread_mutex_unlock(&gDevice_IOMutex);
+    return noErr;
 }
 
 static OSStatus	LocalRecorderVirtualMic_PerformDeviceConfigurationChange(AudioServerPlugInDriverRef inDriver, AudioObjectID inDeviceObjectID, UInt64 inChangeAction, void* inChangeInfo)
@@ -3663,14 +3723,18 @@ static LocalRecorderVirtualMicClientState*	LocalRecorderVirtualMic_FindAvailable
 static void	LocalRecorderVirtualMic_AttachConsumer(LocalRecorderVirtualMicClientState* inClientState)
 {
 	VMConsumerHandle* theConsumer = NULL;
-	VMStatus theStatus = VMConsumerCreate(
+	const UInt64 generation = atomic_load_explicit(&gConsoleGeneration, memory_order_acquire);
+	if(inClientState->mOwner == (uid_t)-1 ||
+	   inClientState->mOwner != atomic_load_explicit(&gConsoleOwner, memory_order_acquire)) return;
+	VMStatus theStatus = VMConsumerCreateForUser(
 		VM_DEFAULT_SHARED_MEMORY_NAME,
-		VM_SAMPLE_RATE,
+		VM_SAMPLE_RATE, inClientState->mOwner,
 		&theConsumer
 	);
 
 	if(theStatus == VM_STATUS_OK)
 	{
+		atomic_store_explicit(&inClientState->mConsoleGeneration, generation, memory_order_release);
 		atomic_store_explicit(&inClientState->mConsumer, theConsumer, memory_order_release);
 	}
 }
@@ -3713,11 +3777,20 @@ static void	LocalRecorderVirtualMic_EnsureConsumerReconnectTimer(void)
 		for(UInt32 theIndex = 0; theIndex < kDevice_MaxIOClients; ++theIndex)
 		{
 			LocalRecorderVirtualMicClientState* theClientState = &gDevice_IOClients[theIndex];
-			if((atomic_load_explicit(&theClientState->mIsActive, memory_order_acquire) != 0) &&
-				(atomic_load_explicit(&theClientState->mConsumer, memory_order_acquire) == NULL))
-			{
-				LocalRecorderVirtualMic_AttachConsumer(theClientState);
+			if(atomic_load_explicit(&theClientState->mIsActive, memory_order_acquire) == 0) continue;
+			VMConsumerHandle* current = atomic_load_explicit(&theClientState->mConsumer, memory_order_acquire);
+			if(current != NULL && (VMConsumerNeedsReconnect(current) ||
+			   atomic_load(&theClientState->mConsoleGeneration) != atomic_load(&gConsoleGeneration))) {
+				// Retire the old mapping after the last RT reader releases it.
+				atomic_store_explicit(&theClientState->mIsActive, 0, memory_order_seq_cst);
+				while(atomic_load_explicit(&theClientState->mReaders, memory_order_seq_cst) != 0) sched_yield();
+				atomic_store_explicit(&theClientState->mConsumer, NULL, memory_order_release);
+				VMConsumerDestroy(current);
+				atomic_store_explicit(&theClientState->mIsActive, 1, memory_order_seq_cst);
+				current = NULL;
 			}
+			if(current == NULL) LocalRecorderVirtualMic_AttachConsumer(theClientState);
+
 		}
 		pthread_mutex_unlock(&gDevice_IOMutex);
 	});
@@ -3784,6 +3857,10 @@ static OSStatus	LocalRecorderVirtualMic_StartIO(AudioServerPlugInDriverRef inDri
 			{
 				atomic_store_explicit(&theClientState->mClientID, inClientID, memory_order_relaxed);
 				theClientState->mStartCount = 1;
+				theClientState->mOwner = (uid_t)-1;
+				for(RegisteredClient *client = gRegisteredClients; client; client = client->next) {
+					if(client->clientID == inClientID) { theClientState->mOwner = client->owner; break; }
+				}
 				LocalRecorderVirtualMic_AttachConsumer(theClientState);
 				atomic_store_explicit(&theClientState->mIsActive, 1, memory_order_release);
 				if(atomic_load_explicit(&theClientState->mConsumer, memory_order_acquire) == NULL)
@@ -3795,12 +3872,11 @@ static OSStatus	LocalRecorderVirtualMic_StartIO(AudioServerPlugInDriverRef inDri
 
 		if(theAnswer == 0)
 		{
+			LocalRecorderVirtualMic_EnsureConsumerReconnectTimer();
 			if(gDevice_IOIsRunning == 0)
 			{
 				gDevice_IOIsRunning = 1;
-				gDevice_NumberTimeStamps = 0;
-				gDevice_AnchorSampleTime = 0;
-				gDevice_AnchorHostTime = mach_absolute_time();
+				atomic_store_explicit(&gDevice_AnchorHostTime, mach_absolute_time(), memory_order_release);
 			}
 			else
 			{
@@ -3861,6 +3937,12 @@ static OSStatus	LocalRecorderVirtualMic_StopIO(AudioServerPlugInDriverRef inDriv
 		}
 	}
 
+	if(gDevice_IOIsRunning == 0 && gDevice_ConsumerReconnectTimer != NULL) {
+		dispatch_source_cancel(gDevice_ConsumerReconnectTimer);
+		dispatch_release(gDevice_ConsumerReconnectTimer);
+		gDevice_ConsumerReconnectTimer = NULL;
+	}
+
 	pthread_mutex_unlock(&gDevice_IOMutex);
 
 Done:
@@ -3891,33 +3973,16 @@ static OSStatus	LocalRecorderVirtualMic_GetZeroTimeStamp(AudioServerPlugInDriver
 	FailWithAction(inDriver != gAudioServerPlugInDriverRef, theAnswer = kAudioHardwareBadObjectError, Done, "LocalRecorderVirtualMic_GetZeroTimeStamp: bad driver reference");
 	FailWithAction(inDeviceObjectID != kObjectID_Device, theAnswer = kAudioHardwareBadObjectError, Done, "LocalRecorderVirtualMic_GetZeroTimeStamp: bad device ID");
 
-	//	we need to hold the locks
-	pthread_mutex_lock(&gDevice_IOMutex);
-
-	//	get the current host time
+	// The timestamp callback reads one immutable clock anchor per IO run.
+	const UInt64 anchor = atomic_load_explicit(&gDevice_AnchorHostTime, memory_order_acquire);
 	theCurrentHostTime = mach_absolute_time();
-
-	//	Catch up directly from the anchor so a delayed host callback cannot leave
-	//	the device clock one or more periods behind.
 	theHostTicksPerRingBuffer = gDevice_HostTicksPerFrame * ((Float64)kDevice_RingBufferSize);
-	theElapsedPeriods = 0;
-	if((gDevice_AnchorHostTime > 0) && (theCurrentHostTime > gDevice_AnchorHostTime))
-	{
-		theElapsedPeriods = (UInt64)(((Float64)(theCurrentHostTime - gDevice_AnchorHostTime)) / theHostTicksPerRingBuffer);
-		if(theElapsedPeriods > gDevice_NumberTimeStamps)
-		{
-			gDevice_NumberTimeStamps = theElapsedPeriods;
-		}
-	}
-
-	//	set the return values
-	*outSampleTime = gDevice_NumberTimeStamps * kDevice_RingBufferSize;
-	theHostTickOffset = ((Float64)gDevice_NumberTimeStamps) * theHostTicksPerRingBuffer;
-	*outHostTime = gDevice_AnchorHostTime + ((UInt64)theHostTickOffset);
+	theElapsedPeriods = (anchor != 0 && theCurrentHostTime > anchor)
+		? (UInt64)(((Float64)(theCurrentHostTime - anchor)) / theHostTicksPerRingBuffer) : 0;
+	*outSampleTime = theElapsedPeriods * kDevice_RingBufferSize;
+	theHostTickOffset = ((Float64)theElapsedPeriods) * theHostTicksPerRingBuffer;
+	*outHostTime = anchor + (UInt64)theHostTickOffset;
 	*outSeed = 1;
-
-	//	unlock the state lock
-	pthread_mutex_unlock(&gDevice_IOMutex);
 
 Done:
 	return theAnswer;
@@ -4021,7 +4086,8 @@ static OSStatus	LocalRecorderVirtualMic_DoIOOperation(AudioServerPlugInDriverRef
 					&theClientState->mConsumer,
 					memory_order_acquire
 				);
-				if(theConsumer != NULL)
+				if(theConsumer != NULL && theClientState->mOwner == atomic_load(&gConsoleOwner) &&
+				   atomic_load(&theClientState->mConsoleGeneration) == atomic_load(&gConsoleGeneration))
 				{
 					UInt32 theFramesRead = 0;
 					VMStatus theStatus = VMConsumerReadFrames(
@@ -4031,7 +4097,9 @@ static OSStatus	LocalRecorderVirtualMic_DoIOOperation(AudioServerPlugInDriverRef
 						VM_SAMPLE_RATE,
 						&theFramesRead
 					);
-					if((theStatus != VM_STATUS_OK) || (theFramesRead != inIOBufferFrameSize))
+					if((theStatus != VM_STATUS_OK) || (theFramesRead != inIOBufferFrameSize) ||
+					   theClientState->mOwner != atomic_load(&gConsoleOwner) ||
+					   atomic_load(&theClientState->mConsoleGeneration) != atomic_load(&gConsoleGeneration))
 					{
 						memset(theMainBuffer, 0, inIOBufferFrameSize * sizeof(Float32));
 					}

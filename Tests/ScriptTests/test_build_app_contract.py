@@ -80,7 +80,8 @@ class BuildAppContractTests(unittest.TestCase):
     def test_rejects_production_signing_mode(self):
         result = self.run_build("--sign", "Developer ID")
         self.assertEqual(result.returncode, 64)
-        self.assertIn("ad-hoc or none", result.stderr)
+        self.assertIn("Unknown signing mode.", result.stderr)
+        self.assertIn("--sign development|ad-hoc|none", result.stderr)
 
     def test_script_uses_show_bin_path_not_hard_coded_build_path(self):
         script = BUILD_APP.read_text(encoding="utf-8")
@@ -210,6 +211,9 @@ esac
             )
         for name in (
             "AppIcon.icns",
+            "qwen_forced_aligner.py",
+            "qwen_live_captions.py",
+            "dialogue_captions.py",
             "LICENSE",
             "THIRD_PARTY_NOTICES.md",
             ".lmr-build-owner",
@@ -490,6 +494,9 @@ esac
     def test_verifier_rejects_missing_resources_and_legacy_runtime_helpers(self):
         required = (
             "AppIcon.icns",
+            "qwen_forced_aligner.py",
+            "qwen_live_captions.py",
+            "dialogue_captions.py",
             "LICENSE",
             "THIRD_PARTY_NOTICES.md",
             "PrivacyInfo.xcprivacy",

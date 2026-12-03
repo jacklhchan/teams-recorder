@@ -25,7 +25,8 @@ let package = Package(
         ),
         .target(
             name: "VirtualMicBridge",
-            path: "Sources/VirtualMicBridge"
+            path: "Sources/VirtualMicBridge",
+            linkerSettings: [.linkedFramework("SystemConfiguration")]
         ),
         .executableTarget(
             name: "RecorderApp",

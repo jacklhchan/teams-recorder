@@ -70,6 +70,41 @@ private final class DestinationOpenRequest: @unchecked Sendable {
     }
 }
 
+// A network filesystem can keep a syscall blocked past its deadline. Limit the
+// number of outstanding calls without queueing retries behind a stalled volume.
+private final class DestinationOpenWorkers: @unchecked Sendable {
+    private let lock = NSLock()
+    private let queue = DispatchQueue(label: "RecorderApp.destination-open", qos: .utility, attributes: .concurrent)
+    private var activeByPath: [String: Int] = [:]
+    private var total = 0
+
+    func submit(
+        for path: String,
+        operation: @escaping @Sendable () -> Int32,
+        completion: @escaping @Sendable (Int32) -> Void
+    ) -> Bool {
+        lock.lock()
+        let active = activeByPath[path, default: 0]
+        guard active < 2, total < 16 else {
+            lock.unlock()
+            return false
+        }
+        activeByPath[path] = active + 1
+        total += 1
+        lock.unlock()
+        queue.async {
+            let descriptor = operation()
+            self.lock.lock()
+            let remaining = self.activeByPath[path, default: 1] - 1
+            self.activeByPath[path] = remaining == 0 ? nil : remaining
+            self.total -= 1
+            self.lock.unlock()
+            completion(descriptor)
+        }
+        return true
+    }
+}
+
 protocol RecordingSessionPublishing: Sendable {
     func publish(item: RecordingPublicationItem, destination: RecordingDestinationAccess) async throws -> RecordingPublicationSuccess
     func validatePublished(item: RecordingPublicationItem, destination: RecordingDestinationAccess) async throws -> RecordingPublicationSuccess
@@ -101,17 +136,13 @@ struct RecordingSessionPublisher: RecordingSessionPublishing, @unchecked Sendabl
     private static let maximumMarkerBytes: Int64 = 65_536
     private static let maximumDepth = 32
     private static let maximumEntries = 4_096
-    private static let destinationOpenExecutor: OperationQueue = {
-        let executor = OperationQueue()
-        executor.name = "RecorderApp.destination-open"
-        executor.maxConcurrentOperationCount = 2
-        return executor
-    }()
+    private static let destinationWorkers = DestinationOpenWorkers()
 
     private let pendingStore: RecordingPendingStore
     private let mediaValidator: MediaValidator
     private let hooks: Hooks
     private let writeOperation: WriteOperation
+    private let synchronize: (Int32) -> Int32
     private let destinationOpenDeadline: Duration
     private let destinationOpener: DestinationOpener
     private let destinationCloser: DestinationCloser
@@ -121,6 +152,7 @@ struct RecordingSessionPublisher: RecordingSessionPublishing, @unchecked Sendabl
         mediaValidator: @escaping MediaValidator = Self.liveMediaValidator,
         hooks: Hooks = .init(),
         writeOperation: @escaping WriteOperation = { Darwin.write($0, $1, $2) },
+        synchronize: @escaping (Int32) -> Int32 = { Darwin.fsync($0) },
         destinationOpenDeadline: Duration = .seconds(2),
         destinationOpener: @escaping DestinationOpener = { parent, name, flags in
             openat(parent, name, flags)
@@ -131,6 +163,7 @@ struct RecordingSessionPublisher: RecordingSessionPublishing, @unchecked Sendabl
         self.mediaValidator = mediaValidator
         self.hooks = hooks
         self.writeOperation = writeOperation
+        self.synchronize = synchronize
         self.destinationOpenDeadline = destinationOpenDeadline
         self.destinationOpener = destinationOpener
         self.destinationCloser = destinationCloser
@@ -142,8 +175,8 @@ struct RecordingSessionPublisher: RecordingSessionPublishing, @unchecked Sendabl
             throw RecordingPublicationError.invalidSource
         }
         let source = try pendingStore.openSession(for: item.sessionDirectoryName)
-        guard source.identity == expectedSource,
-              source.rootIdentity == expectedRoot else {
+        guard source.identity.matchesPersisted(expectedSource),
+              source.rootIdentity.matchesPersisted(expectedRoot) else {
             throw RecordingPublicationError.invalidSource
         }
         IncompleteSessionRecovery().recover(in: source)
@@ -161,7 +194,8 @@ struct RecordingSessionPublisher: RecordingSessionPublishing, @unchecked Sendabl
             destinationURL: destination.url,
             itemID: item.id,
             digest: sourceDigest,
-            recordingName: recordingName
+            recordingName: recordingName,
+            media: sourceInventory.first { $0.path == recordingName }!
         ) {
             return .init(itemID: existing.itemID, folderURL: existing.folderURL, recordingURL: existing.recordingURL, sourceDevice: source.identity.device, sourceInode: source.identity.inode, sourceRootDevice: source.rootIdentity.device, sourceRootInode: source.rootIdentity.inode)
         }
@@ -200,7 +234,9 @@ struct RecordingSessionPublisher: RecordingSessionPublishing, @unchecked Sendabl
         hooks.beforeStagingVerification?(stagingFD)
         let copied = try inventory(directory: stagingFD, context: .staging)
         guard copied == sourceInventory else { throw RecordingPublicationError.verificationMismatch }
-        try writeMarker(itemID: item.id, digest: sourceDigest, in: stagingFD)
+        try writeMarker(itemID: item.id, digest: sourceDigest, media: sourceInventory.first { $0.path == recordingName }!, in: stagingFD)
+
+        try flush(stagingFD)
 
         let finalName = try destinationName(preferred: item.sessionDirectoryName, itemID: item.id, in: destinationFD)
         hooks.beforeFinalRename?(destinationFD, finalName)
@@ -213,6 +249,7 @@ struct RecordingSessionPublisher: RecordingSessionPublishing, @unchecked Sendabl
             throw RecordingPublicationError.destinationCollision
         }
         staged = false
+        try commitDirectoryEntry(destinationFD)
 
         var publishedObservation = stat()
         var publishedOpened = stat()
@@ -250,17 +287,68 @@ struct RecordingSessionPublisher: RecordingSessionPublishing, @unchecked Sendabl
         guard fstatat(destinationFD, folderName, &observation, AT_SYMLINK_NOFOLLOW) == 0,
               (observation.st_mode & S_IFMT) == S_IFDIR else { throw RecordingPublicationError.verificationMismatch }
         return try withOpenedDirectory(parent: destinationFD, name: folderName, observation: observation, context: .published) { folder in
-            guard let marker = readMarker(in: folder), marker.version == 1, marker.itemID == item.id else {
+            guard let marker = readMarker(in: folder), (marker.version == 1 || marker.version == 2), marker.itemID == item.id else {
                 throw RecordingPublicationError.verificationMismatch
             }
-            let inventory = try inventory(directory: folder, context: .published, excludingMarker: true)
-            guard aggregateDigest(inventory) == marker.inventoryDigest,
-                  validateMedia(named: recordingName, in: folder, context: .published) else {
+            let valid: Bool
+            if marker.version == 2, let media = marker.media, media.path == recordingName {
+                valid = try validateImmutableMedia(media, in: folder)
+            } else if marker.version == 1 {
+                let actual = try inventory(directory: folder, context: .published, excludingMarker: true)
+                if aggregateDigest(actual) == marker.inventoryDigest {
+                    valid = validateMedia(named: recordingName, in: folder, context: .published)
+                } else if let expectedSource = item.sourceIdentity, let expectedRoot = item.sourceRootIdentity {
+                    // Legacy markers have no separate media hash. Recover it only
+                    // from the admitted source reproducing the original full digest.
+                    let source = try pendingStore.openSession(for: item.sessionDirectoryName)
+                    guard source.identity.matchesPersisted(expectedSource),
+                          source.rootIdentity.matchesPersisted(expectedRoot) else {
+                        throw RecordingPublicationError.invalidSource
+                    }
+                    let original = try inventory(directory: source.fileDescriptor, context: .source)
+                    guard aggregateDigest(original) == marker.inventoryDigest,
+                          let media = original.first(where: { $0.path == recordingName }) else {
+                        throw RecordingPublicationError.verificationMismatch
+                    }
+                    valid = try validateImmutableMedia(media, in: folder)
+                } else { valid = false }
+            } else { valid = false }
+            guard valid else {
                 throw RecordingPublicationError.verificationMismatch
             }
+            try confirmDurability(marker: marker, folder: folder, parent: destinationFD)
             let folderURL = destination.url.appendingPathComponent(folderName, isDirectory: true).standardizedFileURL
             return .init(itemID: item.id, folderURL: folderURL, recordingURL: folderURL.appendingPathComponent(recordingName).standardizedFileURL, sourceDevice: 0, sourceInode: 0, sourceRootDevice: 0, sourceRootInode: 0)
         }
+    }
+
+    private func flush(_ descriptor: Int32) throws {
+        while synchronize(descriptor) != 0 {
+            if errno != EINTR { throw RecordingPublicationError.ioFailure("sync") }
+        }
+    }
+
+    private func commitDirectoryEntry(_ parent: Int32) throws {
+        try flush(parent)
+        // Request a device cache flush once per transaction on filesystems
+        // that implement it. Other filesystems have already acknowledged fsync.
+        while fcntl(parent, F_FULLFSYNC) == -1 {
+            switch errno {
+            case EINTR: continue
+            case EINVAL, ENOTSUP, EOPNOTSUPP, ENOTTY, ENOSYS: return
+            default: throw RecordingPublicationError.ioFailure("sync")
+            }
+        }
+    }
+
+    private func confirmDurability(marker: Marker, folder: Int32, parent: Int32) throws {
+        // Older publications only flushed their marker. Flush their existing
+        // contents before allowing cleanup of the admitted pending copy.
+        if marker.copiedFilesSynced != true {
+            _ = try inventory(directory: folder, context: .published, excludingMarker: true, flushEntries: true)
+        }
+        try flush(folder)
+        try commitDirectoryEntry(parent)
     }
 
     private func isSimpleName(_ name: String) -> Bool {
@@ -322,30 +410,14 @@ struct RecordingSessionPublisher: RecordingSessionPublishing, @unchecked Sendabl
         var current = open("/", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard current >= 0 else { throw RecordingPublicationError.destinationUnavailable }
         for component in components {
-            var observation = stat()
-            guard fstatat(current, String(component), &observation, AT_SYMLINK_NOFOLLOW) == 0,
-                  (observation.st_mode & S_IFMT) == S_IFDIR else {
-                _ = destinationCloser(current)
-                throw RecordingPublicationError.destinationUnavailable
-            }
             let next: Int32
             do {
-                next = try await boundedDestinationOpen(
-                    parent: current,
-                    name: String(component),
-                    flags: O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
-                )
+                next = try await boundedDestinationOpen(parent: current, name: String(component), path: path)
             } catch {
                 _ = destinationCloser(current)
                 throw error
             }
             guard next >= 0 else {
-                _ = destinationCloser(current)
-                throw RecordingPublicationError.destinationUnavailable
-            }
-            var opened = stat()
-            guard fstat(next, &opened) == 0, sameIdentity(observation, opened) else {
-                _ = destinationCloser(next)
                 _ = destinationCloser(current)
                 throw RecordingPublicationError.destinationUnavailable
             }
@@ -355,13 +427,32 @@ struct RecordingSessionPublisher: RecordingSessionPublishing, @unchecked Sendabl
         return current
     }
 
-    private func boundedDestinationOpen(parent: Int32, name: String, flags: Int32) async throws -> Int32 {
+    private func boundedDestinationOpen(parent: Int32, name: String, path: String) async throws -> Int32 {
+        let ownedParent = fcntl(parent, F_DUPFD_CLOEXEC, 0)
+        guard ownedParent >= 0 else { throw RecordingPublicationError.destinationUnavailable }
         let request = DestinationOpenRequest()
         return try await withCheckedThrowingContinuation { continuation in
             request.install(continuation)
-            Self.destinationOpenExecutor.addOperation {
-                guard request.begin() else { return }
-                request.finish(descriptor: self.destinationOpener(parent, name, flags))
+            let admitted = Self.destinationWorkers.submit(for: path, operation: {
+                defer { Darwin.close(ownedParent) }
+                guard request.begin() else { return -1 }
+                var observed = stat()
+                guard fstatat(ownedParent, name, &observed, AT_SYMLINK_NOFOLLOW) == 0,
+                      (observed.st_mode & S_IFMT) == S_IFDIR else {
+                    return -1
+                }
+                let next = destinationOpener(ownedParent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+                var opened = stat()
+                guard next >= 0, fstat(next, &opened) == 0, sameIdentity(observed, opened) else {
+                    if next >= 0 { Darwin.close(next) }
+                    return -1
+                }
+                return next
+            }, completion: { request.finish(descriptor: $0) })
+            guard admitted else {
+                Darwin.close(ownedParent)
+                request.timeout()
+                return
             }
             Task {
                 try? await Task.sleep(for: destinationOpenDeadline)
@@ -404,9 +495,11 @@ struct RecordingSessionPublisher: RecordingSessionPublishing, @unchecked Sendabl
         let version: Int
         let itemID: UUID
         let inventoryDigest: String
+        var media: InventoryEntry? = nil
+        var copiedFilesSynced: Bool? = nil
     }
 
-    private func inventory(directory: Int32, context: EntryContext, excludingMarker: Bool = false) throws -> [InventoryEntry] {
+    private func inventory(directory: Int32, context: EntryContext, excludingMarker: Bool = false, flushEntries: Bool = false) throws -> [InventoryEntry] {
         var count = 0
         return try inventory(
             directory: directory,
@@ -414,7 +507,8 @@ struct RecordingSessionPublisher: RecordingSessionPublishing, @unchecked Sendabl
             depth: 0,
             entryCount: &count,
             context: context,
-            excludingMarker: excludingMarker
+            excludingMarker: excludingMarker,
+            flushEntries: flushEntries
         )
     }
 
@@ -424,7 +518,8 @@ struct RecordingSessionPublisher: RecordingSessionPublishing, @unchecked Sendabl
         depth: Int,
         entryCount: inout Int,
         context: EntryContext,
-        excludingMarker: Bool
+        excludingMarker: Bool,
+        flushEntries: Bool
     ) throws -> [InventoryEntry] {
         guard depth <= Self.maximumDepth else { throw RecordingPublicationError.unsafeEntry }
         var entries: [InventoryEntry] = []
@@ -443,6 +538,7 @@ struct RecordingSessionPublisher: RecordingSessionPublishing, @unchecked Sendabl
                 do {
                     let opened = try openObserved(directory: directory, name: name, observation: observation, context: context)
                     defer { Darwin.close(opened.descriptor) }
+                    if flushEntries { try flush(opened.descriptor) }
                     let fileDigest = try digest(opened.descriptor)
                     var current = stat()
                     guard fstat(opened.descriptor, &current) == 0, sameIdentity(opened.attributes, current) else {
@@ -460,8 +556,10 @@ struct RecordingSessionPublisher: RecordingSessionPublishing, @unchecked Sendabl
                         depth: depth + 1,
                         entryCount: &entryCount,
                         context: context,
-                        excludingMarker: excludingMarker
+                        excludingMarker: excludingMarker,
+                        flushEntries: flushEntries
                     )
+                    if flushEntries { try flush(opened.descriptor) }
                 }
             default:
                 throw RecordingPublicationError.unsafeEntry
@@ -471,16 +569,20 @@ struct RecordingSessionPublisher: RecordingSessionPublishing, @unchecked Sendabl
     }
 
     private func entryNames(in directory: Int32) throws -> [String] {
-        let duplicate = dup(directory)
+        let duplicate = openat(directory, ".", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard duplicate >= 0 else { throw RecordingPublicationError.ioFailure("enumerate") }
-        _ = lseek(duplicate, 0, SEEK_SET)
         guard let stream = fdopendir(duplicate) else {
             Darwin.close(duplicate)
             throw RecordingPublicationError.ioFailure("enumerate")
         }
         defer { closedir(stream) }
         var names: [String] = []
-        while let entry = readdir(stream) {
+        while true {
+            errno = 0
+            guard let entry = readdir(stream) else {
+                guard errno == 0 else { throw RecordingPublicationError.ioFailure("enumerate") }
+                break
+            }
             let name = withUnsafePointer(to: &entry.pointee.d_name) {
                 $0.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN)) { String(cString: $0) }
             }
@@ -557,6 +659,7 @@ struct RecordingSessionPublisher: RecordingSessionPublishing, @unchecked Sendabl
                     let to = try openObserved(directory: destination, name: name, observation: created, context: .staging)
                     defer { Darwin.close(to.descriptor) }
                     try copyTree(from: from.descriptor, to: to.descriptor, depth: depth + 1, entryCount: &entryCount)
+                    try flush(to.descriptor)
                 }
             case S_IFREG:
                 do {
@@ -574,6 +677,7 @@ struct RecordingSessionPublisher: RecordingSessionPublishing, @unchecked Sendabl
                         throw RecordingPublicationError.unsafeEntry
                     }
                     try copyBytes(from: from.descriptor, to: toFD)
+                    try flush(toFD)
                     var sourceCurrent = stat()
                     guard fstat(from.descriptor, &sourceCurrent) == 0, sameIdentity(from.attributes, sourceCurrent) else {
                         throw RecordingPublicationError.unsafeEntry
@@ -608,8 +712,31 @@ struct RecordingSessionPublisher: RecordingSessionPublishing, @unchecked Sendabl
         }
     }
 
-    private func writeMarker(itemID: UUID, digest: String, in directory: Int32) throws {
-        let data = try JSONEncoder().encode(Marker(version: 1, itemID: itemID, inventoryDigest: digest))
+    private func validateImmutableMedia(_ media: InventoryEntry, in directory: Int32) throws -> Bool {
+        guard isSimpleName(media.path) else { return false }
+        var observation = stat()
+        guard fstatat(directory, media.path, &observation, AT_SYMLINK_NOFOLLOW) == 0,
+              (observation.st_mode & S_IFMT) == S_IFREG else { return false }
+        let opened = try openObserved(directory: directory, name: media.path, observation: observation, context: .published)
+        defer { Darwin.close(opened.descriptor) }
+        guard Int64(opened.attributes.st_size) == media.bytes,
+              try digest(opened.descriptor) == media.sha256,
+              lseek(opened.descriptor, 0, SEEK_SET) >= 0,
+              mediaValidator(opened.descriptor, media.path) else { return false }
+        var after = stat()
+        var reachable = stat()
+        return fstat(opened.descriptor, &after) == 0
+            && sameIdentity(opened.attributes, after)
+            && opened.attributes.st_mtimespec.tv_sec == after.st_mtimespec.tv_sec
+            && opened.attributes.st_mtimespec.tv_nsec == after.st_mtimespec.tv_nsec
+            && opened.attributes.st_ctimespec.tv_sec == after.st_ctimespec.tv_sec
+            && opened.attributes.st_ctimespec.tv_nsec == after.st_ctimespec.tv_nsec
+            && fstatat(directory, media.path, &reachable, AT_SYMLINK_NOFOLLOW) == 0
+            && sameIdentity(after, reachable)
+    }
+
+    private func writeMarker(itemID: UUID, digest: String, media: InventoryEntry, in directory: Int32) throws {
+        let data = try JSONEncoder().encode(Marker(version: 2, itemID: itemID, inventoryDigest: digest, media: media, copiedFilesSynced: true))
         let descriptor = openat(
             directory,
             Self.markerName,
@@ -630,7 +757,7 @@ struct RecordingSessionPublisher: RecordingSessionPublishing, @unchecked Sendabl
                 offset += written
             }
         }
-        guard fsync(descriptor) == 0 else { throw RecordingPublicationError.ioFailure("marker") }
+        try flush(descriptor)
     }
 
     private func destinationName(preferred: String, itemID: UUID, in directory: Int32) throws -> String {
@@ -646,7 +773,8 @@ struct RecordingSessionPublisher: RecordingSessionPublishing, @unchecked Sendabl
         destinationURL: URL,
         itemID: UUID,
         digest: String,
-        recordingName: String
+        recordingName: String,
+        media: InventoryEntry
     ) throws -> RecordingPublicationSuccess? {
         for name in try entryNames(in: directory) where !name.hasPrefix(".") {
             var observation = stat()
@@ -659,14 +787,17 @@ struct RecordingSessionPublisher: RecordingSessionPublishing, @unchecked Sendabl
                 context: .published,
                 body: { folder -> RecordingPublicationSuccess? in
                     guard let marker = readMarker(in: folder),
-                          marker.version == 1,
-                          marker.itemID == itemID,
-                          marker.inventoryDigest == digest else { return nil }
-                    let actualInventory = try inventory(directory: folder, context: .published, excludingMarker: true)
-                    guard aggregateDigest(actualInventory) == digest else { return nil }
+                          (marker.version == 1 || marker.version == 2),
+                          marker.itemID == itemID else { return nil }
+                    guard marker.inventoryDigest == digest,
+                          marker.version == 1 || marker.media == media,
+                          try validateImmutableMedia(media, in: folder) else {
+                        return nil
+                    }
                     guard validateMedia(named: recordingName, in: folder, context: .published) else {
                         throw RecordingPublicationError.invalidMedia
                     }
+                    try confirmDurability(marker: marker, folder: folder, parent: directory)
                     let folderURL = destinationURL.appendingPathComponent(name, isDirectory: true).standardizedFileURL
                     return .init(
                         itemID: itemID,

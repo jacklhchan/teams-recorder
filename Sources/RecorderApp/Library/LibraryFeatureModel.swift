@@ -379,7 +379,8 @@ final class LibraryFeatureModel: ObservableObject {
     func saveTranscript(
         _ text: String,
         for inputSession: RecordingSession,
-        fence: WorkspacePublicationFence
+        fence: WorkspacePublicationFence,
+        review: TranscriptReviewCommit? = nil
     ) async -> LibrarySaveOutcome {
         let session = canonicalized(inputSession)
         guard admits(session: session, fence: fence), isCanonicalMember(session) else {
@@ -393,7 +394,12 @@ final class LibraryFeatureModel: ObservableObject {
             let folder = session.folderURL
             try await Task.detached {
                 try gate.withMutation(for: folder) {
-                    try TranscriptDocumentStore.save(text, in: folder)
+                    if let review {
+                        guard review.revised == text else { throw TranscriptReviewError.stale }
+                        try TranscriptReviewStore.commit(review, in: folder)
+                    } else {
+                        try TranscriptDocumentStore.save(text, in: folder)
+                    }
                 }
             }.value
         } catch {

@@ -15,7 +15,18 @@ enum {
 };
 
 // Shared by the recorder producer and HAL plug-in consumers.
+#if defined(LOCAL_RECORDER_VIRTUAL_MIC_TESTING)
+#include <stdio.h>
+#include <unistd.h>
+static inline const char *VMDriverTestBridgeName(void) {
+    static _Thread_local char name[32];
+    snprintf(name, sizeof(name), "/lmr.driver-test.%u", (unsigned)getpid());
+    return name;
+}
+#define VM_DEFAULT_SHARED_MEMORY_NAME VMDriverTestBridgeName()
+#else
 #define VM_DEFAULT_SHARED_MEMORY_NAME "/lmr.virtual-mic.v1"
+#endif
 
 typedef struct VMProducerHandle VMProducerHandle;
 typedef struct VMConsumerHandle VMConsumerHandle;
@@ -63,6 +74,8 @@ VMStatus VMProducerGetStats(const VMProducerHandle *producer, VMBridgeStats *out
 VMStatus VMConsumerCreate(const char *shmName,
                           uint32_t sampleRate,
                           VMConsumerHandle **outConsumer);
+VMStatus VMConsumerCreateForUser(const char *shmName, uint32_t sampleRate, uint32_t ownerUID, VMConsumerHandle **outConsumer);
+bool VMConsumerNeedsReconnect(const VMConsumerHandle *consumer);
 void VMConsumerDestroy(VMConsumerHandle *consumer);
 VMStatus VMConsumerReadFrames(VMConsumerHandle *consumer,
                               float *outFrames,

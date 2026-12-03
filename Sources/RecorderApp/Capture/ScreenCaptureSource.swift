@@ -688,6 +688,8 @@ final class ScreenCaptureSource: NSObject {
                 self.continuation = continuation
             }
         }
+        let configurationGate = CaptureConfigurationGate()
+        var microphoneConfigurationUncertain = false
         let stream: SCStream
         let output: ScreenCaptureStreamOutput
         let token: CaptureSessionToken
@@ -777,8 +779,9 @@ final class ScreenCaptureSource: NSObject {
         )
     }
 
-    /// Kept disabled until device UAT establishes the ScreenCaptureKit contract.
-    var supportsLiveMicrophoneSwitch: Bool { false }
+    /// Configuration transactions are serialized with screen updates. Physical
+    /// device continuity remains a release UAT requirement for this candidate.
+    var supportsLiveMicrophoneSwitch: Bool { true }
 
     func switchMicrophone(
         to microphoneUID: String?,
@@ -787,7 +790,23 @@ final class ScreenCaptureSource: NSObject {
         guard let session = currentSession() else {
             return .unavailable(requestedUID: microphoneUID, reason: .streamStopped)
         }
-        if session.selectedMicrophoneUID == microphoneUID {
+        do {
+            return try await session.configurationGate.withLock { [self] in
+                guard isSessionActive(session) else {
+                    return .unavailable(requestedUID: microphoneUID, reason: .streamStopped)
+                }
+                return await switchMicrophoneExclusively(to: microphoneUID, lifecycle: token, session: session)
+            }
+        } catch {
+            return .superseded(requestedUID: microphoneUID)
+        }
+    }
+
+    private func switchMicrophoneExclusively(
+        to microphoneUID: String?, lifecycle token: MicrophoneSwitchLifecycleToken,
+        session: ActiveSession
+    ) async -> MicrophoneSwitchOutcome {
+        if !session.microphoneConfigurationUncertain, session.selectedMicrophoneUID == microphoneUID {
             return .unchanged(currentUID: microphoneUID)
         }
         let requestedUID: String?
@@ -850,8 +869,8 @@ final class ScreenCaptureSource: NSObject {
                         await self.timeoutMicrophoneSwitch(session, pending: pending, rollback: oldConfiguration)
                     }
                 } catch {
-                    if self.isSessionActive(session) { try? await session.stream.updateConfiguration(oldConfiguration) }
-                    self.finishMicrophoneSwitch(session, pending: pending, outcome: .failed(requestedUID: microphoneUID, message: "Microphone configuration update failed"))
+                    await self.rollbackMicrophoneSwitch(session, pending: pending, configuration: oldConfiguration,
+                        outcome: .failed(requestedUID: microphoneUID, message: "Microphone configuration update failed"))
                 }
             }
         }
@@ -884,15 +903,46 @@ final class ScreenCaptureSource: NSObject {
     }
 
     private func timeoutMicrophoneSwitch(_ session: ActiveSession, pending: ActiveSession.PendingMicrophoneSwitch, rollback: SCStreamConfiguration) async {
-        guard claimMicrophoneSwitch(session, pending: pending) else {
+        await rollbackMicrophoneSwitch(session, pending: pending, configuration: rollback,
+            outcome: .unavailable(requestedUID: pending.requestedUID, reason: .firstFrameTimeout))
+    }
+
+    private func beginMicrophoneRollback(_ session: ActiveSession, pending: ActiveSession.PendingMicrophoneSwitch) -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard activeSession === session, lifecycle.isActive(session.token),
+              session.pendingMicrophoneSwitch === pending else { return false }
+        // Keep ownership through rollback, but no late frame can commit it.
+        pending.configurationApplied = false
+        return true
+    }
+
+    private func rollbackMicrophoneSwitch(
+        _ session: ActiveSession, pending: ActiveSession.PendingMicrophoneSwitch,
+        configuration: SCStreamConfiguration, outcome: MicrophoneSwitchOutcome
+    ) async {
+        guard beginMicrophoneRollback(session, pending: pending) else {
+            finishMicrophoneSwitch(session, pending: pending,
+                outcome: .unavailable(requestedUID: pending.requestedUID, reason: .streamStopped))
             return
         }
-        let active = isSessionActive(session)
-        if active { try? await session.stream.updateConfiguration(rollback) }
-        pending.continuation.resume(returning: active
-            ? .unavailable(requestedUID: pending.requestedUID, reason: .firstFrameTimeout)
-            : .unavailable(requestedUID: pending.requestedUID, reason: .streamStopped)
-        )
+        do {
+            try await session.stream.updateConfiguration(configuration)
+            finishMicrophoneSwitch(session, pending: pending, outcome: isSessionActive(session)
+                ? outcome : .unavailable(requestedUID: pending.requestedUID, reason: .streamStopped))
+        } catch {
+            markMicrophoneUncertain(session, pending: pending)
+            finishMicrophoneSwitch(session, pending: pending, outcome: isSessionActive(session)
+                ? .configurationUncertain(requestedUID: pending.requestedUID)
+                : .unavailable(requestedUID: pending.requestedUID, reason: .streamStopped))
+        }
+    }
+
+    private func markMicrophoneUncertain(_ session: ActiveSession, pending: ActiveSession.PendingMicrophoneSwitch) {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard activeSession === session, session.pendingMicrophoneSwitch === pending else { return }
+        session.microphoneConfigurationUncertain = true
     }
 
     private func claimMicrophoneSwitch(_ session: ActiveSession, pending: ActiveSession.PendingMicrophoneSwitch) -> Bool {
@@ -1084,10 +1134,18 @@ final class ScreenCaptureSource: NSObject {
         stateLock.unlock()
     }
 
-    private func applyFilterUpdate(
+    private func applyFilterUpdate(_ update: CaptureFilterUpdate, to session: ActiveSession) async throws {
+        let (next, failure) = try await session.configurationGate.withLock { [self] in
+            try await applyOneFilterUpdate(update, to: session)
+        }
+        if let next { try await applyFilterUpdate(next, to: session) }
+        if let failure { throw failure }
+    }
+
+    private func applyOneFilterUpdate(
         _ update: CaptureFilterUpdate,
         to session: ActiveSession
-    ) async throws {
+    ) async throws -> (CaptureFilterUpdate?, CaptureSourceError?) {
         guard beginVideoTransition(session) else {
             throw CaptureSourceError.streamStartCancelled
         }
@@ -1113,14 +1171,13 @@ final class ScreenCaptureSource: NSObject {
             }
             let next = completeFilterUpdate(session, update: update, result: .success(()))
             startScreenTargetLiveness(for: session)
-            if let next { try await applyFilterUpdate(next, to: session) }
+            return (next, nil)
         } catch {
             let sourceError = error as? CaptureSourceError ?? .streamFailure
             let restored = await restoreCommittedFilter(for: session)
             let next = completeFilterUpdate(session, update: update, result: .failure(sourceError))
             session.output.enqueue(event: .screenCaptureFailed)
-            if let next { try await applyFilterUpdate(next, to: session) }
-            throw restored ? sourceError : .streamFailure
+            return (next, restored ? sourceError : .streamFailure)
         }
     }
 
@@ -2049,6 +2106,7 @@ final class ScreenCaptureSource: NSObject {
         }
         session.pendingMicrophoneSwitch = nil
         session.selectedMicrophoneUID = pending.requestedUID
+        session.microphoneConfigurationUncertain = false
         pending.timeoutTask?.cancel()
         stateLock.unlock()
         pending.continuation.resume(returning: .switched(

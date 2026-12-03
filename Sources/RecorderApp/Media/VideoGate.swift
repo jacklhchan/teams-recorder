@@ -116,14 +116,17 @@ struct VideoGate {
               !closingBlackPending else {
             return []
         }
-        guard let lastAppendedFrame, frame >= lastAppendedFrame else { return [] }
+        guard let lastAppendedFrame else { return [] }
         let (earliestBlackFrame, overflow) = lastAppendedFrame.addingReportingOverflow(
             Self.encodedVideoTickFrames
         )
         guard !overflow else { return [] }
         closingBlackPending = true
-        pendingIntervalEndFrame = frame
-        return [.appendClosingBlack(time(for: max(frame, earliestBlackFrame)))]
+        let blackFrame = max(frame, earliestBlackFrame)
+        // If video was already ahead when the screen closed, that last real
+        // image is visible until the next representable encoded frame.
+        pendingIntervalEndFrame = frame < lastAppendedFrame ? blackFrame : frame
+        return [.appendClosingBlack(time(for: blackFrame))]
     }
 
     private mutating func closeInterval(startFrame: Int64, endFrame: Int64) {

@@ -1,0 +1,206 @@
+import CryptoKit
+import Darwin
+import XCTest
+@testable import RecorderApp
+
+final class DotTranscriptSharingTests: XCTestCase {
+    func testManualMessagePreservesFullUnicodeTextTaskAndMeetingDetails() throws {
+        let text = String(repeating: "完整內容🙂\n", count: 20_000) + "END OF FULL TRANSCRIPT\n"
+        let value = try request(transcript: text, instructions: "List decisions\nKeep exact deadlines")
+        XCTAssertTrue(value.manualMessage.contains("Meeting: \(value.meetingTitle)"))
+        XCTAssertTrue(value.manualMessage.contains("Meeting date/time: \(value.meetingStartedAt)"))
+        XCTAssertTrue(value.manualMessage.contains("Time zone: Asia/Hong_Kong"))
+        XCTAssertTrue(value.manualMessage.contains("List decisions\nKeep exact deadlines"))
+        XCTAssertTrue(value.manualMessage.hasSuffix(text))
+    }
+
+    @MainActor
+    func testManualSendCopiesThenOpensDotWithoutCreatingOutboxRequest() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let policy = PrivacyModePolicy(defaults: UserDefaults(suiteName: UUID().uuidString)!)
+        var copied: String?, opened: URL?, order: [String] = []
+        let feature = DotSharingFeatureModel(store: .init(root: root), privacyPolicy: policy,
+            manualSharingClient: .init(copyText: { copied = $0; order.append("copy"); return true },
+                                       openURL: { opened = $0; order.append("open"); return true }))
+        let value = try request(transcript: "Full unsaved text🙂\n", instructions: "Find decisions\nInclude dates")
+        let outcome = feature.prepareManualSend(value)
+        XCTAssertTrue(outcome.accepted)
+        XCTAssertEqual(copied, value.manualMessage)
+        XCTAssertEqual(opened?.absoluteString, "https://chatgpt.com/dots/home")
+        XCTAssertEqual(order, ["copy", "open"])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.path))
+    }
+
+    @MainActor
+    func testPrivacyModeAndClipboardFailureBlockManualHandoff() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let policy = PrivacyModePolicy(defaults: UserDefaults(suiteName: UUID().uuidString)!)
+        var copies = 0, opens = 0
+        let feature = DotSharingFeatureModel(store: .init(root: root), privacyPolicy: policy,
+            manualSharingClient: .init(copyText: { _ in copies += 1; return false },
+                                       openURL: { _ in opens += 1; return true }))
+        policy.setEnabled(true)
+        XCTAssertFalse(feature.prepareManualSend(try request()).accepted)
+        XCTAssertEqual(copies, 0)
+        policy.setEnabled(false)
+        XCTAssertFalse(feature.prepareManualSend(try request()).accepted)
+        XCTAssertEqual(copies, 1)
+        XCTAssertEqual(opens, 0)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.path))
+    }
+
+    func testOriginalRecordingNameProvidesMeetingTimeInsteadOfCopiedFolderDate() throws {
+        let session = session(named: "meeting-2026-10-06-090032-E5E0E53E-0FB4-41BC-90B0-C3754F563D8C")
+        let start = try XCTUnwrap(DotShareDraft.recordingStart(for: session, timeZoneID: "Asia/Hong_Kong"))
+        let request = try DotShareRequest.make(title: "Morning meeting", meetingStart: start,
+            timeZoneID: "Asia/Hong_Kong", instructions: "List decisions", transcript: "Full transcript")
+        XCTAssertEqual(request.meetingStartedAt, "2026-10-06T09:00:32+08:00")
+        XCTAssertNotEqual(start, session.createdAt)
+    }
+
+    func testImportedRecordingDoesNotInventMeetingTimeFromImportDate() {
+        let imported = session(named: "manual-2026-10-12-101500-ABC", source: .imported)
+        XCTAssertNil(DotShareDraft.recordingStart(for: imported, timeZoneID: "Asia/Hong_Kong"))
+    }
+
+    func testSnapshotPreservesEntireUnicodeTranscriptAndUserInstructions() throws {
+        let transcript = String(repeating: "[00:01:02] 開會內容🙂\n", count: 20_000)
+        let request = try request(transcript: transcript, instructions: "Focus on ExampleCo\nInclude unresolved items")
+        XCTAssertEqual(request.transcript, transcript)
+        XCTAssertEqual(request.instructions, "Focus on ExampleCo\nInclude unresolved items")
+        XCTAssertEqual(request.transcriptByteCount, transcript.utf8.count)
+        XCTAssertEqual(request.transcriptSHA256,
+            SHA256.hash(data: Data(transcript.utf8)).map { String(format: "%02x", $0) }.joined())
+        let data = try JSONEncoder().encode(request)
+        let wire = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertEqual(wire["meeting_time_zone"] as? String, "Asia/Hong_Kong")
+        XCTAssertEqual(wire["meeting_started_at"] as? String, request.meetingStartedAt)
+        XCTAssertEqual(wire["transcript"] as? String, transcript)
+        XCTAssertNil(wire["recording_url"])
+        XCTAssertNil(wire["folder_url"])
+    }
+
+    func testSameConfirmedContentHasStableIDButChangedTaskHasNewID() throws {
+        XCTAssertEqual(try request().id, try request().id)
+        XCTAssertNotEqual(try request().id, try request(instructions: "Extract deadlines").id)
+        XCTAssertNotEqual(try request().id, try request(transcript: "Edited").id)
+    }
+
+    func testInvalidTimeZoneAndEmptyTranscriptAreRejected() {
+        XCTAssertThrowsError(try DotShareRequest.make(title: "Meeting", meetingStart: Date(),
+            timeZoneID: "Unknown/Place", instructions: "", transcript: "Text"))
+        XCTAssertThrowsError(try request(transcript: " \n"))
+    }
+
+    func testOutboxSurvivesRestartDeduplicatesAndUsesOwnerOnlyFiles() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = DotShareOutbox(root: root)
+        try store.setSharingAllowed(true)
+        let original = try request()
+        let first = try store.enqueue(original)
+        XCTAssertEqual(first.state, .waitingForConnection)
+        XCTAssertEqual(try DotShareOutbox(root: root).enqueue(original).id, first.id)
+        XCTAssertEqual(try store.receipts().count, 1)
+        XCTAssertEqual(try store.readRequest(id: original.id), original)
+        let path = root.appendingPathComponent("requests/\(original.id).json")
+        let attributes = try FileManager.default.attributesOfItem(atPath: path.path)
+        XCTAssertEqual((attributes[.posixPermissions] as? NSNumber)?.intValue, 0o600)
+        XCTAssertEqual(try store.receipts().first?.meetingStartedAt, original.meetingStartedAt)
+    }
+
+    func testUnsafeOutboxSymlinkIsRejectedWithoutWritingTarget() throws {
+        let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: base) }
+        let target = base.appendingPathComponent("target")
+        let link = base.appendingPathComponent("link")
+        try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: target)
+        XCTAssertThrowsError(try DotShareOutbox(root: link).enqueue(request()))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: target.path), [])
+    }
+
+    func testSwiftConfirmedSnapshotIsReadableThroughActualPythonMCPStdio() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = DotShareOutbox(root: root)
+        try store.setSharingAllowed(true)
+        let original = try request(transcript: "Complete transcript🙂\n第二行\n", instructions: "List decisions\nInclude dates")
+        _ = try store.enqueue(original)
+        let script = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("scripts/your_dot_bridge.py")
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        process.arguments = [script.path, "--outbox", root.path]
+        let input = Pipe(), output = Pipe(), errors = Pipe()
+        process.standardInput = input; process.standardOutput = output; process.standardError = errors
+        try process.run()
+        let rpc: [String: Any] = ["jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": ["name": "recorder_get_shared_transcript", "arguments": ["request_id": original.id]]]
+        var line = try JSONSerialization.data(withJSONObject: rpc)
+        line.append(10)
+        try input.fileHandleForWriting.write(contentsOf: line)
+        try input.fileHandleForWriting.close()
+        let response = output.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        XCTAssertEqual(process.terminationStatus, 0, String(data: errors.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? "")
+        let envelope = try XCTUnwrap(JSONSerialization.jsonObject(with: response) as? [String: Any])
+        let result = try XCTUnwrap(envelope["result"] as? [String: Any])
+        let payload = try XCTUnwrap(result["structuredContent"] as? [String: Any])
+        XCTAssertEqual(payload["transcript"] as? String, original.transcript)
+        XCTAssertEqual(payload["instructions"] as? String, original.instructions)
+        XCTAssertEqual(payload["meeting_started_at"] as? String, original.meetingStartedAt)
+        XCTAssertEqual(payload["meeting_time_zone"] as? String, "Asia/Hong_Kong")
+        XCTAssertEqual(payload["transcript_sha256"] as? String, original.transcriptSHA256)
+        XCTAssertTrue(payload["next_offset"] is NSNull)
+    }
+
+    @MainActor
+    func testAppModelPrivacyToggleImmediatelyPausesBridgePolicy() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let defaults = UserDefaults(suiteName: UUID().uuidString)!
+        let model = AppModel(defaults: defaults,
+            appPaths: AppPaths(homeDirectory: root, applicationSupportRoot: root),
+            performStartupWork: false)
+        let outcome = await model.dotSharingFeature.submit(try request())
+        XCTAssertTrue(outcome.accepted)
+        model.setPrivacyModeEnabled(true)
+        XCTAssertFalse(try model.dotSharingFeature.store.sharingAllowed())
+        model.setPrivacyModeEnabled(false)
+        XCTAssertTrue(try model.dotSharingFeature.store.sharingAllowed())
+    }
+
+    @MainActor
+    func testPrivacyModeBlocksEnqueueAndPausesAlreadyConfirmedRequests() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let defaults = UserDefaults(suiteName: UUID().uuidString)!
+        let policy = PrivacyModePolicy(defaults: defaults)
+        let feature = DotSharingFeatureModel(store: .init(root: root), privacyPolicy: policy)
+        policy.setEnabled(true)
+        let blocked = await feature.submit(try request())
+        XCTAssertFalse(blocked.accepted)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.path))
+        policy.setEnabled(false)
+        let accepted = await feature.submit(try request())
+        XCTAssertTrue(accepted.accepted)
+        policy.setEnabled(true)
+        feature.synchronizePrivacyMode()
+        XCTAssertFalse(try DotShareOutbox(root: root).sharingAllowed())
+        XCTAssertEqual(try DotShareOutbox(root: root).receipts().count, 1)
+    }
+
+    private func request(transcript: String = "Full transcript", instructions: String = "List decisions") throws -> DotShareRequest {
+        try .make(title: "Morning meeting", meetingStart: Date(timeIntervalSince1970: 1_791_230_432),
+            timeZoneID: "Asia/Hong_Kong", instructions: instructions, transcript: transcript)
+    }
+
+    private func session(named name: String, source: RecordingSource = .manual) -> RecordingSession {
+        let folder = URL(fileURLWithPath: "/tmp/\(name)")
+        return .init(id: folder, folderURL: folder, recordingURL: folder.appendingPathComponent("recording.mp4"),
+            createdAt: Date(), duration: 60, fileSize: 100, metadata: .init(source: source))
+    }
+}

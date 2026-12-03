@@ -58,13 +58,13 @@ struct TeamsMeetingWindowResolver {
     static let minimumHeight: CGFloat = 360
     static let minimumArea: CGFloat = 230_400
     static let ambiguityAreaRatio: CGFloat = 0.9
-    static let nonMeetingTitleSegments: Set<String> = [
+    private static let meetingJoinTitleSegment = "meeting join"
+    private static let nonMeetingTitleSegments: Set<String> = [
         "activity",
         "calendar",
         "calls",
         "chat",
         "copilot",
-        "meeting join",
         "microsoft teams helper",
         "notification",
         "onedrive",
@@ -88,9 +88,14 @@ struct TeamsMeetingWindowResolver {
     private var meetingWasActive = false
     private var meetingGeneration = 0
 
-    static func rejectionReasons(for window: TeamsWindowSnapshot) -> Set<TeamsWindowRejectionReason> {
+    static func rejectionReasons(
+        for window: TeamsWindowSnapshot,
+        allowingMeetingJoin: Bool = false
+    ) -> Set<TeamsWindowRejectionReason> {
         var reasons: Set<TeamsWindowRejectionReason> = []
-        if nonMeetingTitleSegments.contains(firstTitleSegment(window.title)) {
+        let titleSegment = firstTitleSegment(window.title)
+        if nonMeetingTitleSegments.contains(titleSegment) ||
+            (titleSegment == meetingJoinTitleSegment && !allowingMeetingJoin) {
             reasons.insert(.utilityTitle)
         }
         if window.layer != 0 {
@@ -106,6 +111,10 @@ struct TeamsMeetingWindowResolver {
             reasons.insert(.insufficientArea)
         }
         return reasons
+    }
+
+    static func isMeetingJoinTitle(_ title: String) -> Bool {
+        firstTitleSegment(title) == meetingJoinTitleSegment
     }
 
     private static func firstTitleSegment(_ title: String) -> String {
@@ -248,7 +257,7 @@ struct TeamsMeetingWindowResolver {
         guard let descriptor = descriptors[identity],
               let snapshot = windows.first(where: { $0.identity == identity }),
               snapshot.isOnScreen,
-              Self.rejectionReasons(for: snapshot).isEmpty,
+              Self.rejectionReasons(for: snapshot, allowingMeetingJoin: manual).isEmpty,
               let tracked = trackedWindows[identity] else {
             return .waiting
         }

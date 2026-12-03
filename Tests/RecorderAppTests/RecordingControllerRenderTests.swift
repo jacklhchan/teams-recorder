@@ -5,6 +5,28 @@ import XCTest
 
 @MainActor
 final class RecordingControllerRenderTests: XCTestCase {
+    func testFloatingPanelShowsThumbnailBelowScreenToggleWithoutClipping() throws {
+        let image = NSImage(size: NSSize(width: 240, height: 135), flipped: false) { rect in
+            NSColor.systemBlue.setFill()
+            rect.fill()
+            return true
+        }.cgImage(forProposedRect: nil, context: nil, hints: nil)
+        let presentation = RecordingControllerPresentation.make(
+            snapshot: .init(isRecording: true, isFinalizing: false, startedAt: Date(),
+                            showsTeamsScreenControl: true, screenRequested: true,
+                            screenStatusText: TeamsScreenStatusText.capturing, screenToggleDisabled: false), now: Date())
+        let host = PanelRenderHost(rootView: RecordingControllerPanelContent(
+            presentation: presentation, stop: {}, toggleMicrophoneMute: {}, setScreenRequested: { _ in },
+            systemLevel: .init(), microphoneLevel: .init(), isSystemConnected: true,
+            isMicrophoneConnected: true, isMicrophoneMuted: false, isLocalMicrophoneMuted: false,
+            panelState: .expanded, screenThumbnail: try XCTUnwrap(image)), size: .init(width: 390, height: 350))
+        defer { host.close() }
+        XCTAssertTrue(host.contains("recording-controller-screen-thumbnail.marker"))
+        XCTAssertTrue(host.boundsContain("recording-controller-screen-thumbnail"))
+        XCTAssertTrue(host.boundsContain(RecordingControllerAccessibility.screenToggleID))
+        XCTAssertTrue(host.boundsContain(RecordingControllerAccessibility.stopID))
+    }
+
     func testExpandedPanelKeepsRecordingIndicatorAndUsesCollapseEye() throws {
         let host = PanelRenderHost(
             rootView: RecordingControllerPanelFixture(state: .expanded),
@@ -76,11 +98,11 @@ final class RecordingControllerRenderTests: XCTestCase {
                 isLocalMicrophoneMuted: false,
                 panelState: .expanded
             ),
-            size: .init(width: 390, height: 180)
+            size: .init(width: 390, height: 350)
         )
         defer { host.close() }
 
-        XCTAssertEqual(host.frame.size, .init(width: 390, height: 180))
+        XCTAssertEqual(host.frame.size, .init(width: 390, height: 350))
         XCTAssertTrue(host.contains(RecordingControllerAccessibility.systemWaveformID))
         XCTAssertTrue(host.contains(RecordingControllerAccessibility.microphoneWaveformID))
         XCTAssertTrue(host.boundsContain(RecordingControllerAccessibility.systemWaveformID))

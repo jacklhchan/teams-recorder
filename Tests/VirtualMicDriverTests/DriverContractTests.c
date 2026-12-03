@@ -17,6 +17,14 @@ void *LocalRecorderVirtualMic_Create(
 static int gFailures = 0;
 static AudioServerPlugInDriverRef gDriver = NULL;
 
+void LocalRecorderVirtualMic_TestSetConsoleUser(uid_t uid);
+
+static OSStatus startRegisteredClient(AudioObjectID device, UInt32 clientID) {
+    AudioServerPlugInClientInfo info = {.mClientID = clientID, .mProcessID = getpid()};
+    OSStatus status = (*gDriver)->AddDeviceClient(gDriver, device, &info);
+    return status ? status : (*gDriver)->StartIO(gDriver, device, clientID);
+}
+
 #define REQUIRE(condition)                                                       \
     do {                                                                         \
         if (!(condition)) {                                                      \
@@ -318,7 +326,7 @@ static void testFactoryAndIdentity(void) {
     requireStringProperty(
         deviceID,
         kAudioDevicePropertyModelUID,
-        "local.meeting.recorder.virtual-mic.model.v1"
+        "local.meeting.recorder.virtual-mic.model.v2"
     );
 
     UInt32 transport = 0;
@@ -479,7 +487,7 @@ static void testReadInputProducesFreshSilence(void) {
     ) == noErr);
     REQUIRE(!willDo);
 
-    REQUIRE((*gDriver)->StartIO(gDriver, deviceID, 1) == noErr);
+    REQUIRE(startRegisteredClient(deviceID, 1) == noErr);
 
     Float32 frames[128];
     for (size_t index = 0; index < 128; ++index) {
@@ -547,8 +555,8 @@ static void testEachHALClientReadsTheSamePublishedMicrophoneFrames(void) {
 
     AudioObjectID deviceID = publishedDevice();
     AudioObjectID streamID = publishedInputStream(deviceID);
-    REQUIRE((*gDriver)->StartIO(gDriver, deviceID, 101) == noErr);
-    REQUIRE((*gDriver)->StartIO(gDriver, deviceID, 202) == noErr);
+    REQUIRE(startRegisteredClient(deviceID, 101) == noErr);
+    REQUIRE(startRegisteredClient(deviceID, 202) == noErr);
 
     const Float32 speech[] = {0.125F, -0.25F, 0.5F, -0.75F};
     UInt32 framesWritten = 0;
@@ -637,6 +645,14 @@ static void testEachHALClientReadsTheSamePublishedMicrophoneFrames(void) {
     ) == noErr);
     REQUIRE(memcmp(unmutedFrames, freshSpeech, sizeof(freshSpeech)) == 0);
 
+    LocalRecorderVirtualMic_TestSetConsoleUser(geteuid()+1);
+    REQUIRE(VMProducerWriteFrames(producer, freshSpeech, 4, VM_SAMPLE_RATE, &framesWritten) == VM_STATUS_OK);
+    Float32 switched[4] = {7, 7, 7, 7};
+    const Float32 silence[4] = {0};
+    REQUIRE((*gDriver)->DoIOOperation(gDriver, deviceID, streamID, 101, kAudioServerPlugInIOOperationReadInput,
+                                      4, &cycleInfo, switched, NULL) == noErr);
+    REQUIRE(memcmp(switched, silence, sizeof(silence)) == 0);
+    LocalRecorderVirtualMic_TestSetConsoleUser(geteuid());
     REQUIRE((*gDriver)->StopIO(gDriver, deviceID, 202) == noErr);
     REQUIRE((*gDriver)->StopIO(gDriver, deviceID, 101) == noErr);
     VMProducerDestroy(producer);
@@ -649,7 +665,7 @@ static void testActiveClientAttachesWhenProducerStartsLater(void) {
     AudioObjectID deviceID = publishedDevice();
     AudioObjectID streamID = publishedInputStream(deviceID);
     AudioServerPlugInIOCycleInfo cycleInfo = {0};
-    REQUIRE((*gDriver)->StartIO(gDriver, deviceID, 303) == noErr);
+    REQUIRE(startRegisteredClient(deviceID, 303) == noErr);
 
     Float32 initialFrames[4] = {9, 9, 9, 9};
     REQUIRE((*gDriver)->DoIOOperation(
@@ -803,7 +819,7 @@ static void testClockCatchesUpWithoutResetForExtraClient(void) {
     ) == noErr);
     REQUIRE(period > 0);
 
-    REQUIRE((*gDriver)->StartIO(gDriver, deviceID, 10) == noErr);
+    REQUIRE(startRegisteredClient(deviceID, 10) == noErr);
     Float64 firstSampleTime = 0;
     UInt64 firstHostTime = 0;
     UInt64 seed = 0;
@@ -830,7 +846,7 @@ static void testClockCatchesUpWithoutResetForExtraClient(void) {
     REQUIRE(caughtUpSampleTime >= firstSampleTime + (2.0 * period));
     REQUIRE(caughtUpHostTime > firstHostTime);
 
-    REQUIRE((*gDriver)->StartIO(gDriver, deviceID, 11) == noErr);
+    REQUIRE(startRegisteredClient(deviceID, 11) == noErr);
     Float64 extraClientSampleTime = 0;
     UInt64 extraClientHostTime = 0;
     REQUIRE((*gDriver)->GetZeroTimeStamp(

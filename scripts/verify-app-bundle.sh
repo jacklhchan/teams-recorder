@@ -15,8 +15,8 @@ CODESIGN_BIN="${CODESIGN_BIN:-codesign}"
 FILE_BIN="${FILE_BIN:-file}"
 VTOOL_BIN="${VTOOL_BIN:-/usr/bin/xcrun}"
 
-[[ "$SIGN_MODE" == "ad-hoc" || "$SIGN_MODE" == "none" ]] || {
-  echo "Sign mode must be ad-hoc or none." >&2
+[[ "$SIGN_MODE" == "development" || "$SIGN_MODE" == "ad-hoc" || "$SIGN_MODE" == "none" ]] || {
+  echo "Unknown signing mode." >&2
   exit 64
 }
 [[ -d "$APP" && ! -L "$APP" ]] || {
@@ -39,6 +39,10 @@ HELPER_BUILD_INFO="$("$VTOOL_BIN" vtool -show-build "$HELPER")"
 printf '%s\n' "$HELPER_BUILD_INFO" | grep -Eq '^[[:space:]]*platform MACOS$'
 printf '%s\n' "$HELPER_BUILD_INFO" | grep -Eq '^[[:space:]]*minos 26\.0$'
 test -f "$APP/Contents/Resources/AppIcon.icns"
+test ! -e "$APP/Contents/Resources/live_captions.py"
+test ! -e "$APP/Contents/Resources/google_live_captions.py"
+test -f "$APP/Contents/Resources/qwen_live_captions.py"
+test -f "$APP/Contents/Resources/dialogue_captions.py"
 test ! -e "$APP/Contents/Resources/transcribe-openai-compatible.sh"
 test ! -e "$APP/Contents/Resources/transcribe-qwen-asr.sh"
 test ! -e "$APP/Contents/Resources/openai_asr_longform.py"
@@ -87,6 +91,10 @@ FORBIDDEN_BUNDLE_CONTENT="$(
       -iname 'transcribe-qwen-asr.sh' -o \
       -iname 'openai_asr_longform.py' \
     \) \
+    ! -path "$APP/Contents/Resources/qwen_live_captions.py" \
+    ! -path "$APP/Contents/Resources/dialogue_captions.py" \
+    ! -path "$APP/Contents/Resources/your_dot_bridge.py" \
+    ! -path "$APP/Contents/Resources/qwen_forced_aligner.py" \
     -print -quit
 )"
 if [[ -n "$FORBIDDEN_BUNDLE_CONTENT" ]]; then
@@ -94,17 +102,32 @@ if [[ -n "$FORBIDDEN_BUNDLE_CONTENT" ]]; then
   exit 70
 fi
 
-if [[ "$SIGN_MODE" == "ad-hoc" ]]; then
+test -f "$APP/Contents/Resources/qwen_forced_aligner.py"
+test ! -L "$APP/Contents/Resources/qwen_forced_aligner.py"
+
+# The optional Your dot connector runs separately through Secure MCP Tunnel.
+if [[ -e "$APP/Contents/Resources/your_dot_bridge.py" ]]; then
+  test -f "$APP/Contents/Resources/your_dot_bridge.py"
+  test ! -L "$APP/Contents/Resources/your_dot_bridge.py"
+  test -f "$APP/Contents/Resources/your-dot-setup.md"
+fi
+
+if [[ "$SIGN_MODE" != "none" ]]; then
   "$CODESIGN_BIN" --verify --deep --strict "$APP" >&2
   SIGNING_METADATA="$("$CODESIGN_BIN" -d --verbose=4 "$APP" 2>&1 | tr -d '\r')"
-  if ! printf '%s\n' "$SIGNING_METADATA" | grep -Eq '^[[:space:]]*Signature=adhoc[[:space:]]*$'; then
-    echo "Expected an ad-hoc app signature." >&2
-    exit 70
-  fi
-  TEAM_IDENTIFIER_LINES="$(printf '%s\n' "$SIGNING_METADATA" | grep -E '^[[:space:]]*TeamIdentifier=' || true)"
-  if [[ -n "$TEAM_IDENTIFIER_LINES" ]] && printf '%s\n' "$TEAM_IDENTIFIER_LINES" | grep -Evq '^[[:space:]]*TeamIdentifier=not set[[:space:]]*$'; then
-    echo "Ad-hoc app signature must not carry a team identifier." >&2
-    exit 70
+  if [[ "$SIGN_MODE" == "development" ]]; then
+    [[ "$SIGNING_METADATA" == *"Authority=Apple Development:"* ]] || exit 70
+    "$CODESIGN_BIN" --verify --strict -R="identifier \"$EXPECTED_ID\" and anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.2] exists" "$APP"
+  else
+    if ! printf '%s\n' "$SIGNING_METADATA" | grep -Eq '^[[:space:]]*Signature=adhoc[[:space:]]*$'; then
+      echo "Expected an ad-hoc app signature." >&2
+      exit 70
+    fi
+    TEAM_IDENTIFIER_LINES="$(printf '%s\n' "$SIGNING_METADATA" | grep -E '^[[:space:]]*TeamIdentifier=' || true)"
+    if [[ -n "$TEAM_IDENTIFIER_LINES" ]] && printf '%s\n' "$TEAM_IDENTIFIER_LINES" | grep -Evq '^[[:space:]]*TeamIdentifier=not set[[:space:]]*$'; then
+      echo "Ad-hoc app signature must not carry a team identifier." >&2
+      exit 70
+    fi
   fi
   ENTITLEMENT_DUMP="$(mktemp "${TMPDIR:-/tmp}/lmr-entitlements.XXXXXX")"
   trap 'rm -f "$ENTITLEMENT_DUMP"' EXIT

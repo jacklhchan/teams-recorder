@@ -30,6 +30,8 @@ struct TranscriptDetailView: View {
         String,
         String
     ) async -> MeetingIntelligenceEditSaveOutcome
+    var dotSharingFeature: DotSharingFeatureModel? = nil
+    var dotSharingAdmission: () -> Bool = { true }
 
     var body: some View {
         let palette = TranscriptDetailPalette(colorScheme: colorScheme)
@@ -75,7 +77,9 @@ struct TranscriptDetailView: View {
             meetingIntelligencePresentation: { _ in effectivePresentation },
             meetingIntelligenceObservedSnapshot: meetingIntelligenceObservedSnapshot,
             meetingIntelligenceActions: { _ in actions },
-            palette: palette
+            palette: palette,
+            dotSharingFeature: dotSharingFeature,
+            dotSharingAdmission: dotSharingAdmission
         )
         .id(openedSession.id)
         .background(palette.canvas)
@@ -215,7 +219,15 @@ struct TranscriptEditorView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var text = ""
     @State private var hasLoadedDraft = false
+    @State private var qualityReport: TranscriptQualityReport?
+    @State private var qualityBaseline = ""
+    @State private var qualityMatchesBaseline = false
     @StateObject private var saveState = LibraryEditorSaveState()
+    @State private var dotShareDraft: DotShareDraft?
+    @State private var reviewPresented = false
+    @Environment(\.transcriptReviewActions) private var reviewActions
+    private let dotSharingFeature: DotSharingFeatureModel?
+    private let dotSharingAdmission: () -> Bool
 
     init(
         session: RecordingSession,
@@ -231,7 +243,9 @@ struct TranscriptEditorView: View {
         meetingIntelligencePresentation: MeetingIntelligencePresentation = .empty,
         meetingIntelligenceObservedSnapshot: RecorderObservedSnapshot? = nil,
         meetingIntelligenceActions: MeetingIntelligenceActions = .init(),
-        palette: TranscriptDetailPalette = .light
+        palette: TranscriptDetailPalette = .light,
+        dotSharingFeature: DotSharingFeatureModel? = nil,
+        dotSharingAdmission: @escaping () -> Bool = { true }
     ) {
         self.session = session
         self.resolvedSession = resolvedSession
@@ -250,6 +264,8 @@ struct TranscriptEditorView: View {
         meetingIntelligenceObservedSnapshotForSession = { _ in meetingIntelligenceObservedSnapshot }
         meetingIntelligenceActionsForSession = { _ in meetingIntelligenceActions }
         self.palette = palette
+        self.dotSharingFeature = dotSharingFeature
+        self.dotSharingAdmission = dotSharingAdmission
     }
 
     init(
@@ -266,7 +282,9 @@ struct TranscriptEditorView: View {
         meetingIntelligencePresentation: @escaping (RecordingSession) -> MeetingIntelligencePresentation,
         meetingIntelligenceObservedSnapshot: @escaping (RecordingSession) -> RecorderObservedSnapshot? = { _ in nil },
         meetingIntelligenceActions: @escaping (RecordingSession) -> MeetingIntelligenceActions,
-        palette: TranscriptDetailPalette = .light
+        palette: TranscriptDetailPalette = .light,
+        dotSharingFeature: DotSharingFeatureModel? = nil,
+        dotSharingAdmission: @escaping () -> Bool = { true }
     ) {
         self.session = session
         self.resolvedSession = resolvedSession
@@ -282,6 +300,8 @@ struct TranscriptEditorView: View {
         meetingIntelligenceObservedSnapshotForSession = meetingIntelligenceObservedSnapshot
         meetingIntelligenceActionsForSession = meetingIntelligenceActions
         self.palette = palette
+        self.dotSharingFeature = dotSharingFeature
+        self.dotSharingAdmission = dotSharingAdmission
     }
 
     var body: some View {
@@ -291,6 +311,12 @@ struct TranscriptEditorView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
                     playbackControls
+                    if let qualityReport {
+                        TranscriptQualitySection(
+                            report: qualityReport,
+                            isCurrent: qualityMatchesBaseline && text == qualityBaseline
+                        )
+                    }
                     MeetingIntelligenceSectionView(
                         presentation: meetingIntelligencePresentationForSession(displayedSession),
                         observedSnapshot: meetingIntelligenceObservedSnapshotForSession(displayedSession),
@@ -329,7 +355,28 @@ struct TranscriptEditorView: View {
             )
             hasLoadedDraft = true
         }
+        .task(id: session.folderURL) {
+            let folder = session.folderURL
+            let baseline = text
+            let report = await Task.detached(priority: .utility) {
+                TranscriptQualityReport.load(from: folder)
+            }.value
+            guard !Task.isCancelled else { return }
+            qualityBaseline = baseline
+            qualityMatchesBaseline = report?.matches(baseline) ?? false
+            qualityReport = report
+        }
         .onDisappear { saveState.invalidate() }
+        .sheet(isPresented: $reviewPresented) {
+            if let reviewActions {
+                TranscriptReviewSheet(session: displayedSession, editorText: $text, actions: reviewActions)
+            }
+        }
+        .sheet(item: $dotShareDraft) { draft in
+            if let dotSharingFeature {
+                DotShareSheet(feature: dotSharingFeature, draft: draft, canSend: dotSharingAdmission)
+            }
+        }
     }
 
     private var header: some View {
@@ -370,6 +417,15 @@ struct TranscriptEditorView: View {
                 .buttonStyle(.borderless)
                 .help("Edit recording details")
             Button("Open Folder", action: openFolder).buttonStyle(.bordered)
+            Button("Send to Your dot", systemImage: "paperplane") {
+                dotShareDraft = .init(session: displayedSession, transcript: text)
+            }
+            .buttonStyle(.bordered)
+            .disabled(isSaving || dotSharingFeature == nil || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            .accessibilityIdentifier("recorder.transcript.send-to-dot")
+            .accessibilityLabel("Send to Your dot")
+            .background(RecorderDestinationAccessibilityMarker(
+                identifier: "recorder.transcript.send-to-dot.marker", label: "Send to Your dot"))
             Button(action: copy) { Image(systemName: "doc.on.doc") }
                 .buttonStyle(.bordered)
                 .help("Copy transcript")
@@ -389,6 +445,10 @@ struct TranscriptEditorView: View {
             Text("Recording playback")
                 .font(.callout.weight(.medium))
             Spacer()
+            Button("AI 校對", systemImage: "text.magnifyingglass") { reviewPresented = true }
+                .buttonStyle(.bordered)
+                .disabled(isSaving || reviewActions == nil || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .accessibilityIdentifier("recorder.transcript.review.open")
             Button("Play in separate window", action: play)
                 .buttonStyle(.bordered)
         }

@@ -86,7 +86,7 @@ final class VirtualMicStatusTests: XCTestCase {
             ),
             .init(
                 title: "Restart required",
-                detail: "Virtual microphone installed",
+                detail: "Restart your Mac to load the updated virtual mic driver",
                 tone: .warning
             )
         )
@@ -103,50 +103,49 @@ final class VirtualMicStatusTests: XCTestCase {
         )
     }
 
-    func testStateRequiresBothBundleAndCoreAudioEnumeration() {
-        XCTAssertEqual(
-            VirtualMicInstallation.state(
-                bundleExists: false,
-                enumeratedDeviceUIDs: []
-            ),
-            .absent
+    func testUpgradePresentationTakesPrecedenceOverPublisherReady() {
+        let presentation = VirtualMicStatusPresentation.make(
+            installation: .upgradeRequired, publisher: .ready, inputMuteControlAvailable: true
         )
-        XCTAssertEqual(
-            VirtualMicInstallation.state(
-                bundleExists: true,
-                enumeratedDeviceUIDs: []
-            ),
-            .installedNeedsReboot
-        )
-        XCTAssertEqual(
-            VirtualMicInstallation.state(
-                bundleExists: true,
-                enumeratedDeviceUIDs: [VirtualMicInstallation.deviceUID]
-            ),
-            .ready
-        )
-        XCTAssertEqual(
-            VirtualMicInstallation.state(
-                bundleExists: false,
-                enumeratedDeviceUIDs: [VirtualMicInstallation.deviceUID]
-            ),
-            .removalNeedsReboot
-        )
+        XCTAssertEqual(presentation.title, "Driver update required")
+        XCTAssertEqual(presentation.tone, .warning)
     }
 
-    func testCurrentStateUsesInjectedFilesystemAndDeviceProviders() {
-        var observedPath: String?
-        let state = VirtualMicInstallation.currentState(
-            fileExists: { path in
-                observedPath = path
-                return true
-            },
-            inputDeviceUIDs: {
-                ["other.device", VirtualMicInstallation.deviceUID]
-            }
-        )
+    func testInstalledAndLoadedVersionAreVerifiedIndependently() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let driver = root.appendingPathComponent("LocalRecorderVirtualMic.driver")
+        let contents = driver.appendingPathComponent("Contents")
+        let device = AudioDevice(id: 7, uid: VirtualMicInstallation.deviceUID, name: "Virtual Mic", manufacturer: "", channelCount: 1)
+        var devices: [AudioDevice] = []
+        var loadedModel: String?
+        func state() -> VirtualMicInstallationState {
+            VirtualMicInstallation.currentState(at: driver, inputDevices: { devices }, modelUID: {
+                XCTAssertEqual($0, device.id)
+                return loadedModel
+            })
+        }
+        func install(_ build: String) throws {
+            let data = try PropertyListSerialization.data(fromPropertyList: ["CFBundleVersion": build], format: .xml, options: 0)
+            try data.write(to: contents.appendingPathComponent("Info.plist"), options: .atomic)
+        }
 
-        XCTAssertEqual(observedPath, VirtualMicInstallation.driverURL.path)
-        XCTAssertEqual(state, .ready)
+        XCTAssertEqual(state(), .absent)
+        devices = [device]
+        XCTAssertEqual(state(), .removalNeedsReboot)
+        try FileManager.default.createDirectory(at: contents, withIntermediateDirectories: true)
+        XCTAssertEqual(state(), .upgradeRequired)
+        try install("1")
+        loadedModel = "local.meeting.recorder.virtual-mic.model.v1"
+        XCTAssertEqual(state(), .upgradeRequired)
+        try install("2")
+        XCTAssertEqual(state(), .installedNeedsReboot)
+        loadedModel = nil
+        XCTAssertEqual(state(), .installedNeedsReboot)
+        devices = []
+        XCTAssertEqual(state(), .installedNeedsReboot)
+        devices = [device]
+        loadedModel = "local.meeting.recorder.virtual-mic.model.v2"
+        XCTAssertEqual(state(), .ready)
     }
 }

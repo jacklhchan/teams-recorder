@@ -41,6 +41,16 @@ final class TeamsLocalMeetingDetectorTests: XCTestCase {
         XCTAssertNil(detector.observe(.resolved(.waiting)).meetingTransition)
     }
 
+    func testScreenSharingWindowLossNeverEndsActiveRecordingAndRecovers() {
+        var detector = detectedDetector()
+        for _ in 0..<120 {
+            XCTAssertNil(detector.observe(.resolved(.waiting), isRecording: true).meetingTransition)
+        }
+        XCTAssertEqual(detector.state, .windowUnavailable)
+        XCTAssertNil(detector.observe(.resolved(.ready(match(id: 8))), isRecording: true).meetingTransition)
+        XCTAssertEqual(detector.state, .detected(.high))
+    }
+
     func testResetReturnsToWaitingWithoutEmittingTransition() {
         var detector = detectedDetector()
 

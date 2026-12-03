@@ -1,9 +1,37 @@
 @preconcurrency import AVFoundation
 import CoreVideo
+import Darwin
 import XCTest
 @testable import RecorderApp
 
 final class MuxedMediaWriterIntegrationTests: XCTestCase {
+    // Real AVFoundation regression: measure this test process, not other running apps.
+    func testRealWriterDoesNotSpinBetweenAudioBatches() async throws {
+        let fixture = try makeFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.folder) }
+        let writer = try MuxedMediaWriter(url: fixture.url, profile: fixture.profile)
+        try await appendVideo(writer, color: 0, at: .zero)
+        try writer.appendAudio(audioBlock(start: 0, frames: 4_800, value: 0.1))
+        try await Task.sleep(for: .milliseconds(200))
+        func cpuSeconds() -> Double {
+            var usage = rusage()
+            getrusage(RUSAGE_SELF, &usage)
+            return Double(usage.ru_utime.tv_sec + usage.ru_stime.tv_sec)
+                + Double(usage.ru_utime.tv_usec + usage.ru_stime.tv_usec) / 1_000_000
+        }
+        let start = cpuSeconds()
+        try await Task.sleep(for: .milliseconds(600))
+        let cpu = cpuSeconds() - start
+        print("Writer inter-batch CPU seconds: \(cpu)")
+        // Generous headroom for asynchronous encoder work; a busy loop uses ~0.6 s.
+        XCTAssertLessThan(cpu, 0.20, "Writer must sleep while waiting for new audio")
+        try writer.appendAudio(audioBlock(start: 4_800, frames: 4_800, value: -0.1))
+        try await appendVideo(writer, color: 0, at: time(4_800))
+        try await writer.finish(at: time(9_600))
+        let inspected = try await inspect(fixture.url)
+        XCTAssertFalse(inspected.video.isEmpty)
+    }
+
     func testProductionDimensionsFrameRateAndBitratesAreStable() {
         let profile = MuxedMediaProfile.production(pixelFormat: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
         XCTAssertEqual(profile.width, 1_600)
@@ -227,6 +255,35 @@ final class MuxedMediaWriterIntegrationTests: XCTestCase {
         try await writer.finish(at: time(14_400))
         let inspected = try await inspect(fixture.url)
         XCTAssertTrue(inspected.video.allSatisfy { $0.colorClass == .black })
+    }
+
+    func testDisableDuringVideoLeadTurnsEncodedMP4BlackAtNextTick() async throws {
+        let fixture = try makeFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.folder) }
+        let writer = try MuxedMediaWriter(url: fixture.url, profile: fixture.profile)
+        let revision = CaptureFilterRevision(sessionGeneration: 1, revision: 1)
+        var gate = VideoGate(activeFilterRevision: revision)
+        _ = gate.start(at: .zero)
+        try await appendVideo(writer, color: 0, at: .zero)
+        try writer.appendAudio(audioBlock(start: 0, frames: 3_840, value: 0.1))
+        _ = gate.setScreenIntent(true, at: .zero)
+        let videoTime = time(4_800)
+        XCTAssertEqual(gate.submitFrame(at: videoTime, isComplete: true, sourceAvailable: true, filterRevision: revision), [.appendReal(videoTime)])
+        try await appendVideo(writer, color: 100, at: videoTime)
+        gate.commitRealFrame(at: videoTime)
+
+        for case let .appendClosingBlack(pts) in gate.setScreenIntent(false, at: time(3_840)) {
+            try writer.appendCriticalVideo(try pixelBuffer(width: 1_600, height: 900, color: 0), at: pts)
+            gate.commitClosingBlack(at: pts)
+        }
+        try writer.appendAudio(audioBlock(start: 3_840, frames: 15_360, value: 0.1))
+        try await writer.finish(at: time(19_200))
+        // Closing black is critical and intentionally bypasses normal 10 fps cadence.
+        let video = try await readVideo(url: fixture.url, timeRange: nil)
+        XCTAssertEqual(video.map(\.colorClass), [.black, .real, .black])
+        XCTAssertEqual(CMTimeCompare(try XCTUnwrap(video.last).pts, time(4_880)), 0)
+        let audio = try await readAudio(url: fixture.url)
+        XCTAssertGreaterThan(try XCTUnwrap(audio.last), time(4_880))
     }
 
     func testDisabledAtStopContainsRealThenFinalBlack() async throws {

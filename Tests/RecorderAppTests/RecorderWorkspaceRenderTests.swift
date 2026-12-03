@@ -14,6 +14,36 @@ private enum RecordingsSurfaceTestMarker {
 
 @MainActor
 final class RecorderWorkspaceRenderTests: XCTestCase {
+    func testRecordingsShowsRetainedLocalItemsBeforePublicationCompletes() throws {
+        let snapshot = recoverySnapshot()
+        let fixture = makeWorkspaceFixture(publication: snapshot.presentation, recoverySnapshot: snapshot)
+        let host = try makeWorkspaceHost(model: fixture.model, size: .init(width: 860, height: 680))
+        defer { host.close() }
+        host.select(.recordings)
+        XCTAssertTrue(host.containsAccessibilityIdentifier("recorder.recordings.local-progress"))
+        XCTAssertTrue(host.containsText("Local recordings"))
+        XCTAssertTrue(host.containsText("Saved locally"))
+        XCTAssertTrue(host.containsAccessibilityIdentifier("recorder.recordings.local.\(snapshot.items[0].id.uuidString)"))
+    }
+
+    func testMissingPermissionReplacesReadyAndSystemSourceIsSelectableOnDashboard() throws {
+        let fixture = makeStartupDisabledFixture(systemPermission: .denied, microphonePermission: .granted)
+        let host = try makeWorkspaceHost(model: fixture.model, size: .init(width: 860, height: 680))
+        defer { host.close() }
+        host.render()
+        XCTAssertFalse(host.containsText("Ready to record"))
+        XCTAssertTrue(host.containsAccessibilityIdentifier("recorder.probe.capture-recovery"))
+        XCTAssertTrue(host.containsAccessibilityIdentifier("capture-mode-picker"))
+        XCTAssertFalse(host.containsText("No signal detected"))
+    }
+
+    func testRecordingDashboardHasMicrophoneSelector() throws {
+        let fixture = makeWorkspaceFixture(publication: .emptyReady)
+        let host = try makeWorkspaceHost(model: fixture.model, size: .init(width: 860, height: 680))
+        defer { host.close() }
+        XCTAssertTrue(host.containsAccessibilityIdentifier("recorder.record.microphone"))
+    }
+
     func testRecoveryCenterRendersMixedGroupsAndRetainedCount() throws {
         let fixture = makeWorkspaceFixture(
             publication: .init(stateText: "Publish failed", pendingCount: 1, waitingCount: 1, needsAttentionCount: 1),
@@ -228,6 +258,114 @@ final class RecorderWorkspaceRenderTests: XCTestCase {
         defer { host.close() }
 
         XCTAssertFalse(host.containsAccessibilityIdentifier("recorder.storage.pending-banner"))
+    }
+
+    func testTranscriptOffersSendToYourDotBeforeAnySharing() throws {
+        let fixture = try RecordingsMeetingIntelligenceRenderFixture()
+        defer { fixture.remove() }
+        let host = try makeWorkspaceHost(model: fixture.model, size: .init(width: 1_000, height: 740))
+        defer { host.close() }
+        host.select(.recordings)
+        let rowID = fixture.session.id.lastPathComponent
+        XCTAssertTrue(host.click(atAccessibilityFrame: "recorder.row.card.\(rowID)"))
+        XCTAssertTrue(host.click(atAccessibilityFrame: "recorder.row.transcript.\(rowID)"))
+        XCTAssertTrue(host.containsAccessibilityIdentifier("recorder.transcript.detail.root"))
+        XCTAssertTrue(host.containsText("Send to Your dot"))
+        XCTAssertTrue(host.containsAccessibilityIdentifier("recorder.transcript.send-to-dot"))
+    }
+
+    func testDotShareConfirmationIncludesTaskAndMeetingTimeAndCancelQueuesNothing() async throws {
+        let fixture = try RecordingsMeetingIntelligenceRenderFixture(
+            sessionName: "meeting-2026-10-12-090032-00000000-0000-0000-0000-000000000000")
+        defer { fixture.remove() }
+        let host = try makeWorkspaceHost(model: fixture.model, size: .init(width: 1_100, height: 800))
+        defer { host.close() }
+        host.select(.recordings)
+        let rowID = fixture.session.id.lastPathComponent
+        XCTAssertTrue(host.click(atAccessibilityFrame: "recorder.row.card.\(rowID)"))
+        XCTAssertTrue(host.click(atAccessibilityFrame: "recorder.row.transcript.\(rowID)"))
+        XCTAssertTrue(host.click(atAccessibilityFrame: "recorder.transcript.send-to-dot.marker"))
+        await waitUntilAsync(timeout: 3, message: "dot confirmation sheet appeared") {
+            host.render()
+            return host.containsAccessibilityIdentifier("recorder.dot.send-sheet")
+        }
+        XCTAssertTrue(host.containsAccessibilityIdentifier("recorder.dot.meeting-start"))
+        XCTAssertTrue(host.containsAccessibilityIdentifier("recorder.dot.instructions"))
+        XCTAssertTrue(host.click(atAccessibilityFrame: "recorder.dot.cancel"))
+        XCTAssertTrue(try fixture.model.dotSharingFeature.store.receipts().isEmpty)
+    }
+
+    func testDotShareConfirmationCopiesFullEditorSnapshotWithTaskAndOriginalMeetingTime() async throws {
+        var copied: [String] = [], opened: [URL] = []
+        let fixture = try RecordingsMeetingIntelligenceRenderFixture(
+            sessionName: "meeting-2026-10-12-090032-00000000-0000-0000-0000-000000000000",
+            dotManualSharingClient: .init(copyText: { copied.append($0); return true },
+                                        openURL: { opened.append($0); return true }))
+        defer { fixture.remove() }
+        let host = try makeWorkspaceHost(model: fixture.model, size: .init(width: 1_100, height: 800))
+        defer { host.close() }
+        host.select(.recordings)
+        let rowID = fixture.session.id.lastPathComponent
+        XCTAssertTrue(host.click(atAccessibilityFrame: "recorder.row.card.\(rowID)"))
+        XCTAssertTrue(host.click(atAccessibilityFrame: "recorder.row.transcript.\(rowID)"))
+        let edited = "完整未儲存內容🙂\nAction: Friday\n"
+        XCTAssertTrue(host.replaceTranscriptEditorText(with: edited))
+        XCTAssertTrue(host.click(atAccessibilityFrame: "recorder.transcript.send-to-dot.marker"))
+        await waitUntilAsync(timeout: 3, message: "dot confirmation appeared") {
+            host.render()
+            return host.containsAccessibilityIdentifier("recorder.dot.send-sheet")
+        }
+        XCTAssertTrue(host.containsText("Copy and Open Your dot"))
+        XCTAssertTrue(host.replaceTextEditor("recorder.dot.instructions.marker", with: "Find decisions\nKeep all deadlines"))
+        if let path = ProcessInfo.processInfo.environment["RECORDER_DOT_SHARE_PREVIEW"] {
+            try host.saveFixturePreview(for: "recorder.dot.send-sheet.marker", to: URL(fileURLWithPath: path))
+        }
+        XCTAssertTrue(host.click(atAccessibilityFrame: "recorder.dot.confirm-send"))
+        await waitUntilAsync(timeout: 3, message: "confirmed message copied") {
+            host.render()
+            return copied.count == 1
+        }
+        let expectedStart = try XCTUnwrap(DotShareDraft.recordingStart(for: fixture.session, timeZoneID: TimeZone.current.identifier))
+        let expected = try DotShareRequest.make(title: fixture.session.displayName, meetingStart: expectedStart,
+            timeZoneID: TimeZone.current.identifier, instructions: "Find decisions\nKeep all deadlines", transcript: edited)
+        XCTAssertEqual(copied, [expected.manualMessage])
+        XCTAssertEqual(opened.map(\.absoluteString), ["https://chatgpt.com/dots/home"])
+        XCTAssertTrue(try fixture.model.dotSharingFeature.store.receipts().isEmpty)
+        XCTAssertEqual(try String(contentsOf: TranscriptDocumentStore.editableURL(in: fixture.session.folderURL), encoding: .utf8), "Production recordings transcript")
+    }
+
+    func testTranscriptQualityReportAppearsAndBecomesStaleAfterEditing() async throws {
+        let fixture = try RecordingsMeetingIntelligenceRenderFixture()
+        defer { fixture.remove() }
+        let original = String(repeating: "多謝大家收睇。", count: 8)
+        let chunk = TranscriptQualityChecker.check(
+            text: original, segments: [], chunkIndex: 1, start: 0, duration: 12
+        )
+        _ = try TranscriptionArtifactPublisher().publish(
+            rawText: original, finalText: original,
+            manifest: .init(model: "test", language: "yue", chunkCount: 1,
+                            responseFormats: ["json"], quality: .init(chunks: [chunk], finalText: original)),
+            logEvents: [], sessionFolder: fixture.session.folderURL
+        )
+        let host = try makeWorkspaceHost(model: fixture.model, size: .init(width: 860, height: 680))
+        defer { host.close() }
+        host.select(.recordings)
+        let rowID = fixture.session.id.lastPathComponent
+        XCTAssertTrue(host.click(atAccessibilityFrame: "recorder.row.card.\(rowID)"))
+        XCTAssertTrue(host.click(atAccessibilityFrame: "recorder.row.transcript.\(rowID)"))
+        XCTAssertNotNil(TranscriptQualityReport.load(from: fixture.session.folderURL))
+        await waitUntilAsync(timeout: 3, message: "quality report loaded") {
+            host.render()
+            return host.containsAccessibilityIdentifier("recorder.transcript.quality")
+        }
+        XCTAssertTrue(host.containsText("Provider confidence data unavailable. Only repeated text was checked."))
+        XCTAssertTrue(host.containsText("Advisory checks only. Transcript text has not been removed or rewritten by these checks."))
+        XCTAssertTrue(host.containsText("Repeated text pattern"))
+        XCTAssertTrue(host.containsText("00:00:00–00:00:12"))
+        XCTAssertEqual(host.transcriptEditorText, original)
+        XCTAssertTrue(host.replaceTranscriptEditorText(with: "Edited transcript"))
+        host.render()
+        XCTAssertTrue(host.containsText("This report refers to the original transcription. The current text has changed; warnings may no longer apply."))
     }
 
     func testDirectionARecordingsOpensCanonicalDetailAndFailsClosedWhenRemoved() throws {
@@ -980,6 +1118,32 @@ final class RecorderWorkspaceRenderTests: XCTestCase {
         }
     }
 
+    func testWarningActionsRemainInsideWindowAfterShrinkingWithPendingRecordings() throws {
+        let fixture = makeWorkspaceFixture(
+            publication: .init(stateText: "Needs attention", pendingCount: 0, waitingCount: 0, needsAttentionCount: 21)
+        )
+        try RecordingPendingStore(root: fixture.pendingRoot).prepareRoot()
+        defer { try? FileManager.default.removeItem(at: fixture.pendingRoot) }
+        let host = try makeWorkspaceHost(model: fixture.model, size: .init(width: 1_280, height: 800))
+        defer { host.close() }
+        XCTAssertTrue(host.click(atAccessibilityFrame: RecorderActionID.startStop))
+        try waitUntil(timeout: 2, message: "warning before resize") {
+            if case .warning = fixture.model.recordingPreflightState { return true }
+            return false
+        }
+        for size in [CGSize(width: 3_440, height: 1_440), CGSize(width: 860, height: 680), CGSize(width: 1_280, height: 800)] {
+            host.resize(to: size)
+            for identifier in ["record-state", "recorder.sidebar.brand", RecorderActionID.recordingPreflightStartAnyway, RecorderActionID.recordingPreflightCancel] {
+                let frame = try XCTUnwrap(host.frame(forAccessibilityIdentifier: identifier))
+                XCTAssertFalse(frame.isEmpty)
+                XCTAssertTrue(host.windowContentRect.contains(frame), "\(identifier) outside window: \(frame), window \(host.windowContentRect)")
+            }
+        }
+        XCTAssertTrue(host.click(atAccessibilityFrame: RecorderActionID.recordingPreflightCancel))
+        XCTAssertEqual(fixture.model.recordingPreflightState, .idle)
+        XCTAssertFalse(fixture.model.recorder.isRecording)
+    }
+
     func testRecordingReadinessIdleRendersTitleAndStableRoot() throws {
         let fixture = makeStartupDisabledFixture(
             systemPermission: .granted,
@@ -1100,7 +1264,7 @@ final class RecorderWorkspaceRenderTests: XCTestCase {
         )
         defer { host.close() }
 
-        XCTAssertTrue(host.click(atAccessibilityFrame: RecorderActionID.startStop))
+        fixture.model.startOrStop() // The menu and external recording controls also run preflight.
         try waitUntil(timeout: 2, message: "blocked recording readiness") {
             if case .blocked = fixture.model.recordingPreflightState {
                 return true
@@ -2579,6 +2743,20 @@ final class RecorderWorkspaceRenderTests: XCTestCase {
         XCTAssertFalse(try host.isEnabled("recorder.settings.microphone-picker"))
     }
 
+    func testRecordDashboardOffersLiveCaptionsInsideAnExistingRecording() async throws {
+        let fixture = makeLiveMicrophoneFixture(supportsLiveSwitch: true)
+        let recordingRoot = try await startLiveMicrophoneRecording(fixture)
+        defer { stopLiveMicrophoneRecording(fixture, root: recordingRoot) }
+        let host = try makeWorkspaceHost(model: fixture.model, size: .init(width: 860, height: 680))
+        defer { host.close() }
+        host.render()
+        XCTAssertTrue(host.containsAccessibilityIdentifier("recorder.record.enable-live-transcript"))
+        XCTAssertTrue(host.containsAccessibilityIdentifier("recorder.record.glossary-project"))
+        XCTAssertTrue(host.containsAccessibilityIdentifier("recorder.record.import-glossary"))
+        XCTAssertTrue(host.containsAccessibilityIdentifier("recorder.record.meeting-terms"))
+        XCTAssertTrue(fixture.model.recorder.isRecording)
+    }
+
     func testMicrophoneRefreshRemainsEnabledWhileRecording() async throws {
         let fixture = makeLifecycleWorkingFixture()
         let recordingFolder = try makeTemporaryRecordingRoot()
@@ -2839,7 +3017,8 @@ final class RecorderWorkspaceRenderTests: XCTestCase {
             recordingPublicationCoordinator: coordinator,
             inputDevices: { [] },
             defaultInputDeviceID: { nil },
-            performStartupWork: false
+            performStartupWork: false,
+            permissionRequestHandler: { _, _ in }
         )
         model.systemAudioPermission = .granted
         model.microphonePermission = .granted
@@ -3154,8 +3333,10 @@ private final class RecordingsMeetingIntelligenceRenderFixture {
     let published: XCTestExpectation
 
     init(
+        sessionName: String = "recordings-mi-session",
         mutationGate: RecordingSessionMutationGate? = nil,
-        artifactEditor: (any MeetingIntelligenceArtifactEditing)? = nil
+        artifactEditor: (any MeetingIntelligenceArtifactEditing)? = nil,
+        dotManualSharingClient: DotManualSharingClient? = nil
     ) throws {
         let generationGate = RenderMeetingIntelligenceGenerationGate()
         let generatorEntered = XCTestExpectation(description: "recordings MI generation entered")
@@ -3172,7 +3353,7 @@ private final class RecordingsMeetingIntelligenceRenderFixture {
             isDirectory: true
         )
         try FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true)
-        let folder = workspace.appendingPathComponent("recordings-mi-session", isDirectory: true)
+        let folder = workspace.appendingPathComponent(sessionName, isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let recordingURL = folder.appendingPathComponent("recording.m4a")
         try Data().write(to: recordingURL)
@@ -3228,6 +3409,7 @@ private final class RecordingsMeetingIntelligenceRenderFixture {
         model = AppModel(
             defaults: defaults,
             providerRepository: providerRepository,
+            appPaths: AppPaths(homeDirectory: workspace, applicationSupportRoot: workspace),
             inputDevices: { [] },
             defaultInputDeviceID: { nil },
             performStartupWork: false,
@@ -3252,7 +3434,8 @@ private final class RecordingsMeetingIntelligenceRenderFixture {
                 retainedCoordinator = coordinator
                 retainedFeature = feature
                 return feature
-            }
+            },
+            dotManualSharingClient: dotManualSharingClient
         )
         coordinator = try XCTUnwrap(retainedCoordinator)
         feature = try XCTUnwrap(retainedFeature)
@@ -3350,6 +3533,7 @@ final class WorkspaceHost {
     private let hostingView: NSHostingView<WorkspaceHostRoot>
     private let window: NSWindow
 
+
     init(
         model: AppModel,
         size: CGSize,
@@ -3377,6 +3561,11 @@ final class WorkspaceHost {
         window.contentView = hostingView
         window.makeKeyAndOrderFront(nil)
         layout()
+    }
+
+    func resize(to size: CGSize) {
+        window.setContentSize(size)
+        render()
     }
 
     func select(_ destination: RecorderDestination) {
@@ -3410,6 +3599,18 @@ final class WorkspaceHost {
             }
             return view.accessibilityLabel()?.contains(text) == true && !view.isHidden
         }
+    }
+
+    func saveFixturePreview(for identifier: String, to url: URL) throws {
+        guard let view = view(forAccessibilityIdentifier: identifier)?.window?.contentView,
+              let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds) else {
+            throw WorkspaceHostError.missingAccessibilityElement(identifier)
+        }
+        view.cacheDisplay(in: view.bounds, to: bitmap)
+        guard let png = bitmap.representation(using: .png, properties: [:]) else {
+            throw WorkspaceHostError.missingAccessibilityElement(identifier)
+        }
+        try png.write(to: url)
     }
 
     func containsView(named className: String) -> Bool {
@@ -3704,12 +3905,12 @@ final class WorkspaceHost {
 
     @discardableResult
     func replaceTextEditor(_ identifier: String, with text: String) -> Bool {
-        guard let markerFrame = frame(forAccessibilityIdentifier: identifier),
-              let editor = renderedRoots
-                  .flatMap({ allViews(startingAt: $0) })
+        guard let target = accessibilityTarget(forAccessibilityIdentifier: identifier),
+              let root = target.window.contentView,
+              let editor = allViews(startingAt: root)
                   .compactMap({ $0 as? NSTextView })
                   .first(where: {
-                      !$0.isHidden && markerFrame.intersects($0.accessibilityFrame())
+                      !$0.isHidden && target.element.accessibilityFrame().intersects($0.accessibilityFrame())
                   }) else {
             return false
         }

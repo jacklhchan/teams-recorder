@@ -105,7 +105,9 @@ final class RecordingPublicationCoordinator: RecordingPublicationCoordinating {
         guard loadIfNeeded(), !items.contains(where: { $0.id == request.id }) else { publishPresentation(); return }
         let item = RecordingPublicationItem(id: request.id, sessionDirectoryName: request.sessionDirectoryName, destinationIdentity: request.destinationIdentity, workspaceFenceRevision: request.workspaceFence.revision, recordingSource: request.source, health: request.health, metadataWarning: request.metadataWarning, sourceIdentity: request.sourceIdentity, sourceRootIdentity: request.sourceRootIdentity, createdAt: Date(), lastAttemptAt: nil, attemptCount: 0, state: .pending, failureCategory: nil)
         items.append(item)
-        guard persist() else { items.removeLast(); publishPresentation(); return }
+        // Keep the admitted request visible and retryable even when disk persistence
+        // fails. Do not start publication until a later save succeeds.
+        guard persist() else { publishPresentation(); return }
         publishPresentation(); startWorker()
     }
 
@@ -183,8 +185,14 @@ final class RecordingPublicationCoordinator: RecordingPublicationCoordinating {
             }
             if try !pendingStore.isSessionAbsent(named: item.sessionDirectoryName) {
                 let session = try pendingStore.openSession(for: item.sessionDirectoryName)
-                guard session.rootIdentity == .init(device: rootDevice, inode: rootInode),
-                      session.identity == .init(device: sourceDevice, inode: sourceInode) else {
+                let expectedRoot = item.sourceRootIdentity.flatMap {
+                    $0.inode == rootInode ? $0 : nil
+                } ?? .init(device: rootDevice, inode: rootInode)
+                let expectedSource = item.sourceIdentity.flatMap {
+                    $0.inode == sourceInode ? $0 : nil
+                } ?? .init(device: sourceDevice, inode: sourceInode)
+                guard session.rootIdentity.matchesPersisted(expectedRoot),
+                      session.identity.matchesPersisted(expectedSource) else {
                     _ = transition(item.id, to: .needsAttention, category: "sourceReplacement")
                     return
                 }
@@ -299,6 +307,12 @@ final class RecordingPublicationCoordinator: RecordingPublicationCoordinating {
         return .init(stateText: text, pendingCount: pending, waitingCount: waiting, needsAttentionCount: attention)
     }
     private func recoveryCenterItem(for item: RecordingPublicationItem) -> RecoveryCenterItem {
+        if persistenceFailed {
+            return .init(id: item.id, source: item.recordingSource, createdAt: item.createdAt,
+                         state: .needsAttention,
+                         safeStatusText: "The publication queue could not be saved. Local recording retained.",
+                         canRetry: true)
+        }
         let needsAttention = item.sourceIdentity == nil || item.sourceRootIdentity == nil || item.state == .needsAttention
         if needsAttention {
             return .init(id: item.id, source: item.recordingSource, createdAt: item.createdAt,

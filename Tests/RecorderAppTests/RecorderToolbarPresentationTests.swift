@@ -5,8 +5,6 @@ final class RecorderToolbarPresentationTests: XCTestCase {
     func testRecordToolbarPreservesLifecycleAndRecordingGates() {
         let availableDashboard = RecordDashboardPresentation.make(
             isRecording: false,
-            startedAt: nil,
-            now: .now,
             isCaptureLifecycleWorking: false,
             isRunningTestRecording: false,
             localMicMuted: false,
@@ -28,8 +26,6 @@ final class RecorderToolbarPresentationTests: XCTestCase {
 
         let blockedDashboard = RecordDashboardPresentation.make(
             isRecording: true,
-            startedAt: .now,
-            now: .now,
             isCaptureLifecycleWorking: true,
             isRunningTestRecording: true,
             localMicMuted: false,

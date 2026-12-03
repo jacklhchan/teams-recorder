@@ -65,6 +65,8 @@ struct RecorderSettingsView: View {
             }
         case .storageShortcuts:
             sectionSurface(.storageShortcuts) { storageAndShortcutsSectionContent }
+        case .yourDot:
+            sectionSurface(.yourDot) { DotSharingSettingsView(feature: model.dotSharingFeature) }
         }
     }
 
@@ -589,7 +591,7 @@ private struct PermissionStatusView: View {
     }
 }
 
-private struct CaptureSourceControlsView: View {
+struct CaptureSourceControlsView: View {
     enum Content: Equatable {
         case audio
         case recording
@@ -729,7 +731,7 @@ private struct CaptureSourceControlsView: View {
     private var microphoneStatusText: String {
         model.isMicrophoneSwitchPending
             ? "Switching microphone…"
-            : (model.selectedMicDevice?.channelText ?? "Unavailable")
+            : (model.microphoneSwitchMessage ?? model.selectedMicDevice?.channelText ?? "Unavailable")
     }
 
     private var filteredApplications: [CaptureApplication] {

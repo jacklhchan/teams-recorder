@@ -4,6 +4,30 @@ import XCTest
 @testable import RecorderApp
 
 final class RecordingPendingStoreTests: XCTestCase {
+    func testDurableIdentityAllowsMountChangeButRejectsReplacement() throws {
+        let fixture = try PendingStoreFixture()
+        let current = try fixture.store.createSession(named: "meeting-identity").identity
+        XCTAssertNotNil(current.volumeUUID)
+        let remounted = RecordingPendingSessionIdentity(device: current.device + 1, inode: current.inode,
+            volumeUUID: current.volumeUUID, birthSeconds: current.birthSeconds, birthNanoseconds: current.birthNanoseconds)
+        XCTAssertTrue(current.matchesPersisted(remounted))
+        var replacement = remounted
+        replacement.birthSeconds = (replacement.birthSeconds ?? 0) + 1
+        XCTAssertFalse(current.matchesPersisted(replacement))
+        XCTAssertFalse(current.matchesPersisted(.init(device: current.device + 1, inode: current.inode)))
+    }
+
+    func testCleanupEnumeratesAgainAfterValidation() throws {
+        let fixture = try PendingStoreFixture()
+        let session = try fixture.store.createSession(named: "meeting-cleanup")
+        let nested = session.displayURL.appendingPathComponent("nested")
+        try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: false)
+        try Data("media".utf8).write(to: session.displayURL.appendingPathComponent("recording.m4a"))
+        try Data("sidecar".utf8).write(to: nested.appendingPathComponent("info.json"))
+        try fixture.store.removeRetainedSession(session)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: session.displayURL.path))
+    }
+
     func testPreflightRootValidationIsReadOnly() throws {
         let fixture = try PendingStoreFixture()
         try fixture.store.prepareRoot()
@@ -143,7 +167,7 @@ final class RecordingPendingStoreTests: XCTestCase {
         try FileManager.default.removeItem(at: session)
         try FileManager.default.createSymbolicLink(at: session, withDestinationURL: outside)
 
-        XCTAssertEqual(try fixture.directoryIdentity(of: handle.fileDescriptor), handle.identity)
+        XCTAssertTrue(handle.identity.matchesPersisted(try fixture.directoryIdentity(of: handle.fileDescriptor)))
         XCTAssertThrowsError(try fixture.store.openSession(for: session.lastPathComponent))
     }
 
@@ -237,6 +261,20 @@ final class RecordingPendingStoreTests: XCTestCase {
         )
         XCTAssertEqual(try Data(contentsOf: fixture.manifestURL), original)
         XCTAssertEqual(try fixture.permissions(of: fixture.manifestURL) & 0o777, 0o644)
+    }
+
+    func testCorrectingManifestModeRestoresQueueWrites() throws {
+        let fixture = try PendingStoreFixture()
+        try fixture.store.prepareRoot()
+        let manifest = RecordingPublicationManifestStore(manifestURL: fixture.manifestURL)
+        try manifest.save([])
+        XCTAssertEqual(chmod(fixture.manifestURL.path, 0o644), 0)
+        let item = fixture.item(sessionDirectoryName: "meeting-repaired", state: .pending)
+        XCTAssertThrowsError(try manifest.save([item]))
+        XCTAssertEqual(chmod(fixture.manifestURL.path, 0o600), 0)
+        try manifest.save([item])
+        XCTAssertEqual(try manifest.loadOrRebuild(from: fixture.store).map(\.id), [item.id])
+        XCTAssertEqual(try fixture.permissions(of: fixture.manifestURL) & 0o777, 0o600)
     }
 
     func testManifestParentSymlinkIsRejectedWithoutFollowingIt() throws {

@@ -1,0 +1,660 @@
+import AppKit
+import SwiftUI
+
+private struct CaptionEvent: Decodable {
+    let error: String?
+    let committedRows: [CaptionUtterance]?
+    let pendingRows: [CaptionUtterance]?
+    let ready: Bool?
+    let finished: Bool?
+    let confirmed: String?
+    let partial: String?
+}
+
+/// An explicit word decision and a background checkpoint may reach disk out of
+/// order. Retain the newest successful revision for this recording.
+private final class CaptionReviewCheckpoint: @unchecked Sendable {
+    private let lock = NSLock()
+    private var savedSequence: UInt64 = 0
+
+    func write(_ text: String, sequence: UInt64, session: RecordingPendingSession) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        guard sequence > savedSequence else { return }
+        let store = RecordingPendingStore(root: session.displayURL.deletingLastPathComponent())
+        try store.saveReviewedCaptionDraft(text, in: session)
+        savedSequence = sequence
+    }
+}
+
+/// Keeps the exact 3:1 decimation phase across arbitrary 48 kHz mixer blocks.
+struct CaptionPCMEncoder {
+    private var micSum: Float = 0
+    private var systemSum: Float = 0
+    private var count = 0
+
+    mutating func encode(_ block: CaptionAudioBlock) -> Data {
+        var samples = [Int16]()
+        samples.reserveCapacity(2 * ((block.microphone.count + 2) / 3))
+        for (mic, system) in zip(block.microphone, block.system) {
+            micSum += mic
+            systemSum += system
+            count += 1
+            if count == 3 {
+                samples.append(Int16(max(-1, min(1, micSum / 3)) * 32767).littleEndian)
+                samples.append(Int16(max(-1, min(1, systemSum / 3)) * 32767).littleEndian)
+                count = 0
+                micSum = 0
+                systemSum = 0
+            }
+        }
+        return samples.withUnsafeBytes { Data($0) }
+    }
+}
+
+enum LiveTranscriptEngine: String, CaseIterable {
+    case qwenHK, qwenHK17
+
+    var title: String {
+        switch self {
+        case .qwenHK: "香港粵語 Qwen 0.6B · Local"
+        case .qwenHK17: "香港粵語 Qwen 1.7B v2.1 · Local"
+        }
+    }
+}
+
+@MainActor
+final class MeetingCaptions: ObservableObject {
+    @Published var requested = false {
+        didSet {
+            if !requested && oldValue { reviewRequested = false }
+        }
+    }
+    @Published private(set) var status = ""
+    @Published private(set) var displayedConfirmed = ""
+    @Published private(set) var displayedPartial = ""
+    private var confirmedSource: String?
+    private var confirmedText = ""
+    private var partialText = ""
+    var text: String { [confirmedText, partialText].filter { !$0.isEmpty }.joined(separator: "\n") }
+    @Published private(set) var finishingCaptions = false
+    @Published private(set) var canRetry = false
+
+    @Published var selectedEngine: LiveTranscriptEngine {
+        didSet {
+            preferences.set(selectedEngine.rawValue, forKey: "liveTranscriptEngine")
+        }
+    }
+    @Published private(set) var activeEngine: LiveTranscriptEngine
+    private let preferences: UserDefaults
+    let revision: LiveTranscriptRevision
+    let glossary: MeetingGlossary
+    @Published var reviewRequested = false
+    @Published private(set) var reviewSessionEnabled = false
+
+    @Published private(set) var reviewPaused = false
+
+    @Published private(set) var turns = EditableCaptionTurns()
+    private(set) var documentID = UUID()
+    private var lastEditedCheckpoint: String?
+    private var reviewCheckpoint = CaptionReviewCheckpoint()
+    private var reviewSequence: UInt64 = 0
+    private var hasStructuredRows = false
+    var canEdit: Bool { recorder != nil && !finishingCaptions }
+    private var confirmedForReview: String {
+        hasStructuredRows ? turns.confirmedText : confirmedText
+    }
+    private var reviewRowIDs: [String] {
+        guard hasStructuredRows else { return [] }
+        return turns.rows.flatMap { row in
+            row.line.components(separatedBy: "\n").indices.map { row.id + "/" + String($0) }
+        }
+    }
+
+    func resolveReviewWord(line: UUID, part: Int, decision: CaptionWordDecision) throws {
+        guard canEdit, let session = draftSession else { throw LiveWordingError.recordingEnded }
+        try revision.resolve(line: line, part: part, decision: decision) { text in
+            reviewSequence += 1
+            try reviewCheckpoint.write(reviewBody(confirmed: text), sequence: reviewSequence, session: session)
+        }
+    }
+
+    var reviewedProvisional: String? { revision.pendingReview(turns.pendingRows) }
+
+    private func reviewBody(confirmed: String) -> String {
+        let pending = reviewedProvisional
+        guard !confirmed.isEmpty || pending != nil else { return "" }
+        return [confirmed.isEmpty ? confirmedForReview : confirmed, pending ?? visiblePartial]
+            .filter { !$0.isEmpty }.joined(separator: "\n")
+    }
+
+    var visiblePartial: String {
+        turns.effectivePartial(partialText)
+    }
+    private var workingText: String {
+        [confirmedForReview, visiblePartial].filter { !$0.isEmpty }.joined(separator: "\n")
+    }
+
+    func saveLiveWording(id: String, text: String) throws {
+        guard canEdit, let session = draftSession else { throw LiveWordingError.recordingEnded }
+        var updated = turns
+        guard updated.edit(id: id, text: text) else { throw LiveWordingError.invalidEdit }
+        // Commit the user's change before acknowledging Save. Checkpoint writes to this same
+        // file are serialized on the main actor so an older snapshot cannot overwrite it.
+        let snapshot = [updated.confirmedText, updated.effectivePartial(partialText)]
+            .filter { !$0.isEmpty }.joined(separator: "\n") + "\n"
+        try storeEdited(snapshot, session: session)
+        turns = updated
+        if reviewSessionEnabled && cloudAllowed && !reviewPaused {
+            revision.offer(confirmedForReview, protectedRows: turns.protectedRows, rowIDs: reviewRowIDs)
+        } else if reviewSessionEnabled {
+            revision.reconcileLocally(confirmedForReview, protectedRows: turns.protectedRows, rowIDs: reviewRowIDs)
+        }
+    }
+
+    private func storeEdited(_ snapshot: String, session: RecordingPendingSession) throws {
+        guard snapshot != lastEditedCheckpoint else { return }
+        let store = RecordingPendingStore(root: session.displayURL.deletingLastPathComponent())
+        try store.saveEditedCaptionDraft(snapshot, in: session)
+        lastEditedCheckpoint = snapshot
+    }
+
+
+    func enableReview() {
+        guard recorder != nil, cloudAllowed, !reviewSessionEnabled || reviewPaused else { return }
+        if reviewPaused {
+            revision.resume()
+        } else {
+            revision.begin(enabled: true)
+        }
+        reviewPaused = false
+        reviewSessionEnabled = true
+        revision.offer(confirmedForReview, protectedRows: turns.protectedRows, rowIDs: reviewRowIDs)
+    }
+
+    @Published private(set) var cloudAllowed = false
+    func setPrivacyMode(_ enabled: Bool) {
+        cloudAllowed = !enabled
+        if enabled {
+            reviewRequested = false
+            if reviewSessionEnabled { revision.cancel(); reviewPaused = true }
+        }
+    }
+
+    private let runtimeRoot: URL
+    private let helperScript: URL?
+
+    init(runtimeRoot: URL = AppPaths.live.appSupportDirectory.appendingPathComponent("Live Speech 1"),
+         helperScript: URL? = Bundle.main.url(forResource: "dialogue_captions", withExtension: "py"),
+         preferences: UserDefaults = .standard, revision: LiveTranscriptRevision? = nil) {
+        self.revision = revision ?? LiveTranscriptRevision()
+        self.preferences = preferences
+        self.glossary = MeetingGlossary(preferences: preferences)
+        let saved = preferences.string(forKey: "liveTranscriptEngine")
+        let engine = saved.flatMap(LiveTranscriptEngine.init(rawValue:)) ?? .qwenHK17
+        self.selectedEngine = engine
+        self.activeEngine = engine
+        if saved != engine.rawValue { preferences.set(engine.rawValue, forKey: "liveTranscriptEngine") }
+        self.runtimeRoot = runtimeRoot
+        self.helperScript = helperScript
+        glossary.onVocabularyChange = { [weak revision = self.revision] vocabulary in
+            revision?.setVocabulary(vocabulary)
+        }
+    }
+
+    private weak var recorder: RecordingEngine?
+    private var window: CaptionWidgetWindow?
+    @Published private(set) var windowExpanded = false
+    private var process: Process?
+    private var feed: AsyncStream<CaptionAudioBlock>.Continuation?
+    private var sessionID = UUID()
+    private var ready = false
+    private var previousText = ""
+
+    private var draftSession: RecordingPendingSession?
+    private var checkpoint: Task<Void, Never>?
+    private var drainWaiter: CheckedContinuation<Void, Never>?
+    private var recognitionComplete = false
+    private var missedSpeech = false
+
+    func beginIfRequested(on recorder: RecordingEngine) {
+        guard requested else { return }
+        begin(on: recorder)
+        requested = false
+    }
+
+    func isEnabled(on recorder: RecordingEngine) -> Bool {
+        self.recorder === recorder
+    }
+
+    func enableDuringRecording(on recorder: RecordingEngine) {
+        guard recorder.isRecording, !recorder.isStopping else { return }
+        begin(on: recorder)
+    }
+
+    private func begin(on recorder: RecordingEngine) {
+        guard self.recorder == nil, recorder.finalizeSubtitles == nil else { return }
+        documentID = UUID()
+        reviewCheckpoint = CaptionReviewCheckpoint()
+        reviewSequence = 0
+        turns = EditableCaptionTurns()
+        hasStructuredRows = false
+        lastEditedCheckpoint = nil
+        activeEngine = selectedEngine
+        reviewPaused = false
+        reviewSessionEnabled = reviewRequested && cloudAllowed
+        reviewRequested = false
+        revision.begin(enabled: reviewSessionEnabled)
+        self.recorder = recorder
+        draftSession = recorder.copyAdmittedPendingSession()
+        recorder.finalizeSubtitles = { [self] in await finishAndSave() }
+        recognitionComplete = false
+        missedSpeech = false
+        previousText = ""
+        confirmedSource = nil
+        confirmedText = ""
+        partialText = ""
+        displayedConfirmed = ""
+        displayedPartial = ""
+        checkpoint = Task { [weak self] in
+            var saved: String?
+            var savedReview = ""
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(5)) } catch { break }
+                guard let self else { break }
+                let snapshot = self.text
+                if self.lastEditedCheckpoint != nil, let session = self.draftSession {
+                    do { try self.storeEdited(self.workingText + "\n", session: session) }
+                    catch { self.status = "未能儲存修改，下次會重試。" }
+                }
+                if self.reviewSessionEnabled && self.cloudAllowed { self.revision.offer(self.confirmedForReview, protectedRows: self.turns.protectedRows, rowIDs: self.reviewRowIDs) }
+                let review = self.reviewBody(confirmed: self.revision.reviewedText)
+                guard (!snapshot.isEmpty || !review.isEmpty) &&
+                        (snapshot != saved || review != savedReview) else { continue }
+                if await self.persist(snapshot, reviewDraft: review) {
+                    saved = snapshot
+                    savedReview = review
+                }
+            }
+        }
+        launch()
+        recorder.subtitleAudio = { [weak self] block in
+            guard let self else { return }
+            if case .dropped = self.feed?.yield(block) {
+                self.fail("Local captions fell behind the recording.")
+            }
+        }
+        setWindowExpanded(false, animated: false)
+        showWindow()
+    }
+
+    func endRecording() {
+        guard let recorder else { return }
+        recorder.subtitleAudio = nil
+        self.recorder = nil
+        canRetry = false
+        if process != nil {
+            status = "Finishing captions…"
+            feed?.finish()
+            scheduleTimeout(id: sessionID, seconds: 45, finishing: true)
+        }
+    }
+
+    private func finishAndSave() async {
+        finishingCaptions = true
+        defer { finishingCaptions = false }
+        endRecording()
+        checkpoint?.cancel()
+        await checkpoint?.value
+        checkpoint = nil
+        if process != nil {
+            await withCheckedContinuation { drainWaiter = $0 }
+        }
+        let interrupted = !recognitionComplete || missedSpeech
+        var draft = text
+        if interrupted { draft += (draft.isEmpty ? "" : "\n\n") + "[辨識曾中斷，請對照原錄音。]" }
+        if draft.isEmpty { draft = "[未有辨識到語音。]" }
+        if reviewSessionEnabled && cloudAllowed { await revision.finish(confirmedForReview, protectedRows: turns.protectedRows, rowIDs: reviewRowIDs) }
+        if reviewSessionEnabled { revision.reconcileLocally(confirmedForReview, protectedRows: turns.protectedRows, rowIDs: reviewRowIDs) }
+        let acceptedBody = reviewBody(confirmed: revision.reviewedText)
+        var finalReview = acceptedBody
+        if reviewSessionEnabled && revision.hasUnreviewedText {
+            if finalReview.isEmpty { finalReview = confirmedForReview }
+            finalReview += "\n\n[校訂未全部完成，未校訂段落保留原文。]\n"
+        }
+        var editableText: String?
+        var editedCopySaved = true
+        if lastEditedCheckpoint != nil, let session = draftSession {
+            var final = workingText
+            if interrupted { final += "\n\n[辨識曾中斷，請對照原錄音。]" }
+            editableText = final + "\n"
+            do { try storeEdited(final + "\n", session: session) } catch { editedCopySaved = false }
+        }
+        if reviewSessionEnabled, !acceptedBody.isEmpty {
+            editableText = acceptedBody + (interrupted ? "\n\n[辨識曾中斷，請對照原錄音。]" : "") + "\n"
+        }
+        let saved = await persist(draft + "\n", seedEditableTranscript: !text.isEmpty, reviewDraft: finalReview, editableText: editableText) && editedCopySaved
+        draftSession = nil
+        status = saved
+            ? (interrupted ? "Partial live draft saved with recording" : "Live draft saved with recording")
+            : "Could not save the live draft. Use Copy to keep it."
+    }
+
+    private func persist(_ snapshot: String, seedEditableTranscript: Bool = false, reviewDraft: String = "", editableText: String? = nil) async -> Bool {
+        guard let session = draftSession else { return false }
+        let rawSaved = await Task.detached(priority: .utility) {
+            do {
+                let store = RecordingPendingStore(root: session.displayURL.deletingLastPathComponent())
+                try store.saveLiveCaptionDraft(snapshot, in: session, seedEditableTranscript: seedEditableTranscript, editableText: editableText)
+                return true
+            } catch { return false }
+        }.value
+        guard rawSaved else { return false }
+        // A word may have been edited while the raw draft was being written.
+        // Serialize review writes with resolveReviewWord and use the latest live value.
+        let currentReview = seedEditableTranscript ? reviewDraft : reviewBody(confirmed: revision.reviewedText)
+        guard !currentReview.isEmpty else { return true }
+        reviewSequence += 1
+        let sequence = reviewSequence
+        let writer = reviewCheckpoint
+        return await Task.detached(priority: .utility) {
+            do {
+                try writer.write(currentReview, sequence: sequence, session: session)
+                return true
+            } catch { return false }
+        }.value
+    }
+
+    func saveCurrentDraftNow() {
+        guard finishingCaptions else { return }
+        revision.cancel()
+        if process != nil { fail("Saved current captions before recognition finished.") }
+    }
+
+    private func resumeDrain() {
+        drainWaiter?.resume()
+        drainWaiter = nil
+    }
+
+    func retry() {
+        guard canRetry, recorder?.isRecording == true else { return }
+        turns.freezeForRetry(partial: partialText)
+        previousText = text
+        confirmedText = previousText
+        partialText = ""
+        displayedConfirmed = LiveCaptionPresentation.display(previousText)
+        displayedPartial = ""
+        confirmedSource = nil
+        launch()
+    }
+
+    private func launch() {
+        let id = UUID()
+        sessionID = id
+        feed?.finish()
+        if let process, process.isRunning { process.terminate() }
+        process = nil
+        ready = false
+        canRetry = false
+        status = "Starting Cantonese recognition…"
+
+        let python = runtimeRoot.appendingPathComponent("python/bin/python3.12")
+        let size = activeEngine == .qwenHK17 ? "1.7B" : "0.6B"
+        let folder = activeEngine == .qwenHK17 ? "Qwen HK 1.7B v2.1" : "Qwen HK 0.6B 1"
+        let model = runtimeRoot.deletingLastPathComponent().appendingPathComponent(folder)
+        let requiredFiles = ["bin/llama-server", "Qwen3-ASR-\(size)-Cantonese-HK-Q8_0.gguf",
+                             "Qwen3-ASR-\(size)-Cantonese-HK.mmproj-Q8_0.gguf"]
+        let files = FileManager.default
+        guard let script = helperScript, files.isReadableFile(atPath: script.path), files.isExecutableFile(atPath: python.path),
+              requiredFiles.allSatisfy({ files.isReadableFile(atPath: model.appendingPathComponent($0).path) }) else {
+            fail("Missing local runtime or model for " + activeEngine.title + ".")
+            return
+        }
+
+        let child = Process()
+        let input = Pipe()
+        let output = Pipe()
+        let writer = input.fileHandleForWriting
+        // A recognizer exiting early must never send SIGPIPE to the recorder.
+        guard fcntl(writer.fileDescriptor, F_SETNOSIGPIPE, 1) != -1 else {
+            fail("Could not open the audio stream.")
+            return
+        }
+        child.executableURL = python
+        child.arguments = ["-I", "-B", script.path, activeEngine.rawValue, model.path]
+        child.standardInput = input
+        child.standardOutput = output
+        child.standardError = FileHandle.nullDevice
+        do { try child.run() } catch {
+            fail("Could not start the local speech engine.")
+            return
+        }
+        process = child
+        let (stream, continuation) = AsyncStream.makeStream(of: CaptionAudioBlock.self, bufferingPolicy: .bufferingOldest(1500))
+        feed = continuation
+        Task.detached {
+            defer { try? writer.close() }
+            var pcm = CaptionPCMEncoder()
+            do {
+                for await block in stream {
+                    try writer.write(contentsOf: pcm.encode(block))
+                }
+            } catch {
+                await self.workerStopped(id: id)
+            }
+        }
+        Task.detached {
+            do {
+                for try await line in output.fileHandleForReading.bytes.lines {
+                    let event = try JSONDecoder().decode(CaptionEvent.self, from: Data(line.utf8))
+                    await self.receive(event, id: id)
+                }
+            } catch { /* EOF and invalid output take the same recovery path. */ }
+            await self.workerStopped(id: id)
+        }
+        scheduleTimeout(id: id, seconds: 60, finishing: false)
+    }
+
+    private func receive(_ event: CaptionEvent, id: UUID) {
+        guard sessionID == id, process != nil else { return }
+        if let error = event.error { fail(error); return }
+        if event.finished == true {
+            status = text.isEmpty ? "Finished · No speech recognized" : "Finished · Live draft"
+            process = nil
+            feed = nil
+            recognitionComplete = true
+            resumeDrain()
+            return
+        }
+        if event.ready == true { ready = true }
+        if let confirmed = event.confirmed {
+            if confirmed != confirmedSource {
+                confirmedSource = confirmed
+                let converted = confirmed.applyingTransform(StringTransform("Simplified-Traditional"), reverse: false) ?? confirmed
+                confirmedText = [previousText, converted].filter { !$0.isEmpty }.joined(separator: "\n")
+                displayedConfirmed = LiveCaptionPresentation.display(confirmedText)
+                glossary.observeOpening(confirmedText)
+            }
+            let partial = event.partial ?? ""
+            partialText = partial.applyingTransform(StringTransform("Simplified-Traditional"), reverse: false) ?? partial
+            displayedPartial = LiveCaptionPresentation.display(partialText)
+            if let rows = event.committedRows {
+                hasStructuredRows = true
+                turns.replace(rows, generation: id, pending: event.pendingRows ?? [])
+            }
+            if reviewSessionEnabled {
+                revision.reconcileLocally(confirmedForReview, protectedRows: turns.protectedRows, rowIDs: reviewRowIDs)
+            }
+        }
+        if recorder != nil {
+            status = confirmedText.isEmpty && partialText.isEmpty ? "Listening · Waiting for speech" : "Transcribing · Cantonese"
+        }
+    }
+
+    private func scheduleTimeout(id: UUID, seconds: UInt64, finishing: Bool) {
+        Task { [weak self] in
+            try? await Task.sleep(nanoseconds: seconds * 1_000_000_000)
+            guard let self, self.sessionID == id, self.process != nil,
+                  finishing ? self.recorder == nil : !self.ready else { return }
+            self.fail("The speech engine timed out.")
+        }
+    }
+
+    private func workerStopped(id: UUID) {
+        if sessionID == id, process != nil { fail("The speech engine stopped.") }
+    }
+
+    private func fail(_ message: String) {
+        feed?.finish()
+        feed = nil
+        if let process, process.isRunning { process.terminate() }
+        process = nil
+        canRetry = recorder != nil
+        missedSpeech = true
+        status = message + (canRetry ? " Recording continues." : "")
+        resumeDrain()
+    }
+
+    func showWindow() {
+        if window == nil {
+            let view = MeetingCaptionWindow(captions: self, revision: revision)
+            window = CaptionWidgetWindow(content: view)
+        }
+        window?.makeKeyAndOrderFront(nil)
+    }
+
+    func setWindowExpanded(_ expanded: Bool, animated: Bool = true) {
+        guard let window, windowExpanded != expanded else { return }
+        windowExpanded = expanded
+        window.resizeCard(expanded: expanded, animated: animated)
+    }
+
+    func closeWindow() { window?.close() }
+}
+
+private enum LiveWordingError: LocalizedError {
+    case recordingEnded, invalidEdit
+    var errorDescription: String? {
+        switch self {
+        case .recordingEnded: "錄音已經結束。請複製修改內容，到 Open Transcript 儲存。"
+        case .invalidEdit: "請輸入一段非空白字幕。"
+        }
+    }
+}
+
+struct MeetingCaptionControls: View {
+    @ObservedObject var captions: MeetingCaptions
+    @ObservedObject var recorder: RecordingEngine
+    let busy: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if !recorder.isRecording {
+                Toggle("Live Transcript for this recording", isOn: $captions.requested)
+                    .disabled(busy)
+                Text("Cantonese subtitles from system audio and microphone. Saves a draft with this recording.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            if !captions.isEnabled(on: recorder) && !recorder.isStopping {
+                Picker("Transcript engine", selection: $captions.selectedEngine) {
+                    ForEach(LiveTranscriptEngine.allCases, id: \.self) { engine in
+                        Text(engine.title).tag(engine)
+                    }
+                }
+                .frame(maxWidth: 400, alignment: .leading)
+                .accessibilityIdentifier("recorder.record.caption-engine")
+                .disabled(busy)
+            }
+            if (captions.requested || recorder.isRecording) && !captions.isEnabled(on: recorder) && !recorder.isStopping {
+                Toggle("定時校訂 · Codex 6.1 Terra Light", isOn: $captions.reviewRequested)
+                    .disabled(!captions.cloudAllowed || busy)
+                if captions.reviewRequested {
+                    Text("每 30 秒將已確認嘅字幕文字送去 Codex，校訂稿會另外儲存。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                if !captions.cloudAllowed {
+                    Text("Local Only mode is on.").font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            if recorder.isRecording && !captions.isEnabled(on: recorder) && !recorder.isStopping {
+                Button("Enable Live Transcript") {
+                    captions.enableDuringRecording(on: recorder)
+                }
+                .accessibilityIdentifier("recorder.record.enable-live-transcript")
+                .background(RecorderDestinationAccessibilityMarker(
+                    identifier: "recorder.record.enable-live-transcript.marker", label: "Enable Live Transcript"
+                ).allowsHitTesting(false))
+                .disabled(busy)
+                Text("Captions start here and save with this recording.")
+                    .font(.caption).foregroundStyle(.secondary)
+            } else if !captions.status.isEmpty {
+                HStack {
+                    if recorder.isRecording && captions.isEnabled(on: recorder) && (!captions.reviewSessionEnabled || captions.reviewPaused) && captions.cloudAllowed {
+                        Button("開啟 Codex 文字校訂") { captions.enableReview() }
+                            .help("每 30 秒將已確認嘅字幕文字送去 Codex 校訂")
+                    }
+                    if captions.finishingCaptions {
+                        Button("Save Current Draft Now") { captions.saveCurrentDraftNow() }
+                    }
+                    Button("Open Live Transcript") { captions.showWindow() }
+                    Text(captions.status).font(.caption).foregroundStyle(.secondary)
+                }
+            }
+        }
+        .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+private struct MeetingCaptionWindow: View {
+    @ObservedObject var captions: MeetingCaptions
+    @ObservedObject var revision: LiveTranscriptRevision
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var retryAction: (() -> Void)? {
+        guard captions.canRetry else { return nil }
+        return { captions.retry() }
+    }
+
+    private var wordAction: ((UUID, Int, CaptionWordDecision) throws -> Void)? {
+        guard captions.canEdit else { return nil }
+        return { line, part, decision in try captions.resolveReviewWord(line: line, part: part, decision: decision) }
+    }
+
+    private var editAction: ((String, String) throws -> Void)? {
+        guard captions.canEdit else { return nil }
+        return { id, text in try captions.saveLiveWording(id: id, text: text) }
+    }
+
+    var body: some View {
+        let turns = captions.turns
+        let confirmed = turns.rows.isEmpty ? captions.displayedConfirmed : turns.confirmedText
+        let partial = captions.visiblePartial
+        let copy = turns.rows.isEmpty ? captions.text : [confirmed, partial].filter { !$0.isEmpty }.joined(separator: "\n")
+        ZStack {
+            if captions.windowExpanded {
+                CaptionWindowPresentation(modelTitle: captions.activeEngine.title, status: captions.status,
+                                  rows: turns.rows, confirmed: confirmed, provisional: partial,
+                                  effectiveText: copy,
+                                  reviewed: captions.reviewSessionEnabled ? revision.reviewedText : nil,
+                                  reviewStatus: revision.status, retry: retryAction,
+                                  reviewLines: revision.reviewLines,
+                                  resolveWord: wordAction, reviewedProvisional: captions.reviewedProvisional,
+                                  saveWording: editAction,
+                                  collapse: { captions.setWindowExpanded(false) },
+                                  dismiss: captions.closeWindow)
+            } else {
+                CompactCaptionCard(confirmed: confirmed, partial: partial, status: captions.status) {
+                    captions.setWindowExpanded(true)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .overlay {
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(.primary.opacity(0.13), lineWidth: 1)
+                .allowsHitTesting(false)
+        }
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: captions.windowExpanded)
+        .id(captions.documentID)
+    }
+}

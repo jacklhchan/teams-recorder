@@ -166,6 +166,8 @@ struct RecordingControllerPanelPresenterFactory:
 final class RecordingControllerPanelPresenter: RecordingControllerPresenting {
     private let panel = RecordingControllerPanel()
     private var hostingView: NSHostingView<RecordingControllerView>?
+    private var screenRequested = false
+    private var screenObservation: AnyCancellable?
     private var panelState: FloatingPanelPresentationState = .expanded
 
     var panelFrame: NSRect { panel.frame }
@@ -202,12 +204,19 @@ final class RecordingControllerPanelPresenter: RecordingControllerPresenting {
         panel.contentView = hostingView
         self.hostingView = hostingView
 
+        screenObservation = model.$isTeamsScreenCaptureRequested.removeDuplicates()
+            .sink { [weak self] requested in
+                guard let self else { return }
+                self.screenRequested = requested
+                self.setPresentation(self.panelState)
+            }
         setPresentation(.expanded)
         panel.positionNearPointer()
-        panel.orderFrontRegardless()
+        panel.orderFront(nil)
     }
 
     func dismiss() {
+        screenObservation = nil
         panel.orderOut(nil)
         hostingView = nil
         panel.contentView = nil
@@ -216,7 +225,7 @@ final class RecordingControllerPanelPresenter: RecordingControllerPresenting {
     func setPresentation(_ state: FloatingPanelPresentationState) {
         panelState = state
         let targetContentSize = state == .expanded
-            ? RecordingControllerPanel.panelSize
+            ? RecordingControllerPanel.expandedSize(screenRequested: screenRequested)
             : FloatingPanelLayout.collapsedSize
         panel.setFrame(
             FloatingPanelLayout.frame(
@@ -239,6 +248,9 @@ final class RecordingControllerPanelPresenter: RecordingControllerPresenting {
 @MainActor
 final class RecordingControllerPanel: NSPanel {
     static let panelSize = NSSize(width: 390, height: 180)
+    static func expandedSize(screenRequested: Bool) -> NSSize {
+        NSSize(width: 390, height: screenRequested ? 350 : 180)
+    }
     private static let screenInset: CGFloat = 16
 
     init() {
@@ -248,11 +260,11 @@ final class RecordingControllerPanel: NSPanel {
             backing: .buffered,
             defer: false
         )
-        level = .floating
+        level = .normal
         isReleasedWhenClosed = false
         hidesOnDeactivate = false
         becomesKeyOnlyIfNeeded = true
-        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        collectionBehavior = [.managed]
         isMovableByWindowBackground = true
     }
 
@@ -318,7 +330,8 @@ struct RecordingControllerView: View {
                 isMicrophoneMuted: recorder.micMuted,
                 isLocalMicrophoneMuted: model.localMicMuted,
                 panelState: panelState,
-                togglePanel: togglePanel
+                togglePanel: togglePanel,
+                screenThumbnail: recorder.screenThumbnail
             )
         }
     }
@@ -357,6 +370,7 @@ struct RecordingControllerPanelContent: View {
     let isLocalMicrophoneMuted: Bool
     let panelState: FloatingPanelPresentationState
     let togglePanel: () -> Void
+    let screenThumbnail: CGImage?
 
     init(
         presentation: RecordingControllerPresentation,
@@ -370,7 +384,8 @@ struct RecordingControllerPanelContent: View {
         isMicrophoneMuted: Bool,
         isLocalMicrophoneMuted: Bool,
         panelState: FloatingPanelPresentationState,
-        togglePanel: @escaping () -> Void = {}
+        togglePanel: @escaping () -> Void = {},
+        screenThumbnail: CGImage? = nil
     ) {
         self.presentation = presentation
         self.stop = stop
@@ -384,6 +399,7 @@ struct RecordingControllerPanelContent: View {
         self.isLocalMicrophoneMuted = isLocalMicrophoneMuted
         self.panelState = panelState
         self.togglePanel = togglePanel
+        self.screenThumbnail = screenThumbnail
     }
 
     var body: some View {
@@ -576,10 +592,36 @@ struct RecordingControllerPanelContent: View {
                 .quaternary,
                 in: RoundedRectangle(cornerRadius: 16, style: .continuous)
             )
+            if presentation.screenRequested {
+                VStack(spacing: 4) {
+                    Group {
+                        if let screenThumbnail {
+                            Image(decorative: screenThumbnail, scale: 1)
+                                .resizable()
+                                .aspectRatio(contentMode: .fit)
+                        } else {
+                            Text("Waiting for recorded screen preview…")
+                                .font(.caption)
+                                .foregroundStyle(.white)
+                        }
+                    }
+                    .frame(width: 240, height: 135)
+                    .background(.black)
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                    .accessibilityLabel("Recorded screen preview")
+                    .accessibilityIdentifier("recording-controller-screen-thumbnail")
+                    .background(RecorderPanelRenderLocationMarker(
+                        productionIdentifier: "recording-controller-screen-thumbnail"))
+                    Text("Recording preview · updates about every 3 seconds")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
-        .frame(width: 390, height: 180)
+        .frame(width: 390, height: RecordingControllerPanel.expandedSize(
+            screenRequested: presentation.screenRequested).height)
         .recorderGlassSurface(.navigation)
     }
 

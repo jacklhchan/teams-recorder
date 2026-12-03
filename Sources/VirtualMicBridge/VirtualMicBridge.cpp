@@ -1,4 +1,6 @@
 #include "VirtualMicBridge.h"
+#include "VirtualMicDescriptorBroker.hpp"
+#include <SystemConfiguration/SystemConfiguration.h>
 
 #include <algorithm>
 #include <atomic>
@@ -58,6 +60,7 @@ struct alignas(64) VMSharedRegion {
 };
 
 struct VMProducerHandle {
+    vmipc::Broker *broker;
     int fd;
     int lockFd;
     size_t mappedBytes;
@@ -68,6 +71,8 @@ struct VMProducerHandle {
 };
 
 struct VMConsumerHandle {
+    int lifetimeFd;
+    uint32_t capacityFrames;
     int fd;
     size_t mappedBytes;
     const VMSharedRegion *region;
@@ -86,7 +91,7 @@ constexpr uint32_t kConnectedFlag = 1U << 1;
 constexpr uint32_t kMaxStableReadAttempts = 4U;
 constexpr uint32_t kMaxControlTransitionAttempts = 8U;
 constexpr size_t kSharedHeaderBytes = offsetof(VMSharedRegion, slots);
-constexpr mode_t kSharedMemoryPermissions = S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH;
+constexpr mode_t kSharedMemoryPermissions = S_IRUSR | S_IWUSR;
 
 static_assert(sizeof(float) == sizeof(uint32_t), "Float32 contract required");
 static_assert(__atomic_always_lock_free(sizeof(uint32_t), 0), "uint32 shared atomics must be lock-free");
@@ -108,24 +113,15 @@ uint64_t gProcessGeneration = 1U;
 pthread_once_t gAtForkOnce = PTHREAD_ONCE_INIT;
 int gAtForkStatus = 0;
 pthread_mutex_t gLocalOwnerTokensMutex = PTHREAD_MUTEX_INITIALIZER;
-pthread_mutex_t gSharedMemoryCreateMutex = PTHREAD_MUTEX_INITIALIZER;
+
 uint64_t gLocalOwnerTokens[256] = {};
 
-void atForkPrepare() {
-    (void)pthread_mutex_lock(&gSharedMemoryCreateMutex);
-}
-
-void atForkParent() {
-    (void)pthread_mutex_unlock(&gSharedMemoryCreateMutex);
-}
-
 void atForkChild() {
-    (void)pthread_mutex_unlock(&gSharedMemoryCreateMutex);
     (void)__atomic_fetch_add(&gProcessGeneration, uint64_t{1}, __ATOMIC_RELAXED);
 }
 
 void registerAtForkOnce() {
-    gAtForkStatus = pthread_atfork(atForkPrepare, atForkParent, atForkChild);
+    gAtForkStatus = pthread_atfork(nullptr, nullptr, atForkChild);
 }
 
 VMStatus ensureAtForkRegistered() {
@@ -198,6 +194,8 @@ constexpr uint32_t kTestHookWriteAfterSnapshot = 1U;
 std::atomic<VMBridgeTestHook> gWriteAfterSnapshotHook{nullptr};
 std::atomic<void *> gWriteAfterSnapshotContext{nullptr};
 std::atomic<bool> gForceFinalReadSnapshotFailure{false};
+std::atomic<VMBridgeTestHook> gReadBeforeFinalSnapshotHook{nullptr};
+std::atomic<void *> gReadBeforeFinalSnapshotContext{nullptr};
 
 void runWriteAfterSnapshotHook() {
     VMBridgeTestHook hook = gWriteAfterSnapshotHook.load(std::memory_order_acquire);
@@ -315,7 +313,7 @@ VMStatus verifySharedMemoryMode(int fd) {
     if (fstat(fd, &statBuffer) != 0) {
         return VM_STATUS_SYSTEM_ERROR;
     }
-    return ((statBuffer.st_mode & 0777) == kSharedMemoryPermissions)
+    return (statBuffer.st_uid == geteuid() && (statBuffer.st_mode & 0777) == kSharedMemoryPermissions)
                ? VM_STATUS_OK
                : VM_STATUS_PERMISSION_ERROR;
 }
@@ -345,18 +343,7 @@ VMStatus validateExistingSharedMemoryPermissions(int fd) {
 }
 
 int createSharedMemoryObjectWithExactMode(const char *shmName) {
-    const int lockStatus = pthread_mutex_lock(&gSharedMemoryCreateMutex);
-    if (lockStatus != 0) {
-        errno = lockStatus;
-        return -1;
-    }
-    const mode_t previousMask = umask(0);
-    const int fd = shm_open(shmName, O_RDWR | O_CREAT | O_EXCL, kSharedMemoryPermissions);
-    const int savedErrno = errno;
-    (void)umask(previousMask);
-    (void)pthread_mutex_unlock(&gSharedMemoryCreateMutex);
-    errno = savedErrno;
-    return fd;
+    return shm_open(shmName, O_RDWR | O_CREAT | O_EXCL, kSharedMemoryPermissions);
 }
 
 uint64_t makeOwnerToken() {
@@ -366,10 +353,6 @@ uint64_t makeOwnerToken() {
 }
 
 VMSlot *slotForSequence(VMSharedRegion *region, uint64_t sequence) {
-    return &region->slots[sequence % region->capacityFrames];
-}
-
-const VMSlot *slotForSequence(const VMSharedRegion *region, uint64_t sequence) {
     return &region->slots[sequence % region->capacityFrames];
 }
 
@@ -388,6 +371,7 @@ bool tryReadControlSnapshot(const VMSharedRegion *region,
         }
         const uint64_t gate = atomicLoad(&region->controlGate, __ATOMIC_ACQUIRE);
         const uint64_t startSequence = atomicLoad(&region->generationStartSequence, __ATOMIC_ACQUIRE);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
         const uint64_t versionAfter = atomicLoad(&region->controlVersion, __ATOMIC_ACQUIRE);
         if (versionBefore == versionAfter && (versionAfter & 1U) == 0U) {
             *outGate = gate;
@@ -522,13 +506,13 @@ uint64_t hashShmName(const char *shmName) {
     return hash;
 }
 
-VMStatus acquireProducerLease(const char *shmName, int shmFd, int *outLockFd) {
+VMStatus acquireProducerLease(const char *shmName, int shmFd, int *outLockFd, bool stableLease = false) {
     if (!isValidName(shmName) || shmFd < 0 || outLockFd == nullptr) {
         return VM_STATUS_INVALID_ARGUMENT;
     }
     *outLockFd = -1;
 
-    VMStatus status = tryLockFd(shmFd);
+    VMStatus status = stableLease ? VM_STATUS_SYSTEM_ERROR : tryLockFd(shmFd);
     if (status == VM_STATUS_OK || status == VM_STATUS_BUSY) {
         return status;
     }
@@ -542,9 +526,15 @@ VMStatus acquireProducerLease(const char *shmName, int shmFd, int *outLockFd) {
         return VM_STATUS_SYSTEM_ERROR;
     }
 
-    const int lockFd = open(lockPath, O_RDWR | O_CREAT, 0600);
+    const int lockFd = open(lockPath, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (lockFd < 0) {
         return VM_STATUS_SYSTEM_ERROR;
+    }
+    struct stat lockInfo {};
+    if (fstat(lockFd, &lockInfo) != 0 || !S_ISREG(lockInfo.st_mode) || lockInfo.st_uid != geteuid()
+        || (lockInfo.st_mode & 0777) != 0600 || lockInfo.st_nlink != 1) {
+        close(lockFd);
+        return VM_STATUS_PERMISSION_ERROR;
     }
     status = tryLockFd(lockFd);
     if (status != VM_STATUS_OK) {
@@ -714,6 +704,7 @@ bool tryReadSlotSample(const VMSlot *slot, uint64_t expectedSequence, uint32_t e
     const uint64_t sequence = atomicLoad(&slot->sequence, __ATOMIC_RELAXED);
     const uint32_t generation = atomicLoad(&slot->generation, __ATOMIC_RELAXED);
     const uint32_t sampleBits = atomicLoad(&slot->sampleBits, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
     const uint64_t versionAfter = atomicLoad(&slot->version, __ATOMIC_ACQUIRE);
     if (versionBefore != versionAfter ||
         (versionAfter & 1U) != 0U ||
@@ -795,7 +786,7 @@ VMStatus createOrOpenProducerRegion(const char *shmName,
     return VM_STATUS_OK;
 }
 
-VMStatus openConsumerRegion(const char *shmName,
+VMStatus openConsumerRegion(const char *shmName, uid_t expectedOwner, bool useBroker, int *lifetimeFd,
                             int *outFd,
                             VMSharedRegion **outRegion,
                             size_t *outMappedBytes) {
@@ -803,7 +794,7 @@ VMStatus openConsumerRegion(const char *shmName,
         return VM_STATUS_INVALID_ARGUMENT;
     }
 
-    const int fd = shm_open(shmName, O_RDONLY, 0600);
+    const int fd = useBroker ? vmipc::receiveReadDescriptor(expectedOwner, lifetimeFd) : shm_open(shmName, O_RDONLY, 0600);
     if (fd < 0) {
         return VM_STATUS_SYSTEM_ERROR;
     }
@@ -814,6 +805,10 @@ VMStatus openConsumerRegion(const char *shmName,
         return VM_STATUS_SYSTEM_ERROR;
     }
 
+    if (statBuffer.st_uid != expectedOwner || (statBuffer.st_mode & 0777) != kSharedMemoryPermissions) {
+        close(fd);
+        return VM_STATUS_PERMISSION_ERROR;
+    }
     void *mapping = mmap(nullptr,
                          static_cast<size_t>(statBuffer.st_size),
                          PROT_READ,
@@ -857,9 +852,10 @@ void fillProducerStats(const VMSharedRegion *region, VMBridgeStats *outStats) {
 
 void fillConsumerStats(const VMConsumerHandle *consumer, VMBridgeStats *outStats) {
     fillProducerStats(consumer->region, outStats);
+    outStats->capacityFrames = consumer->capacityFrames;
     const uint64_t writeSequence = outStats->writeSequence;
     const uint64_t backlog = (writeSequence > consumer->readCursor) ? (writeSequence - consumer->readCursor) : 0U;
-    outStats->availableFrames = static_cast<uint32_t>(std::min<uint64_t>(backlog, consumer->region->capacityFrames));
+    outStats->availableFrames = static_cast<uint32_t>(std::min<uint64_t>(backlog, consumer->capacityFrames));
     outStats->overrunCount = consumer->overrunCount;
     outStats->underrunCount = consumer->underrunCount;
 }
@@ -869,6 +865,7 @@ void destroyProducerHandle(VMProducerHandle *producer) {
         return;
     }
 
+    if (producer->processGeneration == currentProcessGeneration()) delete producer->broker;
     if (producer->region != nullptr) {
         if (producerOwnsRegion(producer)) {
             (void)applyControlTransition(producer->region,
@@ -893,6 +890,7 @@ void destroyConsumerHandle(VMConsumerHandle *consumer) {
     if (consumer->region != nullptr) {
         munmap(const_cast<VMSharedRegion *>(consumer->region), consumer->mappedBytes);
     }
+    closeFdIfNeeded(consumer->lifetimeFd);
     closeFdIfNeeded(consumer->fd);
     delete consumer;
 }
@@ -905,6 +903,8 @@ VMStatus VMSharedMemoryUnlink(const char *shmName) {
     if (!isValidName(shmName)) {
         return VM_STATUS_INVALID_ARGUMENT;
     }
+    // The production object has no filesystem or POSIX name after creation.
+    if (std::strcmp(shmName, VM_DEFAULT_SHARED_MEMORY_NAME) == 0) return VM_STATUS_OK;
     if (shm_unlink(shmName) != 0 && errno != ENOENT) {
         return VM_STATUS_SYSTEM_ERROR;
     }
@@ -925,6 +925,15 @@ VMStatus VMProducerCreate(const char *shmName,
         return VM_STATUS_INVALID_SAMPLE_RATE;
     }
 
+    const bool systemBridge = std::strcmp(shmName, VM_DEFAULT_SHARED_MEMORY_NAME) == 0;
+    char privateName[32] {};
+    char leaseName[32] {};
+    if (systemBridge) {
+        // An unguessable name exists only long enough to obtain both descriptors.
+        std::snprintf(privateName, sizeof(privateName), "/lmr.%08x%08x%08x", arc4random(), arc4random(), arc4random());
+        std::snprintf(leaseName, sizeof(leaseName), "/lmr.vm2.%u", geteuid());
+        shmName = privateName;
+    }
     VMStatus status = ensureAtForkRegistered();
     if (status != VM_STATUS_OK) {
         return status;
@@ -950,11 +959,28 @@ VMStatus VMProducerCreate(const char *shmName,
         return status;
     }
 
-    status = acquireProducerLease(shmName, fd, &lockFd);
+    struct OwnedReadFd {
+        int value = -1;
+        ~OwnedReadFd() { if (value >= 0) close(value); }
+    } readDescriptor;
+    if (systemBridge) {
+        if (!created) {
+            munmap(region, mappedBytes);
+            close(fd);
+            return VM_STATUS_BUSY;
+        }
+        readDescriptor.value = shm_open(shmName, O_RDONLY, 0);
+        if (shm_unlink(shmName) != 0 || readDescriptor.value < 0) {
+            munmap(region, mappedBytes);
+            close(fd);
+            return VM_STATUS_SYSTEM_ERROR;
+        }
+    }
+    status = acquireProducerLease(systemBridge ? leaseName : shmName, fd, &lockFd, systemBridge);
     if (status != VM_STATUS_OK) {
         munmap(region, mappedBytes);
         close(fd);
-        if (created) {
+        if (created && !systemBridge) {
             shm_unlink(shmName);
         }
         return status;
@@ -969,7 +995,7 @@ VMStatus VMProducerCreate(const char *shmName,
         munmap(region, mappedBytes);
         closeFdIfNeeded(lockFd);
         close(fd);
-        if (created) {
+        if (created && !systemBridge) {
             shm_unlink(shmName);
         }
         return (status == VM_STATUS_OK) ? VM_STATUS_INVALID_ARGUMENT : status;
@@ -980,7 +1006,7 @@ VMStatus VMProducerCreate(const char *shmName,
         munmap(region, mappedBytes);
         closeFdIfNeeded(lockFd);
         close(fd);
-        if (created) {
+        if (created && !systemBridge) {
             shm_unlink(shmName);
         }
         return VM_STATUS_BUSY;
@@ -988,7 +1014,7 @@ VMStatus VMProducerCreate(const char *shmName,
 
     const uint64_t ownerToken = makeOwnerToken();
     VMProducerHandle *producer = new (std::nothrow) VMProducerHandle{
-        fd,
+        nullptr, fd,
         lockFd,
         mappedBytes,
         region,
@@ -999,7 +1025,7 @@ VMStatus VMProducerCreate(const char *shmName,
         munmap(region, mappedBytes);
         closeFdIfNeeded(lockFd);
         close(fd);
-        if (created) {
+        if (created && !systemBridge) {
             shm_unlink(shmName);
         }
         return VM_STATUS_SYSTEM_ERROR;
@@ -1011,7 +1037,7 @@ VMStatus VMProducerCreate(const char *shmName,
         munmap(region, mappedBytes);
         closeFdIfNeeded(lockFd);
         close(fd);
-        if (created) {
+        if (created && !systemBridge) {
             shm_unlink(shmName);
         }
         return status;
@@ -1022,12 +1048,28 @@ VMStatus VMProducerCreate(const char *shmName,
         munmap(region, mappedBytes);
         closeFdIfNeeded(lockFd);
         close(fd);
-        if (created) {
+        if (created && !systemBridge) {
             shm_unlink(shmName);
         }
         return VM_STATUS_SYSTEM_ERROR;
     }
 
+    if (systemBridge) {
+        struct passwd daemonInfo {};
+        struct passwd *found = nullptr;
+        char lookup[4096] {};
+        if (getpwnam_r("_coreaudiod", &daemonInfo, lookup, sizeof(lookup), &found) != 0 || !found) {
+            destroyProducerHandle(producer);
+            return VM_STATUS_PERMISSION_ERROR;
+        }
+        producer->broker = new (std::nothrow) vmipc::Broker();
+        const bool serving = producer->broker && producer->broker->start(readDescriptor.value, geteuid(), found->pw_uid);
+        if (producer->broker) readDescriptor.value = -1;  // Broker owns it even on a failed start.
+        if (!serving) {
+            destroyProducerHandle(producer);
+            return VM_STATUS_SYSTEM_ERROR;
+        }
+    }
     *outProducer = producer;
     return VM_STATUS_OK;
 }
@@ -1152,6 +1194,11 @@ VMStatus VMProducerGetStats(const VMProducerHandle *producer, VMBridgeStats *out
 VMStatus VMConsumerCreate(const char *shmName,
                           uint32_t sampleRate,
                           VMConsumerHandle **outConsumer) {
+    return VMConsumerCreateForUser(shmName, sampleRate, static_cast<uint32_t>(geteuid()), outConsumer);
+}
+
+VMStatus VMConsumerCreateForUser(const char *shmName, uint32_t sampleRate, uint32_t ownerUID,
+                                 VMConsumerHandle **outConsumer) {
     if (outConsumer != nullptr) {
         *outConsumer = nullptr;
     }
@@ -1165,8 +1212,22 @@ VMStatus VMConsumerCreate(const char *shmName,
     int fd = -1;
     VMSharedRegion *region = nullptr;
     size_t mappedBytes = 0U;
-    VMStatus status = openConsumerRegion(shmName, &fd, &region, &mappedBytes);
+    uid_t owner = geteuid();
+    bool useBroker = false;
+    int lifetimeFd = -1;
+    if (std::strcmp(shmName, VM_DEFAULT_SHARED_MEMORY_NAME) == 0) {
+        CFStringRef name = SCDynamicStoreCopyConsoleUser(nullptr, &owner, nullptr);
+        if (!name || owner == 0 || owner == static_cast<uid_t>(-1)) {
+            if (name) CFRelease(name);
+            return VM_STATUS_PERMISSION_ERROR;
+        }
+        CFRelease(name);
+        useBroker = true;
+    }
+    if (owner != ownerUID) return VM_STATUS_PERMISSION_ERROR;
+    VMStatus status = openConsumerRegion(shmName, owner, useBroker, &lifetimeFd, &fd, &region, &mappedBytes);
     if (status != VM_STATUS_OK) {
+        closeFdIfNeeded(lifetimeFd);
         return status;
     }
 
@@ -1174,6 +1235,7 @@ VMStatus VMConsumerCreate(const char *shmName,
     if (status != VM_STATUS_OK) {
         munmap(region, mappedBytes);
         close(fd);
+        closeFdIfNeeded(lifetimeFd);
         return status;
     }
 
@@ -1182,13 +1244,24 @@ VMStatus VMConsumerCreate(const char *shmName,
     if (!readControlSnapshotBlocking(region, &controlGate, &generationStart)) {
         munmap(region, mappedBytes);
         close(fd);
+        closeFdIfNeeded(lifetimeFd);
         return VM_STATUS_SYSTEM_ERROR;
     }
     const uint64_t writeSequence = atomicLoad(&region->writeSequence, __ATOMIC_ACQUIRE);
     (void)generationStart;
 
+    // Keep a local, bounds-checked copy. Darwin rounds shared memory sizes
+    // up to whole pages; padding is not part of the producer's ring.
+    const uint32_t slotCount = atomicLoad(&region->capacityFrames, __ATOMIC_ACQUIRE);
+    const size_t maximumSlots = (mappedBytes - kSharedHeaderBytes) / sizeof(VMSlot);
+    if (slotCount == 0 || slotCount > maximumSlots) {
+        munmap(region, mappedBytes);
+        close(fd);
+        closeFdIfNeeded(lifetimeFd);
+        return VM_STATUS_ABI_MISMATCH;
+    }
     VMConsumerHandle *consumer = new (std::nothrow) VMConsumerHandle{
-        fd,
+        lifetimeFd, slotCount, fd,
         mappedBytes,
         region,
         writeSequence,
@@ -1198,11 +1271,18 @@ VMStatus VMConsumerCreate(const char *shmName,
     if (consumer == nullptr) {
         munmap(region, mappedBytes);
         close(fd);
+        closeFdIfNeeded(lifetimeFd);
         return VM_STATUS_SYSTEM_ERROR;
     }
 
     *outConsumer = consumer;
     return VM_STATUS_OK;
+}
+
+bool VMConsumerNeedsReconnect(const VMConsumerHandle *consumer) {
+    if (!consumer || consumer->lifetimeFd < 0) return false;
+    struct pollfd signal {consumer->lifetimeFd, POLLIN, 0};
+    return poll(&signal, 1, 0) > 0 && signal.revents != 0;
 }
 
 void VMConsumerDestroy(VMConsumerHandle *consumer) {
@@ -1246,8 +1326,8 @@ VMStatus VMConsumerReadFrames(VMConsumerHandle *consumer,
     }
 
     const uint64_t writeSequence = atomicLoad(&region->writeSequence, __ATOMIC_ACQUIRE);
-    const uint64_t oldestSequence = (writeSequence > region->capacityFrames)
-        ? (writeSequence - region->capacityFrames)
+    const uint64_t oldestSequence = (writeSequence > consumer->capacityFrames)
+        ? (writeSequence - consumer->capacityFrames)
         : 0U;
     if (localCursor < oldestSequence) {
         localOverrun += oldestSequence - localCursor;
@@ -1261,7 +1341,7 @@ VMStatus VMConsumerReadFrames(VMConsumerHandle *consumer,
     uint32_t consumedFrames = 0U;
     for (; consumedFrames < readableFrames; ++consumedFrames) {
         const uint64_t sequence = localCursor + consumedFrames;
-        const VMSlot *slot = slotForSequence(region, sequence);
+        const VMSlot *slot = &region->slots[sequence % consumer->capacityFrames];
         float sample = 0.0F;
         if (!tryReadSlotSample(slot, sequence, localGeneration, &sample)) {
             break;
@@ -1273,6 +1353,9 @@ VMStatus VMConsumerReadFrames(VMConsumerHandle *consumer,
     uint64_t gateAfter = 0U;
     uint64_t startAfter = 0U;
 #ifdef VM_BRIDGE_TESTING
+    if (auto hook = gReadBeforeFinalSnapshotHook.load(std::memory_order_acquire)) {
+        hook(gReadBeforeFinalSnapshotContext.load(std::memory_order_acquire));
+    }
     const bool forceFinalReadSnapshotFailure = gForceFinalReadSnapshotFailure.load(std::memory_order_acquire);
 #else
     constexpr bool forceFinalReadSnapshotFailure = false;
@@ -1314,7 +1397,10 @@ VMStatus VMConsumerGetStats(const VMConsumerHandle *consumer, VMBridgeStats *out
 
 #ifdef VM_BRIDGE_TESTING
 void VMBridgeTestSetHook(uint32_t hookId, VMBridgeTestHook hook, void *context) {
-    if (hookId == kTestHookWriteAfterSnapshot) {
+    if (hookId == 2U) {
+        gReadBeforeFinalSnapshotContext.store(context, std::memory_order_release);
+        gReadBeforeFinalSnapshotHook.store(hook, std::memory_order_release);
+    } else if (hookId == kTestHookWriteAfterSnapshot) {
         gWriteAfterSnapshotContext.store(context, std::memory_order_release);
         gWriteAfterSnapshotHook.store(hook, std::memory_order_release);
     }

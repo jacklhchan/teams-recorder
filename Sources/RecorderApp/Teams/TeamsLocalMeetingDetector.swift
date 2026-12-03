@@ -4,6 +4,7 @@ enum TeamsLocalMeetingDetectionState: Equatable, Sendable {
     case detected(TeamsWindowConfidence)
     case ending(secondsRemaining: Int)
     case ambiguous
+    case windowUnavailable
 }
 
 enum TeamsLocalMeetingObservation: Equatable, Sendable {
@@ -32,7 +33,8 @@ struct TeamsLocalMeetingDetector {
     }
 
     mutating func observe(
-        _ observation: TeamsLocalMeetingObservation
+        _ observation: TeamsLocalMeetingObservation,
+        isRecording: Bool = false
     ) -> TeamsLocalMeetingUpdate {
         switch observation {
         case .unknown:
@@ -43,6 +45,13 @@ struct TeamsLocalMeetingDetector {
             state = .ambiguous
             return update()
         case .resolved(.waiting):
+            // A hidden/minimized/sharing window is not evidence that a call ended.
+            // Keep the detected session latched until it returns or is explicitly reset.
+            if meetingIsDetected && isRecording {
+                missingCount = 0
+                state = .windowUnavailable
+                return update()
+            }
             return observeMissingWindow()
         case .resolved(.ready(let match)):
             return observeReadyWindow(match)

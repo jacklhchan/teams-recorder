@@ -53,6 +53,12 @@ struct AudioFrameBlock: Equatable {
     }
 }
 
+/// Time-aligned source samples after the recorder mute gate, before mix gain.
+struct CaptionAudioBlock {
+    let microphone: [Float]
+    let system: [Float]
+}
+
 struct MixedAudioBlock: Equatable {
     let startFrame: Int64
     let left: [Float]

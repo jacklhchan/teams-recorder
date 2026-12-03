@@ -33,4 +33,6 @@ target_compile_definitions(virtual_mic_bridge_tests PRIVATE
   VM_BRIDGE_TESTING
 )
 
+target_link_libraries(virtual_mic_bridge_tests PRIVATE "-framework SystemConfiguration" "-framework CoreFoundation")
+
 add_test(NAME virtual_mic_bridge_tests COMMAND virtual_mic_bridge_tests)

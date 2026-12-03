@@ -27,6 +27,10 @@ enum AudioDeviceManager {
         devices(scope: kAudioDevicePropertyScopeOutput)
     }
 
+    static func modelUID(for deviceID: AudioDeviceID) -> String? {
+        stringProperty(kAudioDevicePropertyModelUID, for: deviceID)
+    }
+
     static func defaultInputDeviceID() -> AudioDeviceID? {
         defaultDeviceID(selector: kAudioHardwarePropertyDefaultInputDevice)
     }
@@ -117,6 +121,6 @@ enum AudioDeviceManager {
         var value: Unmanaged<CFString>?
         let status = AudioObjectGetPropertyData(deviceID, &address, 0, nil, &dataSize, &value)
         guard status == noErr, let value else { return nil }
-        return value.takeUnretainedValue() as String
+        return value.takeRetainedValue() as String
     }
 }

@@ -13,9 +13,21 @@ struct DotManualSharingClient {
     }, openURL: { NSWorkspace.shared.open($0) })
 }
 
+enum DotHandoffRoute: Equatable, Sendable {
+    case manualCopy, pluginOutbox
+}
+
 struct DotShareSubmissionOutcome {
-    let accepted: Bool
     let message: String
+    let requestID: String?
+    let route: DotHandoffRoute?
+    var accepted: Bool { route != nil }
+
+    fileprivate init(_ message: String, requestID: String? = nil, route: DotHandoffRoute? = nil) {
+        self.message = message
+        self.requestID = requestID
+        self.route = route
+    }
 }
 
 @MainActor
@@ -24,30 +36,40 @@ final class DotSharingFeatureModel: ObservableObject {
     @Published private(set) var status = "Review the transcript, copy the complete message, then paste it into Your dot and press Send."
     let store: DotShareOutbox
     let privacyPolicy: PrivacyModePolicy
+    // A signed callback alone cannot confirm that Your dot read the full
+    // transcript and replied. The live integration has not passed that check.
+    let pluginHandoffAvailable: Bool
     private var active = false
     private let manualSharingClient: DotManualSharingClient
 
     init(store: DotShareOutbox, privacyPolicy: PrivacyModePolicy,
-         manualSharingClient: DotManualSharingClient? = nil) {
+         manualSharingClient: DotManualSharingClient? = nil, pluginHandoffAvailable: Bool = false) {
+        self.pluginHandoffAvailable = pluginHandoffAvailable
         self.store = store
         self.privacyPolicy = privacyPolicy
         self.manualSharingClient = manualSharingClient ?? .live
     }
 
+    /// Call after the user confirms this exact meeting, task, and transcript snapshot.
+    func handoffConfirmed(_ request: DotShareRequest) async -> DotShareSubmissionOutcome {
+        if pluginHandoffAvailable { return await enqueueConfirmed(request) }
+        return prepareManualSend(request)
+    }
+
     func prepareManualSend(_ request: DotShareRequest) -> DotShareSubmissionOutcome {
         guard privacyPolicy.admitThirdPartyProcessing() == .allowed else {
-            return .init(accepted: false, message: PrivacyModePolicy.localOnlyMessage)
+            return .init(PrivacyModePolicy.localOnlyMessage)
         }
         do { try request.validate() }
-        catch { return .init(accepted: false, message: error.localizedDescription) }
+        catch { return .init(error.localizedDescription) }
         guard manualSharingClient.copyText(request.manualMessage) else {
-            return .init(accepted: false, message: "Could not copy the message. Try again.")
+            return .init("Could not copy the message. Try again.")
         }
         let opened = manualSharingClient.openURL(URL(string: "https://chatgpt.com/dots/home")!)
         status = opened
             ? "Copied the complete message. Paste it into Your dot and press Send."
             : "Copied the complete message. Open Your dot, paste it and press Send."
-        return .init(accepted: true, message: status)
+        return .init(status, requestID: request.id, route: .manualCopy)
     }
 
     func start() {
@@ -61,9 +83,9 @@ final class DotSharingFeatureModel: ObservableObject {
         catch { status = error.localizedDescription }
     }
 
-    func submit(_ request: DotShareRequest) async -> DotShareSubmissionOutcome {
+    private func enqueueConfirmed(_ request: DotShareRequest) async -> DotShareSubmissionOutcome {
         guard privacyPolicy.admitThirdPartyProcessing() == .allowed else {
-            return .init(accepted: false, message: PrivacyModePolicy.localOnlyMessage)
+            return .init(PrivacyModePolicy.localOnlyMessage)
         }
         active = true
         do {
@@ -72,10 +94,10 @@ final class DotSharingFeatureModel: ObservableObject {
             let receipt = try await Task.detached(priority: .utility) { try store.enqueue(request) }.value
             status = privacyPolicy.isEnabled ? "Queued locally. Privacy Mode pauses sharing." : receipt.message
             await refresh()
-            return .init(accepted: true, message: status)
+            return .init(status, requestID: receipt.id, route: .pluginOutbox)
         } catch {
             status = error.localizedDescription
-            return .init(accepted: false, message: status)
+            return .init(status)
         }
     }
 

@@ -45,6 +45,12 @@ def identifier(value):
     return value
 
 
+def snapshot_id(title, start, zone, instructions, transcript_sha, byte_count):
+    fields = ["1", title, start, zone, instructions, transcript_sha, str(byte_count)]
+    key = "".join(f"{len(field.encode())}:{field}" for field in fields)
+    return hashlib.sha256(key.encode()).hexdigest()
+
+
 class Disk:
     def __init__(self, root):
         self.root = Path(root).expanduser().absolute()
@@ -200,9 +206,8 @@ class Bridge:
             if date.tzinfo is None or date.utcoffset() != date.astimezone(ZoneInfo(zone)).utcoffset():
                 raise ValueError()
             sha = hashlib.sha256(encoded).hexdigest()
-            fields = ["1", title, start, zone, instructions, sha, str(len(encoded))]
-            key = "".join(f"{len(field.encode())}:{field}" for field in fields)
-            if value["schema_version"] != 1 or value["id"] != request_id or value["id"] != hashlib.sha256(key.encode()).hexdigest() or value["transcript_sha256"] != sha or value["transcript_byte_count"] != len(encoded):
+            expected_id = snapshot_id(title, start, zone, instructions, sha, len(encoded))
+            if value["schema_version"] != 1 or value["id"] != request_id or value["id"] != expected_id or value["transcript_sha256"] != sha or value["transcript_byte_count"] != len(encoded):
                 raise ValueError()
         except (ValueError, KeyError, TypeError, UnicodeError):
             raise ValueError("The confirmed transcript snapshot is invalid or has changed.") from None
@@ -450,10 +455,38 @@ TOOLS = [
 ]
 
 
+def create_synthetic_probe(folder):
+    # Exclusive creation prevents accidentally enabling or seeding a real outbox.
+    Path(folder).mkdir(mode=0o700, exist_ok=False)
+    disk = Disk(folder)
+    first, last = ("fixture-" + secrets.token_hex(8) for _ in range(2))
+    text = first + "\n" + "Synthetic fixture row.\n" * 600 + last
+    title = "Recorder synthetic callback check"
+    task = "Reply with the first and last fixture markers, meeting date/time, time zone and request ID."
+    start = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    encoded = text.encode()
+    sha = hashlib.sha256(encoded).hexdigest()
+    request_id = snapshot_id(title, start, "UTC", task, sha, len(encoded))
+    disk.write(f"requests/{request_id}.json", dict(schema_version=1, id=request_id, meeting_title=title,
+               meeting_started_at=start, meeting_time_zone="UTC", instructions=task, transcript=text,
+               transcript_sha256=sha, transcript_byte_count=len(encoded), created_at=start))
+    disk.write("policy.json", dict(schema_version=1, enabled=True))
+    return dict(id=request_id, first_marker=first, last_marker=last, meeting_started_at=start, meeting_time_zone="UTC")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--outbox", default=str(Path.home() / "Library/Application Support/Local Meeting Recorder/Your dot"))
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--create-synthetic-probe", metavar="NEW_DIRECTORY",
+                      help="Create a fresh synthetic outbox, print expected reply fields and exit.")
+    mode.add_argument("--outbox", default=str(Path.home() / "Library/Application Support/Local Meeting Recorder/Your dot"))
     args = parser.parse_args()
+    if args.create_synthetic_probe:
+        try:
+            print(json.dumps(create_synthetic_probe(args.create_synthetic_probe)))
+        except (OSError, ValueError) as error:
+            parser.exit(1, f"Could not create isolated probe: {error}\n")
+        return
     bridge = Bridge(args.outbox)
     # One bridge worker per outbox, including when a tunnel starts several
     # stdio processes. Other processes can still answer read-only MCP requests.

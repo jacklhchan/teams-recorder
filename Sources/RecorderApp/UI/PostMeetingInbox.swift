@@ -1,0 +1,198 @@
+import Combine
+import SwiftUI
+
+private struct PostMeetingNotificationsKey: EnvironmentKey {
+    static let defaultValue: PostMeetingNotifications? = nil
+}
+
+extension EnvironmentValues {
+    var postMeetingNotifications: PostMeetingNotifications? {
+        get { self[PostMeetingNotificationsKey.self] }
+        set { self[PostMeetingNotificationsKey.self] = newValue }
+    }
+}
+
+struct PostMeetingInbox: View {
+    @ObservedObject var model: AppModel
+    @Environment(\.postMeetingNotifications) private var notifications
+    @State private var selectedID: UUID?
+    @State private var review: PostMeetingPreview?
+    @State private var feedback: String?
+
+    private var jobs: [TeamsPostMeetingJob] {
+        model.postMeetingJobs.filter { $0.stage != .completed && $0.stage != .skipped }
+    }
+
+    private var selected: TeamsPostMeetingJob? {
+        jobs.first { $0.id == selectedID } ?? jobs.first { $0.stage == .ready } ?? jobs.first
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            if let job = selected {
+                HStack(spacing: 10) {
+                    Image(systemName: "text.bubble").foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(label(job.stage)).font(.subheadline.weight(.semibold))
+                        Text(job.errorMessage ?? title(job)).lineLimit(2).font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 4)
+                    if jobs.count > 1 {
+                        Menu("\(jobs.count) meetings") {
+                            ForEach(jobs, id: \.id) { entry in
+                                Button("\(title(entry)) · \(label(entry.stage))") { selectedID = entry.id }
+                            }
+                        }.fixedSize()
+                    }
+                    if job.stage == .ready {
+                        Button("Review…") { openReview(job.id) }
+                            .accessibilityIdentifier("recorder.teams.post-meeting.review")
+                    } else if job.stage == .needsAttention {
+                        Button("Retry") { model.retryPostMeeting(job.id) }
+                    }
+                    Button("Skip") { model.skipPostMeeting(job.id) }
+                        .help("Skip this meeting without sharing its transcript")
+                }
+                .padding(.horizontal, 12).padding(.vertical, 7)
+            }
+            if let feedback {
+                HStack {
+                    Text(feedback).font(.callout).textSelection(.enabled)
+                    Spacer()
+                    Button { self.feedback = nil } label: { Image(systemName: "xmark") }
+                        .buttonStyle(.borderless).accessibilityLabel("Dismiss status")
+                }.padding(.horizontal, 12).padding(.vertical, 5)
+            }
+            if selected != nil || feedback != nil { Divider() }
+        }
+        .sheet(item: $review) { item in
+            PostMeetingReviewSheet(
+                preview: item, instructions: model.housekeepingInstructions,
+                pluginAvailable: model.dotSharingFeature.pluginHandoffAvailable,
+                localOnly: model.privacyModeEnabled,
+                openTranscript: { try openEditableTranscript(item.id) },
+                reload: { try model.postMeetingTranscript(item.id) },
+                confirm: { displayed in
+                    if await model.confirmPostMeeting(item.id, expectedTranscript: displayed) {
+                        feedback = model.statusMessage
+                        review = nil
+                        return nil
+                    }
+                    return model.statusMessage
+                },
+                close: { review = nil }
+            )
+        }
+        .onReceive(notifications?.$requestedReviewID.eraseToAnyPublisher() ?? Just(nil).eraseToAnyPublisher()) { id in
+            guard let id else { return }
+            // @Published sends the new value before committing it. Consume
+            // the request after publication, including a cold-launch request.
+            Task { @MainActor in
+                if notifications?.requestedReviewID == id { routeNotification(id) }
+            }
+        }
+        .onChange(of: jobs.filter { $0.stage == .ready }.map(\.id)) {
+            if let id = review?.id, !jobs.contains(where: { $0.id == id && $0.stage == .ready }) { review = nil }
+        }
+        .onChange(of: model.outputFolder) {
+            review = nil
+            selectedID = nil
+            feedback = nil
+            if let id = notifications?.requestedReviewID { notifications?.consumeReview(id) }
+        }
+    }
+
+    private func openEditableTranscript(_ id: UUID) throws {
+        guard let job = jobs.first(where: { $0.id == id && $0.stage == .ready }) else {
+            throw DotSharingError.unavailable
+        }
+        _ = try model.postMeetingTranscript(id)
+        let session = RecordingSessionStore.session(for: job.folderURL, recordingURL: job.recordingURL)
+        model.openTranscript(for: session)
+    }
+
+    private func openReview(_ id: UUID) {
+        guard let job = jobs.first(where: { $0.id == id && $0.stage == .ready }) else { return }
+        do {
+            let text = try model.postMeetingTranscript(id)
+            feedback = nil
+            selectedID = id
+            review = PostMeetingPreview(id: id, title: title(job), transcript: text,
+                                        meetingStart: job.meetingStart, timeZoneID: job.timezoneID)
+        } catch {
+            feedback = error.localizedDescription
+        }
+    }
+
+    private func routeNotification(_ id: UUID) {
+        notifications?.consumeReview(id)
+        guard jobs.contains(where: { $0.id == id && $0.stage == .ready }) else {
+            feedback = "This meeting is not currently available for review in this workspace."
+            return
+        }
+        openReview(id)
+    }
+
+    private func title(_ job: TeamsPostMeetingJob) -> String {
+        model.sessions.first { $0.folderURL.standardizedFileURL == job.folderURL.standardizedFileURL }?.displayName
+            ?? job.folderURL.lastPathComponent
+    }
+
+    private func label(_ stage: TeamsPostMeetingStage) -> String {
+        switch stage {
+        case .pending: "Teams transcript waiting"
+        case .transcribing: "Preparing Teams transcript"
+        case .ready: "Teams transcript ready to review"
+        case .needsAttention: "Teams transcript needs attention"
+        case .completed: "Completed"
+        case .skipped: "Skipped"
+        }
+    }
+}
+
+struct PostMeetingSettingsControls: View {
+    @ObservedObject var model: AppModel
+    @Environment(\.postMeetingNotifications) private var notifications
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Toggle("Prepare a transcript after Teams meetings", isOn: Binding(
+                get: { model.teamsPostMeetingEnabled }, set: { model.setTeamsPostMeetingEnabled($0) }
+            ))
+            .accessibilityIdentifier("recorder.teams.post-meeting.enabled")
+            .background(RecorderDestinationAccessibilityMarker(identifier: "recorder.teams.post-meeting.enabled.marker"))
+            Text("For automatically recorded Teams meetings, Recorder uses the completed transcript when available. If it is incomplete, enabling this setting allows Recorder to send meeting audio to your configured AI provider. You review each transcript before it goes to Your dot.")
+                .font(.caption).foregroundStyle(.secondary)
+            if model.teamsPostMeetingEnabled {
+                PostMeetingLanguageNote(captions: model.captions)
+                Text("Instructions for Your dot").font(.subheadline)
+                TextField("What should Your dot do with the transcript?", text: Binding(
+                    get: { model.housekeepingInstructions }, set: { model.housekeepingInstructions = $0 }
+                ), axis: .vertical)
+                .lineLimit(2...5).textFieldStyle(.roundedBorder)
+                .accessibilityLabel("Instructions for Your dot")
+            }
+            if let notifications { PostMeetingNotificationToggle(notices: notifications) }
+        }
+    }
+}
+
+private struct PostMeetingLanguageNote: View {
+    @ObservedObject var captions: MeetingCaptions
+    var body: some View {
+        Text("Spoken language uses your Live Transcript setting (\(captions.selectedLanguage.displayName)).")
+            .font(.caption).foregroundStyle(.secondary)
+    }
+}
+
+private struct PostMeetingNotificationToggle: View {
+    @ObservedObject var notices: PostMeetingNotifications
+    var body: some View {
+        Toggle("Notify me when a transcript is ready", isOn: Binding(
+            get: { notices.enabled }, set: { value in Task { await notices.setEnabled(value) } }
+        ))
+        .disabled(notices.requestingPermission)
+        .accessibilityIdentifier("recorder.teams.post-meeting.notifications")
+        if let feedback = notices.feedback { Text(feedback).font(.caption).foregroundStyle(.secondary) }
+    }
+}

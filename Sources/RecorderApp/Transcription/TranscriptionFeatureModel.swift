@@ -90,6 +90,25 @@ final class TranscriptionFeatureModel: ObservableObject {
         coordinator.start(session: session, options: options)
     }
 
+    func startPostMeeting(session: RecordingSession, job: TeamsPostMeetingJob, workspace: URL) {
+        guard !isShutdown else { return }
+        guard thirdPartyProcessingAdmission.admitThirdPartyProcessing() == .allowed else {
+            onStatusMessage?(PrivacyModePolicy.localOnlyMessage)
+            return
+        }
+        // The coordinator snapshots the saved provider when the job starts, even before Settings opens.
+        coordinator.start(session: session, options: .init(language: job.language, prompt: "")) {
+            let copy = Task.detached(priority: .utility) {
+                try TeamsPostMeetingQueue.stageAudio(for: job, in: workspace)
+            }
+            return try await withTaskCancellationHandler {
+                try await copy.value
+            } onCancel: {
+                copy.cancel()
+            }
+        }
+    }
+
     func cancel() { coordinator.cancel() }
 
     func cancelForPrivacyMode() {

@@ -1360,7 +1360,7 @@ private final class AutoMeetingPublicationCoordinator: RecordingPublicationCoord
         items: []
     )
     var onRecoveryCenterSnapshotChange: ((RecoveryCenterSnapshot) -> Void)?
-    var onCompleted: ((RecordingPublicationCompleted) -> Void)?
+    var onCompleted: ((RecordingPublicationCompleted) throws -> Void)?
     private(set) var requests: [RecordingPublicationRequest] = []
 
     func enqueue(_ request: RecordingPublicationRequest) { requests.append(request) }

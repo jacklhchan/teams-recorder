@@ -1,4 +1,6 @@
 import AppKit
+import Combine
+import UserNotifications
 import SwiftUI
 
 enum AppLaunchMode: Equatable {
@@ -23,6 +25,8 @@ struct LocalMeetingRecorderApp: App {
                 TeamsCaptureViabilityProbeView()
             } else {
                 ContentView(model: appDelegate.runtime.model, navigationOverride: $navigation)
+                    .environment(\.postMeetingNotifications, appDelegate.postMeetingNotifications)
+                    .background(PostMeetingWindowOpener(delegate: appDelegate))
                     .background(
                         MainWindowIdentifierView()
                             .frame(width: 0, height: 0)
@@ -73,7 +77,11 @@ struct RecordingMenuButton: View {
     }
 }
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
+    let postMeetingNotifications = PostMeetingNotifications()
+    fileprivate var reopenMainWindow: (() -> Void)?
+    private var postMeetingObservation: AnyCancellable?
     private var runtimeStorage: AppRuntime?
     private let launchMode = AppLaunchMode(arguments: CommandLine.arguments)
 
@@ -87,7 +95,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return runtime
     }
 
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        guard !CommandLine.arguments.contains("--teams-screen-viability-probe"),
+              PostMeetingNotifications.hasNotificationHost else { return }
+        let center = UNUserNotificationCenter.current()
+        center.delegate = self
+        let review = UNNotificationAction(identifier: PostMeetingNotifications.reviewAction,
+                                          title: "Review Transcript", options: [.foreground])
+        let later = UNNotificationAction(identifier: PostMeetingNotifications.laterAction,
+                                         title: "Later", options: [])
+        center.setNotificationCategories([UNNotificationCategory(
+            identifier: PostMeetingNotifications.category, actions: [review, later],
+            intentIdentifiers: [], options: []
+        )])
+    }
+
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter, willPresent notification: UNNotification
+    ) async -> UNNotificationPresentationOptions {
+        notification.request.content.categoryIdentifier == PostMeetingNotifications.category ? [.banner, .list] : []
+    }
+
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse
+    ) async {
+        let request = response.notification.request
+        guard let id = PostMeetingNotifications.reviewID(
+            category: request.content.categoryIdentifier, request: request.identifier, action: response.actionIdentifier
+        ) else { return }
+        await MainActor.run {
+            self.postMeetingNotifications.requestReview(id)
+            NSApp.setActivationPolicy(.regular)
+            if let window = self.mainWindow { window.makeKeyAndOrderFront(nil) }
+            else { self.reopenMainWindow?() }
+            NSApp.activate(ignoringOtherApps: true)
+        }
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
+        if !CommandLine.arguments.contains("--teams-screen-viability-probe") {
+            postMeetingObservation = runtime.model.$postMeetingJobs
+                .map { Set($0.filter { $0.stage == .ready }.map(\.id)) }
+                .removeDuplicates()
+                .sink { [weak self] ids in self?.postMeetingNotifications.updateReadyIDs(ids) }
+        }
         switch launchMode {
         case .interactive:
             NSApp.setActivationPolicy(.regular)
@@ -143,6 +194,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        postMeetingObservation?.cancel()
+        reopenMainWindow = nil
         runtimeStorage?.shutdown()
     }
 
@@ -156,6 +209,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 extension NSUserInterfaceItemIdentifier {
     static let localMeetingRecorderMain =
         NSUserInterfaceItemIdentifier("local-meeting-recorder-main")
+}
+
+private struct PostMeetingWindowOpener: View {
+    let delegate: AppDelegate
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        Color.clear.frame(width: 0, height: 0)
+            .onAppear { delegate.reopenMainWindow = { openWindow(id: "main") } }
+    }
 }
 
 private struct MainWindowIdentifierView: NSViewRepresentable {

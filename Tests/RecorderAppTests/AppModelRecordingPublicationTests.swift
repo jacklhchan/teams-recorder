@@ -4,6 +4,78 @@ import XCTest
 
 @MainActor
 final class AppModelRecordingPublicationTests: XCTestCase {
+    func testPostMeetingOnlyAdmitsNewTeamsAndHonoursPrivacyAndSkip() async throws {
+        let fixture = try AppModelPublicationFixture()
+        let model = fixture.model
+        defer { model.shutdown() }
+        XCTAssertFalse(model.teamsPostMeetingEnabled)
+        model.setTeamsPostMeetingEnabled(true)
+        model.setPrivacyModeEnabled(true)
+        let now = Date()
+        var health = RecordingHealthReport()
+        health.startedAt = now
+        model.captions.selectedLanguage = .english
+        let request = RecordingPublicationRequest(id: UUID(), sessionDirectoryName: "meeting-20261203-140000-teams",
+            destinationIdentity: fixture.destinationStore.identity, workspaceFence: .initial,
+            source: .teamsAutomatic, health: health, metadataWarning: nil)
+        let completion = try fixture.makeDestinationCompletion(for: request)
+        fixture.publication.complete(with: completion)
+        fixture.publication.complete(with: completion)
+        await fixture.settleInitialLibraryLoad()
+        let job = try XCTUnwrap(model.postMeetingJobs.first)
+        XCTAssertEqual(model.postMeetingJobs.count, 1)
+        XCTAssertEqual(job.id, request.id)
+        XCTAssertEqual(job.language, .english)
+        XCTAssertEqual(job.stage, .pending)
+        XCTAssertNil(model.transcribingSessionID)
+        XCTAssertThrowsError(try model.postMeetingTranscript(job.id))
+        model.skipPostMeeting(job.id)
+        fixture.publication.complete(with: completion)
+        XCTAssertTrue(model.postMeetingJobs.isEmpty)
+    }
+
+    func testPublishedTeamsTranscribesThenWaitsForExactPerMeetingConfirmation() async throws {
+        var copies: [String] = []
+        let service = PostMeetingFixtureASR()
+        let profile = try OpenAICompatibleProviderProfile.validated(baseURLText: "https://example.invalid/v1",
+            asrModel: "fixture", llmModel: "fixture", language: "en", prompt: "")
+        let fixture = try AppModelPublicationFixture(provider: RecordingProviderRepository(profile: profile, hasAPIKey: true),
+            service: service, dot: .init(copyText: { copies.append($0); return true }, openURL: { _ in true }))
+        let model = fixture.model
+        defer { model.shutdown() }
+        model.setPrivacyModeEnabled(false)
+        model.setTeamsPostMeetingEnabled(true)
+        model.captions.selectedLanguage = .mandarin
+        var health = RecordingHealthReport()
+        health.startedAt = Date()
+        let request = RecordingPublicationRequest(id: UUID(), sessionDirectoryName: "meeting-20261203-140005-teams",
+            destinationIdentity: fixture.destinationStore.identity, workspaceFence: .initial,
+            source: .teamsAutomatic, health: health, metadataWarning: nil)
+        let completion = try fixture.makeDestinationCompletion(for: request)
+        fixture.publication.complete(with: completion)
+        for _ in 0..<200 where model.postMeetingJobs.first?.stage != .ready {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(model.postMeetingJobs.first?.stage, .ready, model.statusMessage)
+        let transcript = try model.postMeetingTranscript(request.id)
+        XCTAssertTrue(transcript.contains("fixture zh"))
+        XCTAssertTrue(copies.isEmpty)
+        let stale = await model.confirmPostMeeting(request.id, expectedTranscript: "earlier draft")
+        XCTAssertFalse(stale)
+        model.setPrivacyModeEnabled(true)
+        let blocked = await model.confirmPostMeeting(request.id, expectedTranscript: transcript)
+        XCTAssertFalse(blocked)
+        XCTAssertTrue(copies.isEmpty)
+        model.setPrivacyModeEnabled(false)
+        let accepted = await model.confirmPostMeeting(request.id, expectedTranscript: transcript)
+        XCTAssertTrue(accepted, model.statusMessage)
+        XCTAssertEqual(copies.count, 1)
+        XCTAssertTrue(copies.first?.hasSuffix(transcript) == true)
+        XCTAssertTrue(copies.first?.contains(model.housekeepingInstructions) == true)
+        fixture.publication.complete(with: completion)
+        XCTAssertTrue(model.postMeetingJobs.isEmpty)
+    }
+
     func testLostWriterOutputRecoversAdmittedCaptureWithoutRestart() async throws {
         let fixture = try AppModelPublicationFixture()
         XCTAssertEqual(fixture.model.startRecordingFromControl(), .accepted)
@@ -411,7 +483,10 @@ private final class AppModelPublicationFixture {
 
     init(
         destinationState: RecordingDestinationState = .ready,
-        initialOutputFolder: Bool = false
+        initialOutputFolder: Bool = false,
+        provider: (any OpenAICompatibleProviderManaging)? = nil,
+        service: (any TranscriptionServicing)? = nil,
+        dot: DotManualSharingClient? = nil
     ) throws {
         root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         destination = root.appendingPathComponent("OneDrive", isDirectory: true)
@@ -439,6 +514,8 @@ private final class AppModelPublicationFixture {
             trashHandler: { _ in true }
         )
         model = AppModel(
+            defaults: UserDefaults(suiteName: UUID().uuidString)!,
+            providerRepository: provider,
             appPaths: paths,
             recorder: engine,
             recordingDestinationStore: destinationStore,
@@ -449,10 +526,12 @@ private final class AppModelPublicationFixture {
             defaultInputDeviceID: { 1 },
             performStartupWork: false,
             initialOutputFolder: initialOutputFolder ? otherDestination : nil,
+            transcriptionService: service,
             libraryFeature: library,
             recordingSourceMetadataUpdater: { [metadataCounter] _, _, _ in
                 metadataCounter.value += 1
-            }
+            },
+            dotManualSharingClient: dot
         )
         model.systemAudioPermission = .granted
         model.microphonePermission = .granted
@@ -526,14 +605,16 @@ private final class PublicationCoordinatorSpy: RecordingPublicationCoordinating 
         items: []
     )
     var onRecoveryCenterSnapshotChange: ((RecoveryCenterSnapshot) -> Void)?
-    var onCompleted: ((RecordingPublicationCompleted) -> Void)?
+    var onCompleted: ((RecordingPublicationCompleted) throws -> Void)?
     private(set) var requests: [RecordingPublicationRequest] = []
     private(set) var retryNowCalls = 0
     func enqueue(_ request: RecordingPublicationRequest) { requests.append(request) }
     func resume() {}
     func retryNow() { retryNowCalls += 1 }
     func shutdown() {}
-    func complete(with completion: RecordingPublicationCompleted) { onCompleted?(completion) }
+    func complete(with completion: RecordingPublicationCompleted, file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertNoThrow(try onCompleted?(completion), file: file, line: line)
+    }
     func emitPresentation(_ presentation: RecordingPublicationPresentation) {
         self.presentation = presentation
         onPresentationChange?(presentation)
@@ -588,4 +669,19 @@ private final class PublicationWriter: MixedAudioWriting {
 
 private extension Array {
     var single: Element? { count == 1 ? first : nil }
+}
+
+
+private struct PostMeetingFixtureASR: TranscriptionServicing {
+    func transcribe(_ request: TranscriptionServiceRequest,
+                    onProgress: @escaping @Sendable (TranscriptionServiceProgress) -> Void) async throws -> TranscriptionServiceResult {
+        let language = request.snapshot.profile.language
+        let text = "fixture " + language
+        let artifacts = try TranscriptionArtifactPublisher().publish(rawText: text, finalText: text,
+            manifest: .init(model: "fixture", language: language, chunkCount: 1, responseFormats: ["text"]),
+            logEvents: [.completed], sessionFolder: request.sessionFolder)
+        return .init(transcriptURL: artifacts.transcriptURL, rawTranscriptURL: artifacts.rawTranscriptURL,
+                     manifestURL: artifacts.manifestURL, logURL: artifacts.logURL,
+                     committedTranscriptRevision: artifacts.committedTranscriptRevision)
+    }
 }

@@ -48,6 +48,7 @@ struct RecorderWorkspaceContent: View {
         } detail: {
             destinationContent
                 .recorderPageChange(on: navigation.selection)
+                .safeAreaInset(edge: .top, spacing: 0) { PostMeetingInbox(model: model) }
         }
         .navigationSplitViewStyle(.balanced)
         .frame(minWidth: 860, minHeight: 680)

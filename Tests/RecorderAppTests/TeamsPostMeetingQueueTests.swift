@@ -1,0 +1,228 @@
+import Darwin
+import Foundation
+import XCTest
+@testable import RecorderApp
+
+@MainActor
+final class TeamsPostMeetingQueueTests: XCTestCase {
+    func testAdmissionUsesTeamsOptInStartTimeAndStablePublicationID() throws {
+        let f = try PostMeetingFixture()
+        let start = Date(timeIntervalSince1970: 100)
+        for (source, enabled, since, started) in [
+            (RecordingSource.manual, true, start, start),
+            (.teamsAutomatic, false, start, start),
+            (.teamsAutomatic, true, start.addingTimeInterval(1), start),
+            (.teamsAutomatic, true, start, nil as Date?)
+        ] {
+            XCTAssertFalse(try f.queue.enqueue(completion: f.completion(source: source, start: started),
+                                               workspace: f.workspace, enabled: enabled, language: .english,
+                                               enabledSince: since))
+        }
+        let completed = f.completion(start: start)
+        XCTAssertTrue(try f.queue.enqueue(completion: completed, workspace: f.workspace, enabled: true,
+                                          language: .mandarin, enabledSince: start))
+        XCTAssertFalse(try f.queue.enqueue(completion: completed, workspace: f.workspace, enabled: true, language: .english))
+        let reopened = TeamsPostMeetingQueue(storeURL: f.store)
+        let job = try XCTUnwrap(reopened.next(in: f.workspace))
+        XCTAssertEqual(job.id, completed.itemID)
+        XCTAssertEqual(job.language, .mandarin)
+        XCTAssertEqual(job.meetingStart, start)
+        XCTAssertEqual(job.timezoneID, TimeZone.current.identifier)
+        XCTAssertEqual(job.recordingURL.path, f.recording.path)
+        XCTAssertTrue(reopened.jobs(in: f.root).isEmpty)
+    }
+
+    func testRestartRequeuesInterruptedWorkAndRetainsExplicitDecisions() throws {
+        let f = try PostMeetingFixture()
+        let completion = f.completion()
+        try f.queue.enqueue(completion: completion, workspace: f.workspace, enabled: true, language: .english)
+        try f.queue.setStage(.transcribing, for: completion.itemID, in: f.workspace)
+        XCTAssertEqual(f.queue.jobs(in: f.workspace).first?.stage, .transcribing)
+        XCTAssertNil(f.queue.next(in: f.workspace))
+        let reopened = TeamsPostMeetingQueue(storeURL: f.store)
+        XCTAssertEqual(reopened.next(in: f.workspace)?.stage, .pending)
+        try reopened.setStage(.needsAttention, for: completion.itemID, in: f.workspace, errorMessage: "Provider unavailable")
+        XCTAssertNil(reopened.next(in: f.workspace))
+        XCTAssertEqual(reopened.jobs(in: f.workspace).first?.errorMessage, "Provider unavailable")
+        try reopened.setStage(.pending, for: completion.itemID, in: f.workspace)
+        try reopened.setStage(.ready, for: completion.itemID, in: f.workspace)
+        try reopened.setStage(.completed, for: completion.itemID, in: f.workspace)
+        let final = TeamsPostMeetingQueue(storeURL: f.store)
+        XCTAssertNil(final.next(in: f.workspace))
+        XCTAssertFalse(try final.enqueue(completion: completion, workspace: f.workspace, enabled: true, language: .english))
+        XCTAssertThrowsError(try final.setStage(.pending, for: completion.itemID, in: f.workspace))
+    }
+
+    func testSkippedMeetingIsNotReofferedWhenPublishedAgain() throws {
+        let f = try PostMeetingFixture()
+        let completion = f.completion()
+        try f.queue.enqueue(completion: completion, workspace: f.workspace, enabled: true, language: .english)
+        try f.queue.setStage(.skipped, for: completion.itemID, in: f.workspace)
+        let reopened = TeamsPostMeetingQueue(storeURL: f.store)
+        XCTAssertNil(reopened.next(in: f.workspace))
+        XCTAssertFalse(try reopened.enqueue(completion: completion, workspace: f.workspace, enabled: true, language: .cantonese))
+        XCTAssertThrowsError(try reopened.setStage(.ready, for: completion.itemID, in: f.workspace))
+        XCTAssertEqual(reopened.jobs(in: f.workspace).first?.stage, .skipped)
+    }
+
+    func testStoreReadFailureRetainsExistingBytesAndBlocksAdmission() throws {
+        let f = try PostMeetingFixture()
+        try FileManager.default.createDirectory(at: f.store.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let malformed = Data("incomplete queue".utf8)
+        try malformed.write(to: f.store)
+        XCTAssertTrue(f.queue.jobs(in: f.workspace).isEmpty)
+        XCTAssertThrowsError(try f.queue.enqueue(completion: f.completion(), workspace: f.workspace,
+                                                enabled: true, language: .english))
+        XCTAssertEqual(try Data(contentsOf: f.store), malformed)
+    }
+
+    func testReplacedMediaAndForeignWorkspacesAreRejected() throws {
+        let f = try PostMeetingFixture()
+        let completion = f.completion()
+        XCTAssertFalse(try f.queue.enqueue(completion: completion, workspace: f.root, enabled: true, language: .english))
+        try f.queue.enqueue(completion: completion, workspace: f.workspace, enabled: true, language: .english)
+        let job = try XCTUnwrap(f.queue.next(in: f.workspace))
+        XCTAssertTrue(f.queue.jobIsCurrent(job, in: f.workspace))
+        XCTAssertFalse(f.queue.jobIsCurrent(job, in: f.root))
+        try FileManager.default.moveItem(at: f.recording, to: f.root.appendingPathComponent("retained-media"))
+        try Data([2]).write(to: f.recording)
+        XCTAssertFalse(f.queue.jobIsCurrent(job, in: f.workspace))
+    }
+
+    func testStagedAudioOwnsPrivateSnapshotAndCleansUp() throws {
+        let f = try PostMeetingFixture()
+        let payload = Data((0..<(300 * 1024)).map { UInt8(truncatingIfNeeded: $0) })
+        try payload.write(to: f.recording)
+        try f.queue.enqueue(completion: f.completion(), workspace: f.workspace, enabled: true, language: .english)
+        let job = try XCTUnwrap(f.queue.next(in: f.workspace))
+        let staged = try TeamsPostMeetingQueue.stageAudio(for: job, in: f.workspace)
+        defer { staged.cleanup() }
+        XCTAssertNotEqual(staged.url.path, f.recording.path)
+        XCTAssertEqual(staged.url.pathExtension, f.recording.pathExtension)
+        let directory = staged.url.deletingLastPathComponent()
+        let mode = try FileManager.default.attributesOfItem(atPath: staged.url.path)[.posixPermissions] as? NSNumber
+        let dirMode = try FileManager.default.attributesOfItem(atPath: directory.path)[.posixPermissions] as? NSNumber
+        XCTAssertEqual(mode?.intValue, 0o600)
+        XCTAssertEqual(dirMode?.intValue, 0o700)
+        try FileManager.default.moveItem(at: f.recording, to: f.root.appendingPathComponent("old"))
+        try Data([3]).write(to: f.recording)
+        XCTAssertEqual(try Data(contentsOf: staged.url), payload)
+        XCTAssertThrowsError(try TeamsPostMeetingQueue.stageAudio(for: job, in: f.workspace))
+        staged.cleanup()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: directory.path))
+    }
+
+    func testInPlaceSourceEditAndCancellationDoNotYieldAnUpload() throws {
+        let f = try PostMeetingFixture()
+        try Data(repeating: 2, count: 300 * 1024).write(to: f.recording)
+        try f.queue.enqueue(completion: f.completion(), workspace: f.workspace, enabled: true, language: .english)
+        let job = try XCTUnwrap(f.queue.next(in: f.workspace))
+        let scratch = f.root.appendingPathComponent("scratch", isDirectory: true)
+        try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: false)
+        var checks = 0
+        XCTAssertThrowsError(try TeamsPostMeetingQueue.stageAudio(for: job, in: f.workspace, temporaryRoot: scratch) {
+            checks += 1
+            if checks > 1 { throw CancellationError() }
+        }) { XCTAssertTrue($0 is CancellationError) }
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: scratch.path).isEmpty)
+        try Data([1, 2, 3]).write(to: f.recording)
+        XCTAssertThrowsError(try TeamsPostMeetingQueue.stageAudio(for: job, in: f.workspace))
+    }
+
+    func testEditDuringStreamingCopyDiscardsPartialStaging() throws {
+        let f = try PostMeetingFixture()
+        try Data(repeating: 0, count: 300 * 1024).write(to: f.recording)
+        try f.queue.enqueue(completion: f.completion(), workspace: f.workspace, enabled: true, language: .english)
+        let job = try XCTUnwrap(f.queue.next(in: f.workspace))
+        let scratch = f.root.appendingPathComponent("scratch", isDirectory: true)
+        try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: false)
+        var checks = 0
+        XCTAssertThrowsError(try TeamsPostMeetingQueue.stageAudio(for: job, in: f.workspace, temporaryRoot: scratch) {
+            checks += 1
+            if checks == 3 {
+                let editor = try FileHandle(forWritingTo: f.recording)
+                defer { try? editor.close() }
+                try editor.write(contentsOf: Data([10]))
+            }
+        })
+        XCTAssertGreaterThanOrEqual(checks, 3)
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: scratch.path).isEmpty)
+    }
+
+    func testOnlyFinalLiveMarkerMatchingCanonicalTextCountsAsComplete() throws {
+        let f = try PostMeetingFixture()
+        let store = RecordingPendingStore(root: f.workspace)
+        let session = try store.openSession(for: f.folder.lastPathComponent)
+        let body = "Speaker one: Good morning.\n"
+        try store.saveLiveCaptionDraft(body, in: session, seedEditableTranscript: true)
+        XCTAssertEqual(TeamsPostMeetingTranscriptSource.resolve(in: f.folder), .missing)
+        try TeamsPostMeetingTranscriptSource.markCompletedLive(editableText: body, in: session)
+        XCTAssertEqual(TeamsPostMeetingTranscriptSource.resolve(in: f.folder), .completedLive)
+        try Data("other text".utf8).write(to: f.folder.appendingPathComponent("transcript.txt"))
+        XCTAssertEqual(TeamsPostMeetingTranscriptSource.resolve(in: f.folder), .missing)
+    }
+
+    func testPublishedRecordingRetainsCompletedLiveEvidence() async throws {
+        let f = try PostMeetingFixture()
+        let output = f.root.appendingPathComponent("output", isDirectory: true)
+        try FileManager.default.createDirectory(at: output, withIntermediateDirectories: false)
+        let store = RecordingPendingStore(root: f.workspace)
+        let session = try store.openSession(for: f.folder.lastPathComponent)
+        let text = "A synthetic meeting transcript.\n"
+        try store.saveLiveCaptionDraft(text, in: session, seedEditableTranscript: true)
+        try TeamsPostMeetingTranscriptSource.markCompletedLive(editableText: text, in: session)
+        let item = RecordingPublicationItem(id: UUID(), sessionDirectoryName: session.directoryName,
+                                            destinationIdentity: .init(id: UUID()), workspaceFenceRevision: 1,
+                                            recordingSource: .teamsAutomatic, health: .init(), metadataWarning: nil,
+                                            sourceIdentity: session.identity, sourceRootIdentity: session.rootIdentity,
+                                            createdAt: Date(), lastAttemptAt: nil, attemptCount: 0,
+                                            state: .pending, failureCategory: nil)
+        let publisher = RecordingSessionPublisher(pendingStore: store, mediaValidator: { _, _ in true })
+        // Publication opens each destination path component without following symlinks.
+        let realPath = try XCTUnwrap(realpath(output.path, nil))
+        defer { free(realPath) }
+        let destination = URL(fileURLWithPath: String(cString: realPath), isDirectory: true)
+        let published = try await publisher.publish(item: item, destination: .init(url: destination, close: {}))
+        XCTAssertEqual(TeamsPostMeetingTranscriptSource.resolve(in: published.folderURL), .completedLive)
+    }
+
+    func testCanonicalTranscriptionRequiresCompletionEvidenceAndNonemptyText() throws {
+        let f = try PostMeetingFixture()
+        let manifest = TranscriptionPublicationManifest(model: "test", language: "en", chunkCount: 1, responseFormats: ["json"])
+        _ = try TranscriptionArtifactPublisher().publish(rawText: "raw", finalText: "final", manifest: manifest,
+                                                        logEvents: [.started, .completed], sessionFolder: f.folder)
+        XCTAssertEqual(TeamsPostMeetingTranscriptSource.resolve(in: f.folder), .canonical)
+        try Data("  \n".utf8).write(to: f.folder.appendingPathComponent("transcript.txt"))
+        XCTAssertEqual(TeamsPostMeetingTranscriptSource.resolve(in: f.folder), .missing)
+    }
+}
+
+@MainActor
+private final class PostMeetingFixture {
+    let root: URL
+    let workspace: URL
+    let folder: URL
+    let recording: URL
+    let store: URL
+    let queue: TeamsPostMeetingQueue
+
+    init() throws {
+        root = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString, isDirectory: true)
+        workspace = root.appendingPathComponent("recordings", isDirectory: true)
+        folder = workspace.appendingPathComponent("meeting-test", isDirectory: true)
+        recording = folder.appendingPathComponent("recording.m4a")
+        store = root.appendingPathComponent("settings/jobs.json")
+        queue = TeamsPostMeetingQueue(storeURL: store)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try Data([1]).write(to: recording)
+    }
+
+    deinit { try? FileManager.default.removeItem(at: root) }
+
+    func completion(source: RecordingSource = .teamsAutomatic, start: Date? = Date()) -> RecordingPublicationCompleted {
+        var health = RecordingHealthReport()
+        health.startedAt = start
+        return .init(itemID: UUID(), destinationIdentity: .init(id: UUID()), folderURL: folder, recordingURL: recording,
+                     workspaceFence: .initial, source: source, health: health, metadataWarning: nil)
+    }
+}

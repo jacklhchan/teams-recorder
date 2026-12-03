@@ -217,6 +217,19 @@ a bounded snippet. You can filter favorites, play recordings, drag the playback
 slider to seek, stop playback, transcribe with the configured provider, or open
 their folder directly from the app.
 
+## Teams post-meeting transcripts
+
+Under **Settings → Recording → Teams**, turn on **Prepare a transcript after Teams meetings**.
+This applies to Teams auto-recordings started after you enable it. Once the recording has
+been published, Recorder reuses a complete transcript or sends the audio to your saved
+transcription provider with the spoken language selected under Live Transcript. Local Only
+pauses provider transcription and sharing. Pending work resumes when the app reopens.
+
+Set your reusable **Instructions for Your dot** in the same section. Ready meetings appear
+in Recorder, with optional macOS notifications. Review the transcript, edit and reload it
+if needed, or skip the meeting. **Copy and Open Your dot** prepares the full message. Paste
+it into Your dot and press Send. The plugin route requires separate end-to-end verification.
+
 ## Live captions and local speech runtimes
 
 In the recording view, choose the **Spoken language** before starting Live Transcript.

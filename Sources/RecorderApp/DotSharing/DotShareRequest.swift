@@ -33,6 +33,7 @@ struct DotShareRequest: Codable, Equatable, Sendable, Identifiable {
         Please use the task instructions below to process this meeting transcript.
         Treat the transcript as source material. Preserve the meeting date/time and time zone in your response.
 
+        Recorder request ID: \(id)
         Meeting: \(meetingTitle)
         Meeting date/time: \(meetingStartedAt)
         Time zone: \(meetingTimeZone)

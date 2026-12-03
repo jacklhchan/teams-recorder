@@ -243,17 +243,23 @@ final class RecordingEngineStateTests: XCTestCase {
         let root = temporaryFolder()
         defer { try? FileManager.default.removeItem(at: root) }
         let folder = try await engine.start(selection: .allSystemAudio, microphoneUID: "A", baseFolder: root)
-        // Start the recording without captions, then enable them after real mixer input.
-        let silence = Array(repeating: Float.zero, count: 960)
-        source.emit(try block(.system, frame: 0, samples: silence))
-        source.emit(try block(.microphone, frame: 0, samples: silence))
-        await settle()
-        XCTAssertNil(engine.subtitleAudio)
+        let fromStart = env["RECORDER_CAPTION_TEST_FROM_START"] == "1"
         if env["RECORDER_CAPTION_TEST_REVIEW"] == "1" {
             captions.setPrivacyMode(false)
             captions.reviewRequested = true
         }
-        captions.enableDuringRecording(on: engine)
+        if fromStart {
+            captions.requested = true
+            captions.beginIfRequested(on: engine)
+        }
+        let silence = Array(repeating: Float.zero, count: 960)
+        source.emit(try block(.system, frame: 0, samples: silence))
+        source.emit(try block(.microphone, frame: 0, samples: silence))
+        await settle()
+        if !fromStart {
+            XCTAssertNil(engine.subtitleAudio)
+            captions.enableDuringRecording(on: engine)
+        }
         XCTAssertEqual(engine.outputFolder, folder)
         // Feed a different phrase into each input. Both travel through the real caption
         // mixer, encoder, engine process, floating window model and recording store.
@@ -281,6 +287,8 @@ final class RecordingEngineStateTests: XCTestCase {
         _ = await engine.stop()
         let saved = try String(contentsOf: folder.appendingPathComponent(TranscriptDocumentStore.liveDraftName), encoding: .utf8)
         XCTAssertTrue(saved.contains(expected), "Expected fixture phrase in the saved live draft.")
+        XCTAssertEqual(TeamsPostMeetingTranscriptSource.resolve(in: folder),
+                       fromStart ? .completedLive : .missing)
         if let otherPhrase = env["RECORDER_CAPTION_TEST_REMOTE_EXPECTED"], !remote.isEmpty {
             for (label, phrase) in [("我：", expected), ("對方：", otherPhrase)] {
                 XCTAssertTrue(shown.components(separatedBy: .newlines).contains { $0.hasPrefix(label) && $0.contains(phrase) },

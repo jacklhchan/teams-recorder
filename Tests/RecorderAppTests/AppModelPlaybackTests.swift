@@ -888,7 +888,7 @@ private final class PlaybackPublicationCoordinatorSpy: RecordingPublicationCoord
         items: []
     )
     var onRecoveryCenterSnapshotChange: ((RecoveryCenterSnapshot) -> Void)?
-    var onCompleted: ((RecordingPublicationCompleted) -> Void)?
+    var onCompleted: ((RecordingPublicationCompleted) throws -> Void)?
     private(set) var requests: [RecordingPublicationRequest] = []
 
     func enqueue(_ request: RecordingPublicationRequest) {
@@ -899,8 +899,8 @@ private final class PlaybackPublicationCoordinatorSpy: RecordingPublicationCoord
     func retryNow() {}
     func shutdown() {}
 
-    func complete(with completion: RecordingPublicationCompleted) {
-        onCompleted?(completion)
+    func complete(with completion: RecordingPublicationCompleted, file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertNoThrow(try onCompleted?(completion), file: file, line: line)
     }
 }
 

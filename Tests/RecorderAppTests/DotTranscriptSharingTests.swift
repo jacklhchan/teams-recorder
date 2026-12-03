@@ -7,6 +7,7 @@ final class DotTranscriptSharingTests: XCTestCase {
     func testManualMessagePreservesFullUnicodeTextTaskAndMeetingDetails() throws {
         let text = String(repeating: "完整內容🙂\n", count: 20_000) + "END OF FULL TRANSCRIPT\n"
         let value = try request(transcript: text, instructions: "List decisions\nKeep exact deadlines")
+        XCTAssertTrue(value.manualMessage.contains("Recorder request ID: \(value.id)"))
         XCTAssertTrue(value.manualMessage.contains("Meeting: \(value.meetingTitle)"))
         XCTAssertTrue(value.manualMessage.contains("Meeting date/time: \(value.meetingStartedAt)"))
         XCTAssertTrue(value.manualMessage.contains("Time zone: Asia/Hong_Kong"))
@@ -49,6 +50,33 @@ final class DotTranscriptSharingTests: XCTestCase {
         XCTAssertEqual(copies, 1)
         XCTAssertEqual(opens, 0)
         XCTAssertFalse(FileManager.default.fileExists(atPath: root.path))
+    }
+
+    @MainActor
+    func testConfirmedMeetingFallsBackToManualWithStableReceiptAndNoQueue() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let policy = PrivacyModePolicy(defaults: UserDefaults(suiteName: UUID().uuidString)!)
+        var copies: [String] = []
+        let feature = DotSharingFeatureModel(store: .init(root: root), privacyPolicy: policy,
+            manualSharingClient: .init(copyText: { copies.append($0); return true }, openURL: { _ in false }))
+        let value = try request(transcript: "Synthetic fixture only.\n", instructions: "Summarize this fixture.")
+        XCTAssertFalse(feature.pluginHandoffAvailable)
+        let first = await feature.handoffConfirmed(value)
+        let second = await feature.handoffConfirmed(value)
+        XCTAssertTrue(first.accepted)
+        XCTAssertEqual(first.route, .manualCopy)
+        XCTAssertEqual(first.requestID, value.id)
+        XCTAssertEqual(second.requestID, first.requestID)
+        XCTAssertEqual(copies, [value.manualMessage, value.manualMessage])
+        XCTAssertTrue(first.message.contains("press Send"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.path))
+        policy.setEnabled(true)
+        let blocked = await feature.handoffConfirmed(value)
+        XCTAssertFalse(blocked.accepted)
+        XCTAssertNil(blocked.requestID)
+        XCTAssertNil(blocked.route)
+        XCTAssertEqual(copies.count, 2)
     }
 
     func testOriginalRecordingNameProvidesMeetingTimeInsteadOfCopiedFolderDate() throws {
@@ -165,8 +193,9 @@ final class DotTranscriptSharingTests: XCTestCase {
         let model = AppModel(defaults: defaults,
             appPaths: AppPaths(homeDirectory: root, applicationSupportRoot: root),
             performStartupWork: false)
-        let outcome = await model.dotSharingFeature.submit(try request())
-        XCTAssertTrue(outcome.accepted)
+        model.dotSharingFeature.start()
+        _ = try model.dotSharingFeature.store.enqueue(request())
+        XCTAssertTrue(try model.dotSharingFeature.store.sharingAllowed())
         model.setPrivacyModeEnabled(true)
         XCTAssertFalse(try model.dotSharingFeature.store.sharingAllowed())
         model.setPrivacyModeEnabled(false)
@@ -179,14 +208,16 @@ final class DotTranscriptSharingTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: root) }
         let defaults = UserDefaults(suiteName: UUID().uuidString)!
         let policy = PrivacyModePolicy(defaults: defaults)
-        let feature = DotSharingFeatureModel(store: .init(root: root), privacyPolicy: policy)
+        let feature = DotSharingFeatureModel(store: .init(root: root), privacyPolicy: policy, pluginHandoffAvailable: true)
         policy.setEnabled(true)
-        let blocked = await feature.submit(try request())
+        let blocked = await feature.handoffConfirmed(try request())
         XCTAssertFalse(blocked.accepted)
         XCTAssertFalse(FileManager.default.fileExists(atPath: root.path))
         policy.setEnabled(false)
-        let accepted = await feature.submit(try request())
+        let accepted = await feature.handoffConfirmed(try request())
         XCTAssertTrue(accepted.accepted)
+        XCTAssertEqual(accepted.route, .pluginOutbox)
+        XCTAssertEqual(accepted.requestID, try request().id)
         policy.setEnabled(true)
         feature.synchronizePrivacyMode()
         XCTAssertFalse(try DotShareOutbox(root: root).sharingAllowed())

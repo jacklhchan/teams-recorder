@@ -61,7 +61,7 @@ protocol RecordingPublicationCoordinating: AnyObject {
     var onPresentationChange: ((RecordingPublicationPresentation) -> Void)? { get set }
     var recoveryCenterSnapshot: RecoveryCenterSnapshot { get }
     var onRecoveryCenterSnapshotChange: ((RecoveryCenterSnapshot) -> Void)? { get set }
-    var onCompleted: ((RecordingPublicationCompleted) -> Void)? { get set }
+    var onCompleted: ((RecordingPublicationCompleted) throws -> Void)? { get set }
     func recordCaptureStart(_ request: RecordingPublicationRequest) throws
     func recoverStoppedCapture(_ id: UUID)
     func enqueue(_ request: RecordingPublicationRequest)
@@ -88,7 +88,7 @@ final class RecordingPublicationCoordinator: RecordingPublicationCoordinating {
 
     var onPresentationChange: ((RecordingPublicationPresentation) -> Void)?
     var onRecoveryCenterSnapshotChange: ((RecoveryCenterSnapshot) -> Void)?
-    var onCompleted: ((RecordingPublicationCompleted) -> Void)?
+    var onCompleted: ((RecordingPublicationCompleted) throws -> Void)?
 
     init(manifestStore: any RecordingPublicationManifestStoring, destinationStore: RecordingDestinationStoring, publisher: RecordingSessionPublishing, pendingStore: RecordingPendingStore, retryDelays: [TimeInterval] = [2, 10, 30, 60, 300], sleeper: @escaping @Sendable (TimeInterval) async throws -> Void = { delay in try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000)) }) {
         self.manifestStore = manifestStore
@@ -263,7 +263,17 @@ final class RecordingPublicationCoordinator: RecordingPublicationCoordinating {
             }
             guard current(workerGeneration) else { return }
             let completed = RecordingPublicationCompleted(itemID: item.id, destinationIdentity: item.destinationIdentity, folderURL: validated.folderURL, recordingURL: validated.folderURL.appendingPathComponent(recording).standardizedFileURL, workspaceFence: .init(revision: item.workspaceFenceRevision), source: item.recordingSource, health: item.health, metadataWarning: item.metadataWarning)
-            if deliveredIDs.insert(item.id).inserted { onCompleted?(completed) }
+            if !deliveredIDs.contains(item.id), let onCompleted {
+                do {
+                    try onCompleted(completed)
+                } catch {
+                    // Publication already succeeded. Keep its manifest entry so the
+                    // consumer can retry this same completion after a write failure.
+                    _ = recordPublishedTransient(item.id)
+                    return
+                }
+                deliveredIDs.insert(item.id)
+            }
             guard current(workerGeneration) else { return }
             let old = items; items.removeAll { $0.id == item.id }
             guard persist() else { items = old; return }

@@ -184,6 +184,8 @@ struct RecorderSettingsView: View {
                             rearm: { _ = model.rearmTeamsAutoMeeting() }
                         )
                     }
+                    Divider()
+                    PostMeetingSettingsControls(model: model)
                 }
             }
         }

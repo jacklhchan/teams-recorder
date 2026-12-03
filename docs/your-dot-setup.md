@@ -83,6 +83,32 @@ a runtime API key, and a ChatGPT workspace that allows custom MCP plugins.
 7. Confirm a synthetic transcript first. Verify that dot reads all pages and
    replies with the supplied task and meeting timestamp before sharing real meetings.
 
+### Isolated live account check
+
+Use a **dedicated test Tunnel and test plugin** for this check. The ordinary
+connection points at Recorder's confirmed outbox and can resume pending
+deliveries immediately after subscription. The synthetic command creates
+a fresh private directory, a temporary client profile, and one two-page
+fixture with random markers. It cleans up the temporary files on exit.
+
+1. Run `scripts/connect-your-dot.command --synthetic-probe --check` to verify the
+   client path, local runtime and fixture creation. This mode exits offline.
+2. Run `scripts/connect-your-dot.command --synthetic-probe` and enter the
+   **test** Tunnel ID and its runtime key. Keep this Terminal open. It prints
+   the expected request ID, UTC meeting time and markers for this run.
+3. Enable only that test plugin in a separate Your dot conversation. Ask it to
+   subscribe to `transcript.shared`, read every page using the event's request
+   ID, and reply with the requested fields. Keep the expected markers private
+   until the reply arrives.
+4. Match the reply's request ID, date/time, time zone and both markers against
+   Terminal. A matching reply verifies that particular test integration. A
+   successful callback alone verifies notification acceptance. End the
+   test subscription, then stop the test Tunnel with Control-C.
+
+The app uses **Copy and Open Your dot** for each confirmed meeting. A local
+fixture result or test account's reply does not switch on automatic sharing
+for a different connection.
+
 ### Plugin status and recovery
 
 Settings → **Your dot** shows previously queued plugin requests. **Waiting for Your dot

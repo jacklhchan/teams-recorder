@@ -105,6 +105,16 @@ final class AppModel: ObservableObject {
     @Published private(set) var teamsManualWindowIdentity: TeamsWindowIdentity?
     @Published private(set) var teamsScreenCaptureCandidates: [TeamsWindowDescriptor] = []
 
+    @Published private(set) var teamsPostMeetingEnabled: Bool
+    @Published private(set) var postMeetingJobs: [TeamsPostMeetingJob] = []
+    @Published var housekeepingInstructions: String {
+        didSet { defaults.set(housekeepingInstructions, forKey: "teamsHousekeepingInstructions") }
+    }
+    private let postMeetingQueue: TeamsPostMeetingQueue
+    private var postMeetingRunning: TeamsPostMeetingJob?
+    private var postMeetingTask: Task<Void, Never>?
+    private var confirmingPostMeeting: Set<UUID> = []
+
     let captions: MeetingCaptions
     let recorder: RecordingEngine
     let privacyModePolicy: PrivacyModePolicy
@@ -473,6 +483,11 @@ final class AppModel: ObservableObject {
         self.inputDevices = inputDevices
         self.defaultInputDeviceID = defaultInputDeviceID
         self.defaults = defaults
+        teamsPostMeetingEnabled = defaults.bool(forKey: "teamsPostMeetingEnabled")
+        housekeepingInstructions = defaults.string(forKey: "teamsHousekeepingInstructions")
+            ?? "整理會議重點、已作決定、待辦事項、負責人、限期及未解決問題。未有提及的資料請留空。"
+        postMeetingQueue = TeamsPostMeetingQueue(storeURL: appPaths.appSupportDirectory
+            .appendingPathComponent("Teams Post Meeting/queue.json"))
         self.recordingSourceMetadataUpdater = recordingSourceMetadataUpdater
         let activeProviderRepository = providerRepository
             ?? OpenAICompatibleProviderRepository(
@@ -661,6 +676,7 @@ final class AppModel: ObservableObject {
                 }
                 self.captions.setPrivacyMode(enabled)
                 self.dotSharingFeature.synchronizePrivacyMode(enabled: enabled)
+                self.schedulePostMeetingWork()
                 guard enabled else { return }
                 self.transcriptionFeature.cancelForPrivacyMode()
                 self.meetingIntelligenceFeature.cancelThirdPartyProcessingForPrivacyMode()
@@ -683,6 +699,7 @@ final class AppModel: ObservableObject {
             .store(in: &cancellables)
         self.transcriptionFeature.onStatusMessage = { [weak self] message in
             self?.statusMessage = message
+            self?.schedulePostMeetingWork()
         }
         let retainedFeatureBoundaries = PRBFeatureBoundaries(
             library: self.libraryFeature,
@@ -734,7 +751,7 @@ final class AppModel: ObservableObject {
             self?.recoveryCenterSnapshot = snapshot
         }
         self.recordingPublicationCoordinator.onCompleted = { [weak self] completion in
-            self?.acceptRecordingPublicationCompletion(completion)
+            try self?.acceptRecordingPublicationCompletion(completion)
         }
         activeRecorder.onUnexpectedStopRequested = { [weak self] event in
             let reason: RecordingStopReason = event == .streamStoppedByUser ? .requested : .captureEnded
@@ -769,6 +786,8 @@ final class AppModel: ObservableObject {
         observeRecorderRecordingState()
         refreshDevices()
         guard performStartupWork else { return }
+        refreshPostMeetingJobs()
+        schedulePostMeetingWork()
         dotSharingFeature.start()
         installTeamsApplicationLifecycleMonitoring()
         do {
@@ -1026,6 +1045,7 @@ final class AppModel: ObservableObject {
     func shutdown() {
         guard !isShutDown else { return }
         isShutDown = true
+        postMeetingTask?.cancel()
         captions.shutdown()
         invalidateRecordingPreflight()
         stopRecordingHealthMonitoring()
@@ -2210,6 +2230,7 @@ final class AppModel: ObservableObject {
             statusMessage = "Cannot save recording destination: \(error.localizedDescription)"
             return
         }
+        pauseRunningPostMeeting()
         outputFolder = folder
         recordingDestinationIdentity = recordingDestinationStore.currentIdentity
         recordingDestinationState = .ready
@@ -2221,6 +2242,8 @@ final class AppModel: ObservableObject {
                 fence: workspacePublicationFence
             ))
         )
+        refreshPostMeetingJobs()
+        schedulePostMeetingWork()
     }
 
     func retryPendingRecordings() {
@@ -2249,6 +2272,7 @@ final class AppModel: ObservableObject {
 
         guard panel.runModal() == .OK, let url = panel.url else {
             isImportingAudioForTranscription = false
+            schedulePostMeetingWork()
             return
         }
 
@@ -2273,7 +2297,7 @@ final class AppModel: ObservableObject {
     private func performReservedAudioImportForTranscription(
         _ url: URL
     ) async -> Result<RecordingSession, LibraryFeatureFailure> {
-        defer { isImportingAudioForTranscription = false }
+        defer { isImportingAudioForTranscription = false; schedulePostMeetingWork() }
         let workspace = outputFolder
         let fence = workspacePublicationFence
         let outcome = await libraryFeature.importAudio(
@@ -2428,6 +2452,7 @@ final class AppModel: ObservableObject {
     ) {
         guard transcriptionRequestDraft?.id == expectedDraftID else { return }
         transcriptionRequestDraft = nil
+        schedulePostMeetingWork()
     }
 
     func submitTranscriptionRequest(
@@ -2437,6 +2462,7 @@ final class AppModel: ObservableObject {
         guard let draft = transcriptionRequestDraft,
               draft.id == expectedDraftID else { return }
         transcriptionRequestDraft = nil
+        schedulePostMeetingWork()
         transcribe(sessionID: draft.sessionID, options: options)
     }
 
@@ -2802,12 +2828,27 @@ final class AppModel: ObservableObject {
 
     private func acceptRecordingPublicationCompletion(
         _ completion: RecordingPublicationCompleted
-    ) {
-        let autoplayIntent = testRecordingAutoplayIntents.removeValue(
-            forKey: completion.itemID
-        )
+    ) throws {
+        // The publisher validated this destination before calling us. Keep the durable
+        // handoff there even if the user switched workspaces during a publication retry.
+        if teamsPostMeetingEnabled, completion.source == .teamsAutomatic,
+           let enabledSince = defaults.object(forKey: "teamsPostMeetingEnabledSince") as? Date {
+            do {
+                _ = try postMeetingQueue.enqueue(completion: completion,
+                    workspace: completion.folderURL.deletingLastPathComponent(), enabled: true,
+                    language: captions.selectedLanguage, enabledSince: enabledSince)
+            } catch {
+                statusMessage = error.localizedDescription
+                throw error
+            }
+        }
+        let autoplayIntent = testRecordingAutoplayIntents.removeValue(forKey: completion.itemID)
         guard completion.destinationIdentity == recordingDestinationIdentity,
               completion.workspaceFence == workspacePublicationFence else { return }
+        if teamsPostMeetingEnabled, completion.source == .teamsAutomatic {
+            refreshPostMeetingJobs()
+            schedulePostMeetingWork()
+        }
         prbFeatureBridge?.recordingDidFinalize(.init(
             finalizationID: completion.itemID,
             folder: RecordingLibraryURLIdentity.normalized(completion.folderURL),
@@ -3202,4 +3243,137 @@ private enum RecordingStopReason {
 private enum StorageCapacityCheck: Sendable {
     case decision(RecordingStorageDecision)
     case unavailable(String)
+}
+
+extension AppModel {
+    func setTeamsPostMeetingEnabled(_ enabled: Bool) {
+        guard enabled != teamsPostMeetingEnabled else { return }
+        if enabled {
+            defaults.set(Date(), forKey: "teamsPostMeetingEnabledSince")
+        } else {
+            pauseRunningPostMeeting()
+        }
+        defaults.set(enabled, forKey: "teamsPostMeetingEnabled")
+        teamsPostMeetingEnabled = enabled
+        refreshPostMeetingJobs()
+        schedulePostMeetingWork()
+    }
+
+    private func refreshPostMeetingJobs() {
+        let current = postMeetingQueue.jobs(in: outputFolder).filter {
+            $0.stage != .completed && $0.stage != .skipped
+        }
+        if postMeetingJobs != current { postMeetingJobs = current }
+    }
+
+    private func changePostMeetingStage(_ stage: TeamsPostMeetingStage, _ job: TeamsPostMeetingJob,
+                                        message: String? = nil) throws {
+        try postMeetingQueue.setStage(stage, for: job.id, in: outputFolder, errorMessage: message)
+        refreshPostMeetingJobs()
+    }
+
+    private func pauseRunningPostMeeting() {
+        guard let running = postMeetingRunning else { return }
+        postMeetingRunning = nil
+        if transcribingSessionID == running.folderURL { transcriptionFeature.cancel() }
+        do { try changePostMeetingStage(.pending, running) }
+        catch { statusMessage = error.localizedDescription }
+    }
+
+    private func schedulePostMeetingWork() {
+        guard !isShutDown, postMeetingTask == nil,
+              postMeetingRunning != nil || (teamsPostMeetingEnabled && !postMeetingJobs.isEmpty) else { return }
+        postMeetingTask = Task { @MainActor [weak self] in
+            guard let self, !Task.isCancelled else { return }
+            self.postMeetingTask = nil
+            do { try self.advancePostMeetingWork() }
+            catch { self.statusMessage = error.localizedDescription }
+        }
+    }
+
+    private func advancePostMeetingWork() throws {
+        guard teamsPostMeetingEnabled, recordingDestinationState == .ready else { return }
+        if let running = postMeetingRunning {
+            guard transcribingSessionID != running.folderURL else { return }
+            postMeetingRunning = nil
+            if postMeetingQueue.jobIsCurrent(running, in: outputFolder),
+               TeamsPostMeetingTranscriptSource.resolve(in: running.folderURL) != .missing {
+                try changePostMeetingStage(.ready, running)
+            } else if privacyModePolicy.isEnabled {
+                try changePostMeetingStage(.pending, running)
+            } else {
+                try changePostMeetingStage(.needsAttention, running, message: lastTranscriptionStatus)
+            }
+        }
+        for job in postMeetingJobs where job.stage == .pending {
+            guard postMeetingQueue.jobIsCurrent(job, in: outputFolder) else {
+                try changePostMeetingStage(.needsAttention, job, message: "The original recording is no longer available.")
+                continue
+            }
+            if TeamsPostMeetingTranscriptSource.resolve(in: job.folderURL) != .missing {
+                try changePostMeetingStage(.ready, job)
+                continue
+            }
+            guard !privacyModePolicy.isEnabled, transcribingSessionID == nil,
+                  transcriptionRequestDraft == nil, !isImportingAudioForTranscription else { continue }
+            let session = RecordingSessionStore.session(for: job.folderURL, recordingURL: job.recordingURL)
+            try changePostMeetingStage(.transcribing, job)
+            postMeetingRunning = job
+            transcriptionFeature.startPostMeeting(session: session, job: job, workspace: outputFolder)
+            if transcribingSessionID == nil { schedulePostMeetingWork() }
+            return
+        }
+    }
+
+    func skipPostMeeting(_ id: UUID) {
+        guard !confirmingPostMeeting.contains(id), let job = postMeetingJobs.first(where: { $0.id == id }) else { return }
+        if postMeetingRunning?.id == id { pauseRunningPostMeeting() }
+        do { try changePostMeetingStage(.skipped, job); schedulePostMeetingWork() }
+        catch { statusMessage = error.localizedDescription }
+    }
+
+    func retryPostMeeting(_ id: UUID) {
+        guard teamsPostMeetingEnabled, let job = postMeetingJobs.first(where: { $0.id == id && $0.stage == .needsAttention }) else { return }
+        do { try changePostMeetingStage(.pending, job); schedulePostMeetingWork() }
+        catch { statusMessage = error.localizedDescription }
+    }
+
+    func postMeetingTranscript(_ id: UUID) throws -> String {
+        guard let job = postMeetingJobs.first(where: { $0.id == id && $0.stage == .ready }),
+              postMeetingQueue.jobIsCurrent(job, in: outputFolder) else { throw DotSharingError.unavailable }
+        let snapshot = try SecureTranscriptDocumentReader().readCanonical(in: job.folderURL, allowLegacy: false)
+        guard postMeetingQueue.jobIsCurrent(job, in: outputFolder),
+              let text = String(data: snapshot.data, encoding: .utf8) else { throw DotSharingError.unavailable }
+        return text
+    }
+
+    func confirmPostMeeting(_ id: UUID, expectedTranscript: String) async -> Bool {
+        guard !privacyModePolicy.isEnabled else {
+            statusMessage = PrivacyModePolicy.localOnlyMessage
+            return false
+        }
+        guard let job = postMeetingJobs.first(where: { $0.id == id && $0.stage == .ready }),
+              confirmingPostMeeting.insert(id).inserted else { return false }
+        defer { confirmingPostMeeting.remove(id) }
+        let workspace = outputFolder
+        do {
+            let text = try postMeetingTranscript(id)
+            guard text.utf8.elementsEqual(expectedTranscript.utf8) else {
+                statusMessage = "The transcript changed. Reopen the preview before sharing."
+                return false
+            }
+            let session = RecordingSessionStore.session(for: job.folderURL, recordingURL: job.recordingURL)
+            let request = try DotShareRequest.make(title: session.displayName, meetingStart: job.meetingStart,
+                timeZoneID: job.timezoneID, instructions: housekeepingInstructions, transcript: text)
+            let result = await dotSharingFeature.handoffConfirmed(request)
+            statusMessage = result.message
+            guard result.accepted else { return false }
+            try postMeetingQueue.setStage(.completed, for: id, in: workspace)
+            refreshPostMeetingJobs()
+            return true
+        } catch {
+            statusMessage = error.localizedDescription
+            return false
+        }
+    }
 }

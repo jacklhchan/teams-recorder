@@ -3298,7 +3298,7 @@ private final class RenderPublicationCoordinator: RecordingPublicationCoordinati
     var onPresentationChange: ((RecordingPublicationPresentation) -> Void)?
     var recoveryCenterSnapshot: RecoveryCenterSnapshot
     var onRecoveryCenterSnapshotChange: ((RecoveryCenterSnapshot) -> Void)?
-    var onCompleted: ((RecordingPublicationCompleted) -> Void)?
+    var onCompleted: ((RecordingPublicationCompleted) throws -> Void)?
 
     private(set) var retryNowCalls = 0
 

@@ -1941,7 +1941,7 @@ private final class ScreenCapturePublicationCoordinator: RecordingPublicationCoo
         items: []
     )
     var onRecoveryCenterSnapshotChange: ((RecoveryCenterSnapshot) -> Void)?
-    var onCompleted: ((RecordingPublicationCompleted) -> Void)?
+    var onCompleted: ((RecordingPublicationCompleted) throws -> Void)?
     func enqueue(_: RecordingPublicationRequest) {}
     func resume() {}
     func retryNow() {}

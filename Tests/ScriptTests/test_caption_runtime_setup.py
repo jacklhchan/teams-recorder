@@ -1,5 +1,7 @@
 import os
 from pathlib import Path
+import pty
+import select
 import subprocess
 import sys
 import signal
@@ -30,6 +32,56 @@ class DotDiscoveryTests(unittest.TestCase):
             environment["RECORDER_APP_PATH"] = str(home / "missing.app")
             result = subprocess.run([SCRIPT, "--check"], env=environment, capture_output=True, text=True)
             self.assertNotEqual(result.returncode, 0)
+
+    def test_setup_validates_legacy_and_namespaced_ids_before_requesting_a_key(self):
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            bundle = home / "Fixture.app"
+            bridge = bundle / "Contents/Resources/your_dot_bridge.py"
+            bridge.parent.mkdir(parents=True)
+            bridge.touch()
+            environment = dict(os.environ, HOME=folder, RECORDER_APP_PATH=str(bundle),
+                               RECORDER_TUNNEL_CLIENT="/usr/bin/false")
+            cases = {"tunnel_Legacy12": True, "tunnel_" + "a" * 32: True,
+                     "tunnel_ab12_" + "c" * 32: True, "tunnel_abc_" + "c" * 32: False,
+                     "tunnel_ab12_short": False}
+            for identifier, valid in cases.items():
+                with self.subTest(identifier=identifier):
+                    master, slave = pty.openpty()
+                    try:
+                        with subprocess.Popen([SCRIPT, identifier], stdin=slave, stdout=slave, stderr=slave,
+                                              env=environment) as process:
+                            try:
+                                output = b""
+                                deadline = time.monotonic() + 4
+                                while b"hidden; not saved" not in output and b"Invalid Tunnel ID" not in output:
+                                    remaining = deadline - time.monotonic()
+                                    self.assertGreater(remaining, 0, output)
+                                    if select.select([master], [], [], remaining)[0]:
+                                        output += os.read(master, 4096)
+                                self.assertEqual(b"hidden; not saved" in output, valid, output)
+                            finally:
+                                # Stop the isolated shell at its prompt without providing any key.
+                                if process.poll() is None:
+                                    process.terminate()
+                    finally:
+                        os.close(slave)
+                        os.close(master)
+
+    def test_synthetic_setup_dry_run_uses_only_an_isolated_outbox(self):
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            client = home / "tunnel-client"
+            client.write_text('#!/bin/sh\ntouch "$HOME/ran-client"\n')
+            client.chmod(0o700)
+            run = subprocess.run([SCRIPT, "--synthetic-probe", "--check"], capture_output=True,
+                                 text=True, timeout=5, env=dict(os.environ, HOME=folder, TMPDIR=folder,
+                                 RECORDER_TUNNEL_CLIENT=str(client), RECORDER_APP_PATH=str(home / "missing.app")))
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            self.assertIn('"first_marker"', run.stdout)
+            self.assertIn("No Tunnel has been started", run.stdout)
+            self.assertEqual(list(home.iterdir()), [client])
+
 
 class CaptionOwnerTests(unittest.TestCase):
     def test_forced_owner_exit_reaps_local_model_server(self):

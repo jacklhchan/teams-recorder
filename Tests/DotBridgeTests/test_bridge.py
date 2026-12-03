@@ -5,6 +5,8 @@ import http.client
 import importlib.util
 import json
 import os
+import subprocess
+import sys
 from pathlib import Path
 import tempfile
 import unittest
@@ -56,6 +58,32 @@ class BridgeTests(unittest.TestCase):
         self.secret = "whsec_" + base64.b64encode(b"a" * 32).decode()
         return self.bridge.subscribe(dict(name="transcript.shared", arguments={},
             delivery=dict(mode="webhook", url="https://receiver.example/events", secret=self.secret)))
+
+    def test_isolated_probe_seeds_only_new_directory_and_requires_both_pages(self):
+        # Running the real CLI with stdin closed also detects accidental server startup.
+        folder = self.root.parent / "new-fixture"
+        args = [sys.executable, "-I", "-B", str(SCRIPT), "--create-synthetic-probe", str(folder)]
+        run = subprocess.run(args, input="", capture_output=True, text=True, timeout=4)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        evidence = json.loads(run.stdout)
+        probe = self.module.Bridge(folder, self.transport)
+        self.assertTrue(probe.enabled())
+        self.assertEqual(probe.disk.files("requests"), [evidence["id"]])
+        self.assertEqual(self.bridge.disk.files("requests"), [])
+        first = probe.get_transcript(evidence["id"])
+        last = probe.get_transcript(evidence["id"], first["next_offset"])
+        self.assertIsNone(last["next_offset"])
+        self.assertIn(evidence["first_marker"], first["transcript"])
+        self.assertNotIn(evidence["last_marker"], first["transcript"])
+        self.assertIn(evidence["last_marker"], last["transcript"])
+        self.assertNotIn(evidence["first_marker"], first["instructions"])
+        self.assertNotIn(evidence["last_marker"], first["instructions"])
+        # Never enable or add a fixture to an existing Recorder outbox.
+        self.bridge.disk.write("policy.json", {"schema_version": 1, "enabled": False})
+        again = subprocess.run(args[:-1] + [str(self.root)], input="", capture_output=True, text=True)
+        self.assertNotEqual(again.returncode, 0)
+        self.assertFalse(self.bridge.enabled())
+        self.assertEqual(self.bridge.disk.files("requests"), [])
 
     def test_mcp_discovery_advertises_events_and_no_handshake_is_required(self):
         result = self.bridge.rpc(dict(jsonrpc="2.0", id=1, method="server/discover", params={}))

@@ -514,6 +514,35 @@ final class RecordingPublicationCoordinatorTests: XCTestCase {
         XCTAssertFalse(fixture.sourceExists)
     }
 
+    func testUnacknowledgedCompletionRetriesAcrossRestartWithoutRepublishingMedia() async throws {
+        let fixture = try CoordinatorFixture(retryDelays: [300])
+        var offered: [UUID] = []
+        fixture.coordinator.onCompleted = { completion in
+            offered.append(completion.itemID)
+            throw CocoaError(.fileWriteOutOfSpace)
+        }
+        fixture.coordinator.enqueue(fixture.request)
+        await fixture.waitForIdle()
+        let retained = try XCTUnwrap(fixture.persistedItems.first)
+        XCTAssertEqual(retained.state, .published)
+        XCTAssertEqual(retained.failureCategory, "transient")
+        XCTAssertFalse(fixture.sourceExists)
+        fixture.coordinator.retryNow()
+        await fixture.waitForIdle()
+        XCTAssertEqual(offered, [fixture.request.id, fixture.request.id])
+        fixture.coordinator.shutdown()
+
+        let restarted = RecordingPublicationCoordinator(manifestStore: fixture.manifest,
+            destinationStore: fixture.destination, publisher: fixture.publisher, pendingStore: fixture.pending)
+        defer { restarted.shutdown() }
+        restarted.onCompleted = { fixture.completions.append($0) }
+        restarted.retryNow()
+        await fixture.waitForIdle()
+        XCTAssertEqual(fixture.completions.values.map(\.itemID), [fixture.request.id])
+        XCTAssertTrue(fixture.persistedItems.isEmpty)
+        XCTAssertEqual(fixture.publisher.publishedIDs, [fixture.request.id])
+    }
+
     func testPublishedValidationTransientFailureRetainsPublishedItemAndRetryValidatesWithoutRepublishing() async throws {
         let fixture = try CoordinatorFixture(manifestState: .published, retryDelays: [300])
         fixture.publisher.validationErrors = [.ioFailure("read")]

@@ -246,11 +246,12 @@ final class MeetingCaptions: ObservableObject {
     private var checkpoint: Task<Void, Never>?
     private var drainWaiter: CheckedContinuation<Void, Never>?
     private var recognitionComplete = false
+    private var coveredRecordingStart = false
     private var missedSpeech = false
 
     func beginIfRequested(on recorder: RecordingEngine) {
         guard requested else { return }
-        begin(on: recorder)
+        begin(on: recorder, fromRecordingStart: true)
         requested = false
     }
 
@@ -260,11 +261,12 @@ final class MeetingCaptions: ObservableObject {
 
     func enableDuringRecording(on recorder: RecordingEngine) {
         guard recorder.isRecording, !recorder.isStopping else { return }
-        begin(on: recorder)
+        begin(on: recorder, fromRecordingStart: false)
     }
 
-    private func begin(on recorder: RecordingEngine) {
+    private func begin(on recorder: RecordingEngine, fromRecordingStart: Bool) {
         guard self.recorder == nil, recorder.finalizeSubtitles == nil else { return }
+        coveredRecordingStart = fromRecordingStart
         documentID = UUID()
         reviewCheckpoint = CaptionReviewCheckpoint()
         reviewSequence = 0
@@ -367,6 +369,9 @@ final class MeetingCaptions: ObservableObject {
             editableText = acceptedBody + (interrupted ? "\n\n[辨識曾中斷，請對照原錄音。]" : "") + "\n"
         }
         let saved = await persist(draft + "\n", seedEditableTranscript: !text.isEmpty, reviewDraft: finalReview, editableText: editableText) && editedCopySaved
+        if saved, coveredRecordingStart, !interrupted, !text.isEmpty, let session = draftSession {
+            try? TeamsPostMeetingTranscriptSource.markCompletedLive(editableText: editableText ?? (draft + "\n"), in: session)
+        }
         draftSession = nil
         if prepareReview != nil { revision.setReviewer { _ in throw TranscriptReviewError.unavailable } }
         status = saved

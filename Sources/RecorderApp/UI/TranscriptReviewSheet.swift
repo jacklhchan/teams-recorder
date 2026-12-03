@@ -21,6 +21,9 @@ struct TranscriptReviewSheet: View {
     @StateObject private var playback = TranscriptReviewPlayback()
     @Binding private var editorText: String
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
+    @Environment(\.recorderReduceMotionOverride) private var reduceMotionOverride
+    private var reduceMotion: Bool { reduceMotionOverride ?? systemReduceMotion }
     @State private var isSaving = false
     private let actions: TranscriptReviewActions
 
@@ -37,7 +40,8 @@ struct TranscriptReviewSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
-                Label("AI 逐字稿校對", systemImage: "text.magnifyingglass").font(.title2.bold())
+                Label("AI 逐字稿校對", systemImage: "text.magnifyingglass")
+                    .font(.title2.weight(.semibold))
                 Spacer()
                 Button("關閉") { dismiss() }.disabled(isSaving)
             }.padding()
@@ -60,10 +64,14 @@ struct TranscriptReviewSheet: View {
                             do { try model.saveProgress() } catch { model.showError(error) }
                         }.disabled(!model.isReady || model.isWorking || isSaving)
                         if model.isWorking {
-                            ProgressView().controlSize(.small)
-                            Button("取消處理") { model.cancel() }
+                            HStack(spacing: 8) {
+                                ProgressView().controlSize(.small)
+                                Button("取消處理") { model.cancel() }
+                            }
+                            .transition(.opacity)
                         }
                     }
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: model.isWorking)
                     Text(model.status).font(.callout).accessibilityIdentifier("recorder.transcript.review.status")
                     if !actions.canProcess() {
                         Text("目前無法呼叫模型：請確認 Privacy Mode 已關閉、錄音仍在目前工作區，且沒有錄音／轉錄正在進行。")
@@ -83,8 +91,16 @@ struct TranscriptReviewSheet: View {
             }
             Divider()
             HStack {
-                Text("已選 \(model.acceptedCount) 項修改 · 候選需人工回聽確認")
-                    .font(.caption).foregroundStyle(.secondary)
+                HStack(spacing: 4) {
+                    Text("已選")
+                    Text(verbatim: String(model.acceptedCount))
+                        .monospacedDigit()
+                        .contentTransition(reduceMotion ? .identity : .numericText(value: Double(model.acceptedCount)))
+                        .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: model.acceptedCount)
+                    Text("項修改 · 候選需人工回聽確認")
+                }
+                .font(.caption).foregroundStyle(.secondary)
+                .accessibilityElement(children: .combine)
                 Spacer()
                 Button("儲存所選文字修訂（不重做 ASR）") { saveRevision() }
                     .buttonStyle(.borderedProminent)

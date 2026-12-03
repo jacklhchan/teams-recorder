@@ -28,7 +28,9 @@ struct CaptionWindowPresentation: View {
     @State private var wording = ""
     @State private var saveError: String?
     @State private var preview = CaptionPreview()
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
+    @Environment(\.recorderReduceMotionOverride) private var reduceMotionOverride
+    private var reduceMotion: Bool { reduceMotionOverride ?? systemReduceMotion }
 
     private var isReviewed: Bool { reviewed != nil && showReview }
     private var shownProvisional: String {
@@ -96,7 +98,9 @@ struct CaptionWindowPresentation: View {
                 HStack(spacing: 10) {
                     Button {
                         following.toggle()
-                        follow(proxy)
+                        if following {
+                            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.20)) { follow(proxy) }
+                        }
                     } label: {
                         Label(following ? "暫停跟隨" : "返回最新", systemImage: following ? "pause" : "arrow.down.to.line")
                     }
@@ -142,16 +146,20 @@ struct CaptionWindowPresentation: View {
             Image(systemName: isReviewed ? "text.badge.checkmark" : "waveform")
                 .font(.title2.weight(.medium))
                 .foregroundStyle(Color.accentColor)
+                .frame(width: 32, height: 32)
+                .background(.tint.opacity(0.10), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: isReviewed)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 3) {
-                Text(isReviewed ? "Codex 6.1 Terra Light" : modelTitle)
+                Text(isReviewed ? "AI 校訂稿" : "即時逐字稿")
                     .font(.headline)
                     .fixedSize(horizontal: false, vertical: true)
-                let description = isReviewed ? reviewStatus : status
-                if !description.isEmpty {
-                    Text(description).font(.callout).foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
+                let engine = isReviewed ? "Codex 6.1 Terra Light" : modelTitle
+                let state = isReviewed ? reviewStatus : status
+                Text([engine, state].filter { !$0.isEmpty }.joined(separator: " · "))
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             .gesture(WindowDragGesture())
             Spacer(minLength: 0)
@@ -283,7 +291,7 @@ struct CaptionWindowPresentation: View {
     }
 
     private func follow(_ proxy: ScrollViewProxy) {
-        if following && editing == nil { proxy.scrollTo("caption.bottom", anchor: .bottom) }
+        if following && editing == nil && wordEditor == nil { proxy.scrollTo("caption.bottom", anchor: .bottom) }
     }
 
     private static func renderedRows(_ text: String) -> [CaptionUtterance] {

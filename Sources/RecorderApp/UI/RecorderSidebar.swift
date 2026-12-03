@@ -12,13 +12,10 @@ extension EnvironmentValues {
 }
 
 struct RecorderSidebar: View {
-    // Local only: this restores AppKit's native selected-row, keyboard-focus,
-    // and VoiceOver foreground semantics without changing workspace content.
-    static let semanticColorScheme: ColorScheme = .dark
-
     @Binding var selection: RecorderDestination
     let outputFolder: URL
     let storageWarning: String?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     @Environment(\.recorderColorSchemeContrastOverride)
     private var contrastOverride
@@ -35,8 +32,19 @@ struct RecorderSidebar: View {
                         identifier: "recorder.sidebar.brand"
                     )
                 )
+            Divider().padding(.horizontal, 12)
             List(RecorderDestination.allCases, selection: $selection) { destination in
-                Label(destination.title, systemImage: destination.systemImage)
+                Label {
+                    Text(destination.title)
+                        .fontWeight(selection == destination ? .semibold : .regular)
+                } icon: {
+                    Image(systemName: destination.systemImage)
+                        .symbolVariant(selection == destination ? .fill : .none)
+                        .imageScale(.large)
+                        .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
+                        .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: selection == destination)
+                }
+                    .padding(.vertical, 4)
                     .tag(destination)
                     .accessibilityIdentifier(
                         "recorder.navigation.\(destination.rawValue)"
@@ -56,7 +64,7 @@ struct RecorderSidebar: View {
                     )
                 )
         }
-        .background(sidebarGradient)
+        .background(.bar)
         .background(
             RecorderDestinationAccessibilityMarker(
                 identifier: RecorderVisualStyle
@@ -69,52 +77,62 @@ struct RecorderSidebar: View {
                 identifier: "recorder.workspace.sidebar"
             )
         )
-        .environment(\.colorScheme, Self.semanticColorScheme)
         .accessibilityIdentifier("recorder.workspace.sidebar")
     }
 
     private var brandHeader: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Label("Local Meeting Recorder", systemImage: "waveform.circle.fill")
-                .font(.headline.weight(.semibold))
-                .foregroundStyle(.primary)
-            if let version {
-                Text("Version \(version)")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+        HStack(spacing: 10) {
+            Image(systemName: "waveform")
+                .font(.system(size: 20, weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(width: 38, height: 38)
+                .background(sidebarGradient, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 3) {
+                Text("Local Meeting Recorder")
+                    .font(.headline)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityAddTraits(.isHeader)
+                if let version {
+                    Text(verbatim: version)
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .accessibilityLabel("Version and build " + version)
+                }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 16)
-        .padding(.vertical, 14)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 16)
     }
 
     private var storageCard: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            Label("Recording location", systemImage: "folder")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.secondary)
-            Text(outputFolder.lastPathComponent)
-                .font(.subheadline.weight(.medium))
-                .lineLimit(1)
-                .foregroundStyle(.primary)
-            Text(storageWarning ?? "Ready to save recordings here")
-                .font(.caption)
-                .foregroundStyle(
-                    storageWarning == nil
-                        ? .secondary
-                        : RecorderVisualStyle.sidebarWarningText.color
-                )
-                .lineLimit(2)
+        HStack(alignment: .center, spacing: 8) {
+            Image(systemName: storageWarning == nil ? "folder" : "exclamationmark.triangle")
+                .foregroundStyle(storageWarning == nil ? Color.secondary : .orange)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Recording location").font(.caption).foregroundStyle(.secondary)
+                Text(verbatim: outputFolder.lastPathComponent)
+                    .font(.callout.weight(.medium))
+                    .lineLimit(1)
+                if let storageWarning {
+                    Text(verbatim: storageWarning)
+                        .font(.caption).foregroundStyle(.primary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(12)
+        .padding(10)
         .recorderGlassSurface(.navigation)
         .overlay {
             RoundedRectangle(cornerRadius: RecorderGlassRole.navigation.cornerRadius, style: .continuous)
                 .stroke(.separator.opacity(RecorderVisualStyle.hairlineOpacity(for: contrast)))
         }
-        .padding(12)
+        .padding(10)
+        .help(outputFolder.path)
+        .accessibilityElement(children: .combine)
     }
 
     private var sidebarGradient: some ShapeStyle {
@@ -130,6 +148,15 @@ struct RecorderSidebar: View {
     }
 
     private var version: String? {
-        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+        let info = Bundle.main.infoDictionary
+        return Self.versionLabel(executable: info?["CFBundleExecutable"] as? String,
+                                 version: info?["CFBundleShortVersionString"] as? String,
+                                 build: info?["CFBundleVersion"] as? String)
+    }
+
+    static func versionLabel(executable: String?, version: String?, build: String?) -> String? {
+        guard executable == "LocalMeetingRecorder", let version, !version.isEmpty else { return nil }
+        guard let build, !build.isEmpty else { return version }
+        return version + " · " + build
     }
 }

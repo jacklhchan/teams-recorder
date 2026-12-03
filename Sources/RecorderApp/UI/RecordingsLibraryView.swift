@@ -210,6 +210,9 @@ struct RecordingsLibraryView: View {
 }
 
 private struct SessionListView: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.recorderReduceMotionOverride) private var reduceMotionOverride
+
     let palette: RecordingsPalette
     let presentation: RecordingsLibraryPresentation
     let allSessions: [RecordingSession]
@@ -336,8 +339,8 @@ private struct SessionListView: View {
         HStack(spacing: 10) {
             Text(presentation.itemCountText)
                 .font(.headline)
-            Text(presentation.totalDurationText)
-                .font(.subheadline)
+            Label(presentation.totalDurationText, systemImage: "clock")
+                .font(.subheadline.monospacedDigit())
                 .foregroundStyle(.secondary)
             Spacer()
         }
@@ -368,8 +371,11 @@ private struct SessionListView: View {
             )
             Spacer(minLength: 8)
             Menu {
-                Button("Newest first") { librarySort = .newestFirst }
-                Button("Oldest first") { librarySort = .oldestFirst }
+                Picker("Sort order", selection: $librarySort) {
+                    Text("Newest first").tag(RecordingLibrarySort.newestFirst)
+                    Text("Oldest first").tag(RecordingLibrarySort.oldestFirst)
+                }
+                .pickerStyle(.inline)
             } label: {
                 Label(sortTitle, systemImage: "arrow.up.arrow.down")
             }
@@ -393,17 +399,14 @@ private struct SessionListView: View {
         identifier: String,
         actionIdentifier: String? = nil
     ) -> some View {
-        Button(title) { libraryFilter = filter }
-            .buttonStyle(.plain)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
-            .background(
-                libraryFilter == filter
-                    ? RecorderVisualStyle.actionBlue.opacity(0.22)
-                    : Color.clear,
-                in: Capsule()
-            )
-            .overlay(Capsule().stroke(palette.hairline))
+        let selected = libraryFilter == filter
+        return Toggle(title, isOn: Binding(
+            get: { selected },
+            set: { _ in libraryFilter = filter }
+        ))
+            .toggleStyle(.button)
+            .controlSize(.small)
+            .tint(.accentColor)
             .accessibilityIdentifier(
                 actionIdentifier ?? "recorder.library.filter.\(identifier)"
             )
@@ -439,7 +442,9 @@ private struct SessionListView: View {
                     LazyVStack(alignment: .leading, spacing: 4) {
                         ForEach(presentation.sections) { section in
                             Text(section.title)
-                                .font(.headline)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                                .accessibilityAddTraits(.isHeader)
                                 .padding(.horizontal, 16)
                                 .padding(.top, 10)
                                 .padding(.bottom, 4)
@@ -488,10 +493,12 @@ private struct SessionListView: View {
                         RoundedRectangle(cornerRadius: 6)
                             .fill(palette.status)
                         Image(systemName: mediaSymbol(for: session))
-                            .font(.title3)
-                            .foregroundStyle(.secondary)
+                            .font(.title3.weight(.medium))
+                            .symbolRenderingMode(.hierarchical)
+                            .foregroundStyle(selected ? Color.accentColor : .secondary)
+                            .accessibilityHidden(true)
                     }
-                    .frame(width: 54, height: 42)
+                    .frame(width: 42, height: 40)
 
                     VStack(alignment: .leading, spacing: 3) {
                         HStack(spacing: 5) {
@@ -501,7 +508,7 @@ private struct SessionListView: View {
                                     .accessibilityLabel("Favorite")
                             }
                             Text(session.displayName)
-                                .font(.callout.weight(.medium))
+                                .font(.body.weight(.medium))
                                 .lineLimit(1)
                         }
                         Text(
@@ -514,7 +521,9 @@ private struct SessionListView: View {
                             chip(sourceTitle(for: session))
                             chip(mediaTitle(for: session))
                             if session.recoveryState != .none {
-                                chip("Needs attention")
+                                Label("Needs attention", systemImage: "exclamationmark.circle")
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundStyle(.secondary)
                             }
                             if !session.tags.isEmpty {
                                 Text(session.tags.map { "#\($0)" }.joined(separator: "  "))
@@ -613,8 +622,13 @@ private struct SessionListView: View {
             transcriptionStatusRow(session: session)
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 7)
-        .background(selected ? RecorderVisualStyle.actionBlue.opacity(0.14) : Color.clear)
+        .padding(.vertical, 8)
+        .background {
+            RoundedRectangle(cornerRadius: 8)
+                .fill(selected ? Color.accentColor.opacity(0.12) : Color.clear)
+                .animation((reduceMotionOverride ?? reduceMotion) ? nil : .easeOut(duration: 0.16), value: selected)
+        }
+        .padding(.horizontal, 6)
         .background(
             selected
                 ? RecorderDestinationAccessibilityMarker(

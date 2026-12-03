@@ -57,6 +57,10 @@ final class CaptionWidgetWindow: NSWindow {
 }
 
 struct CompactCaptionCard: View {
+    @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
+    @Environment(\.recorderReduceMotionOverride) private var reduceMotionOverride
+    private var reduceMotion: Bool { reduceMotionOverride ?? systemReduceMotion }
+    @State private var hovering = false
     let confirmed: String
     let partial: String
     let status: String
@@ -91,7 +95,12 @@ struct CompactCaptionCard: View {
                         }
                         Spacer(minLength: 0)
                         Image(systemName: "arrow.up.left.and.arrow.down.right")
-                            .font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(hovering ? Color.accentColor : Color.secondary)
+                            .frame(width: 22, height: 22)
+                            .background(Color.accentColor.opacity(hovering ? 0.12 : 0), in: Circle())
+                            .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: hovering)
+                            .accessibilityHidden(true)
                     }
                     Text(latest.text.isEmpty ? (status.isEmpty ? "等候語音…" : status) : latest.text)
                         .font(.system(size: 15))
@@ -106,6 +115,7 @@ struct CompactCaptionCard: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .onHover { hovering = $0 }
         .simultaneousGesture(WindowDragGesture())
         .accessibilityLabel("展開即時字幕")
         .accessibilityValue([latest.speaker, latest.text.isEmpty ? status : latest.text].joined(separator: " "))

@@ -37,3 +37,35 @@ struct RecorderMotionPolicy: Equatable, Sendable {
             : .init(pressedScale: 0.975, pressDuration: 0.08, releaseDuration: 0.18, statusDuration: 0.18, revealDuration: 0.26, revealOffset: 6, drawsCompletionStroke: true, travelsIndeterminateSegment: true)
     }
 }
+
+extension RecorderMotionPolicy {
+    /// Animate only the incoming view. The previous route and its controls are removed immediately.
+    func pageAppearance(at progress: Double) -> (opacity: Double, offset: CGFloat) {
+        let remaining = 1 - min(1, max(0, progress))
+        return (revealOffset == 0 ? 1 : 1 - 0.38 * remaining, revealOffset * remaining)
+    }
+}
+
+private struct RecorderPageChange<Value: Equatable>: ViewModifier {
+    let selection: Value
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.recorderReduceMotionOverride) private var override
+
+    func body(content: Content) -> some View {
+        let reduced = override ?? reduceMotion
+        let policy = RecorderMotionPolicy.make(reduceMotion: reduced)
+        content.keyframeAnimator(initialValue: 1.0, trigger: selection) { view, progress in
+            let appearance = policy.pageAppearance(at: progress)
+            view.opacity(appearance.opacity).offset(y: appearance.offset)
+        } keyframes: { _ in
+            MoveKeyframe(reduced ? 1.0 : 0.0)
+            CubicKeyframe(1.0, duration: reduced ? 0 : policy.revealDuration)
+        }
+    }
+}
+
+extension View {
+    func recorderPageChange<Value: Equatable>(on selection: Value) -> some View {
+        modifier(RecorderPageChange(selection: selection))
+    }
+}

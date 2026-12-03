@@ -118,6 +118,7 @@ struct RecorderWorkspaceContent: View {
                 )
         } detail: {
             destinationContent
+                .recorderPageChange(on: navigation.selection)
         }
         .navigationSplitViewStyle(.balanced)
         .frame(minWidth: 860, minHeight: 680)

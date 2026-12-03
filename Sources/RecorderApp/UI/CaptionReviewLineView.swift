@@ -46,6 +46,10 @@ private struct CaptionChangeButton: View {
     let pauseFollowing: () -> Void
     let edit: () -> Void
     let discard: () throws -> Void
+    @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
+    @Environment(\.recorderReduceMotionOverride) private var reduceMotionOverride
+    private var reduceMotion: Bool { reduceMotionOverride ?? systemReduceMotion }
+    @State private var hovering = false
     @State private var open = false
     @State private var error: String?
 
@@ -64,30 +68,48 @@ private struct CaptionChangeButton: View {
                         .strikethrough().font(.caption).foregroundStyle(.secondary)
                 }
             }
-            .padding(.horizontal, 3)
-            .background(Color.accentColor.opacity(0.09), in: RoundedRectangle(cornerRadius: 4))
+            .padding(.horizontal, 4)
+            .padding(.vertical, 2)
+            .background(Color.accentColor.opacity(open ? 0.20 : (hovering ? 0.15 : 0.08)),
+                        in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    .strokeBorder(Color.accentColor.opacity(open || hovering ? 0.55 : 0), lineWidth: 1)
+                    .allowsHitTesting(false)
+            }
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: hovering)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: open)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .disabled(!editable)
+        .onHover { hovering = editable && $0 }
         .help("修改字詞或撤回這項校訂")
         .accessibilityLabel("原文「" + part.original + "」，校訂為「" + part.text + "」")
-        .popover(isPresented: $open) {
+        .popover(isPresented: $open, arrowEdge: .bottom) {
             VStack(alignment: .leading, spacing: 8) {
-                HStack {
+                HStack(spacing: 8) {
                     Button {
                         open = false
                         edit()
                     } label: { Label("編輯", systemImage: "pencil") }
+                    .buttonStyle(.borderedProminent)
                     .captionActionIdentifier("caption.word.edit")
                     Button {
-                        do { try discard(); open = false }
+                        do {
+                            try withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) { try discard() }
+                            open = false
+                        }
                         catch { self.error = error.localizedDescription }
                     } label: { Label("撤回", systemImage: "xmark") }
+                    .buttonStyle(.bordered)
                     .help("捨棄這項 AI 修改，還原原文")
-                    .accessibilityIdentifier("caption.word.discard")
+                    .captionActionIdentifier("caption.word.discard")
                 }
-                if let error { Text(error).font(.callout).foregroundStyle(.red) }
+                if let error {
+                    Label(error, systemImage: "exclamationmark.circle")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
             }
             .padding(12)
         }
@@ -120,7 +142,7 @@ struct CaptionWordEditor: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("修改校訂字詞").font(.headline)
+            Label("修改校訂字詞", systemImage: "pencil.line").font(.headline)
             if !target.part.original.isEmpty {
                 Text(verbatim: target.part.original)
                     .strikethrough()
@@ -132,7 +154,10 @@ struct CaptionWordEditor: View {
                 .focused($focused)
                 .onSubmit(commit)
                 .accessibilityIdentifier("caption.word.editor")
-            if let error { Text(error).font(.callout).foregroundStyle(.red) }
+            if let error {
+                Label(error, systemImage: "exclamationmark.circle")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
             HStack {
                 Spacer()
                 Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
@@ -142,8 +167,8 @@ struct CaptionWordEditor: View {
                     .captionActionIdentifier("caption.word.save")
             }
         }
-        .padding(16)
-        .frame(width: 280)
+        .padding(20)
+        .frame(width: 300)
         .onAppear { focused = true }
     }
 

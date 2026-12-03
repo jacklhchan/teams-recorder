@@ -217,6 +217,9 @@ struct TranscriptEditorView: View {
     private let meetingIntelligenceActionsForSession: (RecordingSession) -> MeetingIntelligenceActions
     private let palette: TranscriptDetailPalette
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.recorderReduceMotionOverride) private var reduceMotionOverride
+    @FocusState private var editorFocused: Bool
     @State private var text = ""
     @State private var hasLoadedDraft = false
     @State private var qualityReport: TranscriptQualityReport?
@@ -333,10 +336,10 @@ struct TranscriptEditorView: View {
             footer
         }
         .frame(
-            minWidth: 860,
+            minWidth: 460,
             idealWidth: 1_000,
             maxWidth: .infinity,
-            minHeight: 680,
+            minHeight: 380,
             idealHeight: 720,
             maxHeight: .infinity
         )
@@ -380,61 +383,66 @@ struct TranscriptEditorView: View {
     }
 
     private var header: some View {
-        HStack(spacing: 10) {
-            Button(action: closeDetail) {
-                Image(systemName: "chevron.left")
-            }
-            .buttonStyle(.borderless)
-            .help("Back")
-            .disabled(isSaving)
-            .accessibilityIdentifier(RecorderActionID.transcriptBack)
-            Text(displayedSession.displayName)
-                .font(.headline)
-                .lineLimit(1)
-                .accessibilityIdentifier(RecorderActionID.transcriptDetailTitle)
-                .accessibilityLabel(displayedSession.displayName)
-                .background(
-                    RecorderDestinationAccessibilityMarker(
+        HStack(spacing: 12) {
+            Button(action: closeDetail) { Image(systemName: "chevron.backward") }
+                .buttonStyle(.borderless)
+                .help("Back to recordings")
+                .accessibilityLabel("Back to recordings")
+                .disabled(isSaving)
+                .accessibilityIdentifier(RecorderActionID.transcriptBack)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(displayedSession.displayName)
+                    .font(.headline)
+                    .lineLimit(1)
+                    .accessibilityAddTraits(.isHeader)
+                    .accessibilityIdentifier(RecorderActionID.transcriptDetailTitle)
+                    .accessibilityLabel(displayedSession.displayName)
+                    .background(RecorderDestinationAccessibilityMarker(
                         identifier: RecorderActionID.transcriptDetailTitle,
                         label: displayedSession.displayName
-                    )
-                )
-            Spacer()
+                    ))
+                Text(displayedSession.createdAt, format: .dateTime.year().month().day().hour().minute())
+                    .font(.caption)
+                    .foregroundStyle(palette.secondary)
+            }
+            Spacer(minLength: 4)
             Button { editDetails(displayedSession) } label: {
-                Image(systemName: displayedSession.isFavorite ? "star.fill" : "star")
+                Image(systemName: displayedSession.isFavorite ? "star.fill" : "pencil")
             }
             .buttonStyle(.borderless)
             .help("Edit recording details")
+            .accessibilityLabel("Edit recording details")
             .accessibilityIdentifier(RecorderActionID.transcriptDetailFavorite)
             .accessibilityValue(displayedSession.isFavorite ? "favorite" : "not-favorite")
-            .background(
-                RecorderDestinationAccessibilityMarker(
-                    identifier: RecorderActionID.transcriptDetailFavorite,
-                    label: displayedSession.isFavorite ? "favorite" : "not-favorite"
-                )
-            )
-            Button { editDetails(displayedSession) } label: { Image(systemName: "pencil") }
-                .buttonStyle(.borderless)
-                .help("Edit recording details")
-            Button("Open Folder", action: openFolder).buttonStyle(.bordered)
+            .background(RecorderDestinationAccessibilityMarker(
+                identifier: RecorderActionID.transcriptDetailFavorite,
+                label: displayedSession.isFavorite ? "favorite" : "not-favorite"
+            ))
+
+            ControlGroup {
+                Button("Open folder", systemImage: "folder", action: openFolder)
+                    .help("Open folder")
+                Button("Copy transcript", systemImage: "doc.on.doc", action: copy)
+                    .help("Copy transcript")
+                Button("Export transcript", systemImage: "square.and.arrow.up", action: export)
+                    .help("Export transcript")
+            }
+            .labelStyle(.iconOnly)
             Button("Send to Your dot", systemImage: "paperplane") {
                 dotShareDraft = .init(session: displayedSession, transcript: text)
             }
             .buttonStyle(.bordered)
+            .labelStyle(.iconOnly)
+            .help("Send to Your dot")
             .disabled(isSaving || dotSharingFeature == nil || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             .accessibilityIdentifier("recorder.transcript.send-to-dot")
             .accessibilityLabel("Send to Your dot")
             .background(RecorderDestinationAccessibilityMarker(
                 identifier: "recorder.transcript.send-to-dot.marker", label: "Send to Your dot"))
-            Button(action: copy) { Image(systemName: "doc.on.doc") }
-                .buttonStyle(.bordered)
-                .help("Copy transcript")
-            Button(action: export) { Image(systemName: "square.and.arrow.up") }
-                .buttonStyle(.bordered)
-                .help("Export transcript")
         }
-        .padding(.horizontal, 20)
-        .frame(height: 52)
+        .padding(.horizontal, 16)
+        .frame(minHeight: 54)
         .background(palette.card)
     }
 
@@ -442,14 +450,10 @@ struct TranscriptEditorView: View {
         HStack(spacing: 10) {
             Image(systemName: "waveform")
                 .foregroundStyle(.tint)
-            Text("Recording playback")
-                .font(.callout.weight(.medium))
+                .accessibilityHidden(true)
+            Text("Recording playback").font(.callout.weight(.medium))
             Spacer()
-            Button("AI 校對", systemImage: "text.magnifyingglass") { reviewPresented = true }
-                .buttonStyle(.bordered)
-                .disabled(isSaving || reviewActions == nil || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                .accessibilityIdentifier("recorder.transcript.review.open")
-            Button("Play in separate window", action: play)
+            Button("Play in separate window", systemImage: "play.fill", action: play)
                 .buttonStyle(.bordered)
         }
         .padding(12)
@@ -459,14 +463,30 @@ struct TranscriptEditorView: View {
 
     private var transcriptEditor: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Transcript").font(.headline)
+            HStack {
+                Text("Transcript")
+                    .font(.headline)
+                    .accessibilityAddTraits(.isHeader)
+                Spacer()
+                Button("AI 校對", systemImage: "text.magnifyingglass") { reviewPresented = true }
+                    .buttonStyle(.bordered)
+                    .disabled(isSaving || reviewActions == nil || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .accessibilityIdentifier("recorder.transcript.review.open")
+            }
             TextEditor(text: $text)
+                .focused($editorFocused)
+                .accessibilityLabel("Transcript")
                 .font(.body)
                 .frame(minHeight: 260)
                 .scrollContentBackground(.hidden)
                 .padding(8)
                 .background(palette.editor, in: RoundedRectangle(cornerRadius: 10))
-                .overlay(RoundedRectangle(cornerRadius: 10).stroke(palette.hairline))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 10)
+                        .strokeBorder(editorFocused ? Color.accentColor : palette.hairline, lineWidth: editorFocused ? 2 : 1)
+                        .animation((reduceMotionOverride ?? reduceMotion) ? nil : .easeOut(duration: 0.15), value: editorFocused)
+                        .allowsHitTesting(false)
+                }
                 .accessibilityIdentifier("recorder.transcript.editor")
                 .background(
                     RecorderDestinationAccessibilityMarker(

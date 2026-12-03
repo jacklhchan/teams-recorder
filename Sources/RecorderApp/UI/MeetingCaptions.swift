@@ -608,7 +608,9 @@ struct MeetingCaptionControls: View {
 private struct MeetingCaptionWindow: View {
     @ObservedObject var captions: MeetingCaptions
     @ObservedObject var revision: LiveTranscriptRevision
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
+    @Environment(\.recorderReduceMotionOverride) private var reduceMotionOverride
+    private var reduceMotion: Bool { reduceMotionOverride ?? systemReduceMotion }
 
     private var retryAction: (() -> Void)? {
         guard captions.canRetry else { return nil }
@@ -642,10 +644,12 @@ private struct MeetingCaptionWindow: View {
                                   saveWording: editAction,
                                   collapse: { captions.setWindowExpanded(false) },
                                   dismiss: captions.closeWindow)
+                    .transition(reduceMotion ? .identity : .opacity.combined(with: .offset(y: 4)))
             } else {
                 CompactCaptionCard(confirmed: confirmed, partial: partial, status: captions.status) {
                     captions.setWindowExpanded(true)
                 }
+                .transition(reduceMotion ? .identity : .opacity)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)

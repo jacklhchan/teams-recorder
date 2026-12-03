@@ -10,6 +10,7 @@ struct RecorderSettingsView: View {
             settingsRail
             Divider()
             selectedSectionContent
+                .recorderPageChange(on: selectedSection)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .navigationTitle("Settings")
@@ -30,6 +31,7 @@ struct RecorderSettingsView: View {
     private var settingsRail: some View {
         List(RecorderSettingsSection.allCases, selection: $selectedSection) { section in
             Label(section.title, systemImage: section.systemImage)
+                .padding(.vertical, 3)
                 .tag(section)
                 .contentShape(Rectangle())
                 .accessibilityIdentifier(
@@ -43,7 +45,7 @@ struct RecorderSettingsView: View {
                 ).allowsHitTesting(false))
         }
         .listStyle(.sidebar)
-        .frame(minWidth: 176, idealWidth: 210, maxWidth: 240)
+        .frame(minWidth: 158, idealWidth: 176, maxWidth: 198)
     }
 
     @ViewBuilder
@@ -75,9 +77,17 @@ struct RecorderSettingsView: View {
         @ViewBuilder content: () -> Content
     ) -> some View {
         ScrollView {
-            content()
-                .frame(maxWidth: .infinity, alignment: .topLeading)
-                .padding(24)
+            VStack(alignment: .leading, spacing: 16) {
+                if section != .yourDot {
+                    Label(section.title, systemImage: section.systemImage)
+                        .labelStyle(.titleAndIcon)
+                        .font(.title2.weight(.semibold))
+                        .accessibilityAddTraits(.isHeader)
+                }
+                content()
+            }
+            .frame(maxWidth: .infinity, alignment: .topLeading)
+            .padding(20)
         }
         .background(RecorderDestinationAccessibilityMarker(
             identifier: "recorder.settings.section.\(section.rawValue)"
@@ -90,7 +100,7 @@ struct RecorderSettingsView: View {
 
     private var audioSectionContent: some View {
         VStack(alignment: .leading, spacing: 20) {
-            Section("Capture") {
+            SettingsGroup("Capture") {
                 PermissionStatusView(
                     systemPermission: model.systemAudioPermission,
                     microphonePermission: model.microphonePermission,
@@ -108,7 +118,7 @@ struct RecorderSettingsView: View {
                 )
             )
 
-            Section("Audio Integration") {
+            SettingsGroup("Audio Integration") {
                 Grid(alignment: .leading, horizontalSpacing: 18, verticalSpacing: 12) {
                     GridRow {
                         Label("Virtual Mic", systemImage: "person.wave.2").font(.headline)
@@ -147,11 +157,11 @@ struct RecorderSettingsView: View {
 
     private var recordingSectionContent: some View {
         VStack(alignment: .leading, spacing: 20) {
-            Section("Capture") {
+            SettingsGroup("Capture") {
                 CaptureSourceControlsView(model: model, content: .recording)
             }
 
-            Section("Teams") {
+            SettingsGroup("Teams") {
                 VStack(alignment: .leading, spacing: 16) {
                     if model.showsTeamsScreenCaptureControls {
                         Grid(alignment: .leading, horizontalSpacing: 18, verticalSpacing: 12) {
@@ -181,7 +191,7 @@ struct RecorderSettingsView: View {
 
     private var transcriptionSectionContent: some View {
         VStack(alignment: .leading, spacing: 20) {
-            Section("Privacy") {
+            SettingsGroup("Privacy") {
                 VStack(alignment: .leading, spacing: 8) {
                     Toggle(
                         "Privacy Mode (Local Only)",
@@ -209,9 +219,7 @@ struct RecorderSettingsView: View {
                 }
             }
 
-            VStack(alignment: .leading, spacing: 8) {
-                Label("Transcription Profile", systemImage: "text.bubble")
-                    .font(.headline)
+            SettingsGroup("Transcription Profile") {
                 Text("Transcription uses the provider selected in AI Provider.")
                     .foregroundStyle(.secondary)
                 Text(model.aiProviderSettingsModel.selectedProviderKind == .hktGenAI
@@ -237,7 +245,7 @@ struct RecorderSettingsView: View {
     private var storageAndShortcutsSectionContent: some View {
         let publication = model.recordingPublicationPresentation
         return VStack(alignment: .leading, spacing: 12) {
-            Section("Local Control") {
+            SettingsGroup("Local Control") {
                 Toggle(
                     "Allow local recorder control",
                     isOn: Binding(
@@ -264,7 +272,7 @@ struct RecorderSettingsView: View {
                         label: localRecorderControlStatusText
                     ))
             }
-            Section("Local Artifact Safety") {
+            SettingsGroup("Local Artifact Safety") {
                 Toggle(
                     "Use owner-only permissions for new local artifacts",
                     isOn: Binding(
@@ -322,7 +330,7 @@ struct RecorderSettingsView: View {
                         : "Generated transcription and meeting-intelligence diagnostic content is not persisted; empty compatibility files may remain."
                 ))
             }
-            Section("Data Retention") {
+            SettingsGroup("Data Retention") {
                 VStack(alignment: .leading, spacing: 8) {
                     Toggle(
                         "Enable bounded diagnostic retention",
@@ -591,6 +599,26 @@ private struct PermissionStatusView: View {
     }
 }
 
+private struct SettingsGroup<Content: View>: View {
+    let title: LocalizedStringKey
+    @ViewBuilder let content: () -> Content
+
+    init(_ title: LocalizedStringKey, @ViewBuilder content: @escaping () -> Content) {
+        self.title = title
+        self.content = content
+    }
+
+    var body: some View {
+        GroupBox {
+            VStack(alignment: .leading, spacing: 10, content: content)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(6)
+        } label: {
+            Text(title).font(.headline).accessibilityAddTraits(.isHeader)
+        }
+    }
+}
+
 struct CaptureSourceControlsView: View {
     enum Content: Equatable {
         case audio
@@ -626,8 +654,10 @@ struct CaptureSourceControlsView: View {
                     Text("Selected App").tag(CaptureMode.selectedApplication)
                 }
                 .pickerStyle(.segmented)
+                .labelsHidden()
+                .accessibilityLabel("Capture")
                 .accessibilityIdentifier("capture-mode-picker")
-                .frame(minWidth: 380)
+                .frame(maxWidth: 320, alignment: .leading)
                 .background(
                     RecorderSettingsAccessibilityMarker(
                         identifier: "capture-mode-picker"
@@ -653,7 +683,7 @@ struct CaptureSourceControlsView: View {
                             .lineLimit(1)
                             .truncationMode(.middle)
                     }
-                    .frame(minWidth: 330, alignment: .leading)
+                    .frame(idealWidth: 240, maxWidth: 320, alignment: .leading)
                     .accessibilityIdentifier("recorder.settings.capture-application-picker")
                     .background(
                         RecorderSettingsAccessibilityMarker(

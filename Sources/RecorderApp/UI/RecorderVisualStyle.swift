@@ -65,18 +65,12 @@ struct RecordingsPalette {
 }
 
 enum RecorderVisualStyle {
-    // This is deliberately opaque: the branded navigation surface remains
-    // legible when Reduce Transparency substitutes system materials in cards.
+    // The waveform app mark retains its navy brand gradient in both system appearances.
     static let sidebarGradientStops: [RecorderSRGBColor] = [
         .init(red: 0x13, green: 0x24, blue: 0x52),
         .init(red: 0x24, green: 0x4F, blue: 0x9E),
         .init(red: 0x11, green: 0x2B, blue: 0x63)
     ]
-    static let sidebarWarningText = RecorderSRGBColor(
-        red: 0xFF,
-        green: 0xD2,
-        blue: 0xB0
-    )
     static let systemAudio = Color.cyan
     static let microphone = Color.green
     static let recording = Color.red

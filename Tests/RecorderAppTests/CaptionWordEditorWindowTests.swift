@@ -6,7 +6,7 @@ import XCTest
 
 @MainActor
 private final class WordWindowFixture: ObservableObject {
-    let line = CaptionReviewLine(prefix: "我：", parts: [.init(id: 0, original: "forty", text: "Forti")])
+    @Published var line = CaptionReviewLine(prefix: "我：", parts: [.init(id: 0, original: "forty", text: "Forti")])
     @Published var visible = true
     var submitted: String?
 }
@@ -21,7 +21,12 @@ private struct WordWindowRoot: View {
             reviewStatus: "", reviewLines: data.visible ? [data.line] : [],
             resolveWord: { id, part, decision in
                 guard data.visible, id == data.line.id, part == 0 else { throw CaptionWordError.stale }
-                if case .edit(let value) = decision { data.submitted = value }
+                switch decision {
+                case .edit(let value): data.submitted = value
+                case .discard:
+                    let original = data.line.parts[part].original
+                    data.line.parts[part].text = original
+                }
             },
             reviewedProvisional: data.visible ? nil : "我：Forti"
         )
@@ -55,6 +60,23 @@ final class CaptionWordEditorWindowTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(100))
         try await press("caption.word.save")
         XCTAssertEqual(data.submitted, "FortiGate")
+    }
+
+    func testDiscardFromPopoverRestoresOriginalWithReducedMotion() async throws {
+        try XCTSkipIf(NSScreen.main == nil, "This interaction needs a macOS window-server display.")
+        let data = WordWindowFixture()
+        let window = CaptionWidgetWindow(content: WordWindowRoot(data: data)
+            .environment(\.recorderReduceMotionOverride, true))
+        defer { window.close() }
+        window.resizeCard(expanded: true, animated: false)
+        window.makeKeyAndOrderFront(nil)
+
+        XCTAssertEqual(data.line.parts[0].text, "Forti")
+        try await press("caption.word.\(data.line.id).0")
+        XCTAssertEqual(data.line.parts[0].text, "Forti")
+        try await press("caption.word.discard")
+        XCTAssertEqual(data.line.parts[0].text, "forty")
+        XCTAssertNil(window.attachedSheet)
     }
 
     private func fieldEditor(in window: NSWindow) async throws -> NSTextView? {

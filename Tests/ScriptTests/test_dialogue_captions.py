@@ -124,30 +124,43 @@ class DialogueTests(unittest.TestCase):
                                  {"start": 3200, "commit": "開始"},
                                  {"start": 8000, "commit": "完結"}])
 
-    def test_qwen_17_loads_its_own_weights_with_one_server_for_both_tracks(self):
+    def test_both_tracks_use_selected_language_and_matching_model_files(self):
         from io import BytesIO
         from unittest.mock import patch
-        from contextlib import contextmanager
+        from contextlib import nullcontext
         import qwen_live_captions as qwen
-        models = []
-        @contextmanager
-        def server(root, model, projector):
-            models.append((model, projector))
-            yield "endpoint"
-        seen = []
-        def decode(path, pcm, preview):
-            seen.append(set(array("h", pcm)))
-            return "聲音"
-        events = []
-        with patch.object(qwen, "model_server", server), patch.object(qwen, "decode", decode):
-            dialogue.run("qwenHK17", "/model", BytesIO((array("h", [500, -500]) * 1600).tobytes()),
-                         lambda **e: events.append(e))
-        self.assertEqual(models, [("Qwen3-ASR-1.7B-Cantonese-HK-Q8_0.gguf",
-                                   "Qwen3-ASR-1.7B-Cantonese-HK.mmproj-Q8_0.gguf")])
-        self.assertEqual(seen, [{500}, {-500}])
-        self.assertEqual(events[0], {"ready": True})
-        self.assertSnapshot(events[-2], {"confirmed": "我：聲音\n對方：聲音", "partial": ""})
-        self.assertEqual(events[-1], {"finished": True})
+        for engine, size in (("qwenHK", "0.6B"), ("qwenHK17", "1.7B")):
+            for language in ("yue", "en", "zh"):
+                with self.subTest(engine=engine, language=language):
+                    events, seen = [], []
+                    def decode(path, pcm, preview, language):
+                        seen.append((set(array("h", pcm)), language))
+                        return {"yue": "開會", "en": "meeting", "zh": "开会"}[language]
+                    with patch.object(qwen, "model_server", return_value=nullcontext("endpoint")) as server, \
+                            patch.object(qwen, "decode", decode):
+                        dialogue.run(engine, "/model", BytesIO((array("h", [500, -500]) * 1600).tobytes()),
+                                     lambda **e: events.append(e), language=language)
+                    name = f"Qwen3-ASR-{size}-Cantonese-HK"
+                    server.assert_called_once_with(Path("/model"), name + "-Q8_0.gguf", name + ".mmproj-Q8_0.gguf")
+                    self.assertEqual(seen, [({500}, language), ({-500}, language)])
+                    self.assertEqual(events[0], {"ready": True, "engine": engine, "language": language})
+                    self.assertEqual(events[-1], {"finished": True, "engine": engine, "language": language})
+                    self.assertEqual([r["speaker"] for r in events[-2]["committedRows"]], ["我", "對方"])
+
+    def test_original_cli_defaults_to_cantonese_and_unknown_language_never_starts_server(self):
+        from unittest.mock import Mock, patch
+        import qwen_live_captions as qwen
+        options = dialogue.arguments(["qwenHK17", "/fixture"])
+        self.assertEqual(options.language, "yue")
+        self.assertEqual(dialogue.arguments(["qwenHK17", "/fixture", "--language", "zh"]).language, "zh")
+        self.assertEqual(qwen.arguments(["/fixture"]).language, "yue")
+        self.assertEqual(qwen.arguments(["/fixture", "--language", "en", "--engine", "qwenHK17"]).engine, "qwenHK17")
+        with patch.object(qwen, "model_server") as server:
+            source = Mock()
+            with self.assertRaisesRegex(ValueError, "language"):
+                dialogue.run("qwenHK", "/fixture", source, Mock(), language="unsupported")
+            server.assert_not_called()
+            source.read.assert_not_called()
 
     def test_overlap_starts_inside_same_capture_block_preserve_order(self):
         from io import BytesIO

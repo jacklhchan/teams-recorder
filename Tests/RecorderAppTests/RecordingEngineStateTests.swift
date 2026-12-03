@@ -212,7 +212,7 @@ final class RecordingEngineStateTests: XCTestCase {
         XCTAssertEqual(media.finishCount, 1)
     }
 
-    /// Workstation acceptance test using the installed runtime and an explicitly supplied Cantonese clip.
+    /// Workstation acceptance test using the installed runtime and a supplied fixture (Cantonese by default).
     func testInstalledCaptionWorkerSavesCantoneseFixture() async throws {
         let env = ProcessInfo.processInfo.environment
         guard let clip = env["RECORDER_CAPTION_TEST_WAV"], let helper = env["RECORDER_CAPTION_TEST_HELPER"],
@@ -236,6 +236,9 @@ final class RecordingEngineStateTests: XCTestCase {
         }
         let captions = MeetingCaptions(helperScript: URL(fileURLWithPath: helper),
             preferences: UserDefaults(suiteName: UUID().uuidString)!, revision: fixtureReview)
+        if let language = env["RECORDER_CAPTION_TEST_LANGUAGE"] {
+            captions.selectedLanguage = try XCTUnwrap(MeetingLanguage(rawValue: language))
+        }
         captions.selectedEngine = env["RECORDER_CAPTION_TEST_ENGINE"].flatMap(LiveTranscriptEngine.init(rawValue:)) ?? .qwenHK17
         let root = temporaryFolder()
         defer { try? FileManager.default.removeItem(at: root) }

@@ -87,6 +87,10 @@ final class MeetingCaptions: ObservableObject {
         }
     }
     @Published private(set) var activeEngine: LiveTranscriptEngine
+    @Published var selectedLanguage: MeetingLanguage {
+        didSet { preferences.set(selectedLanguage.rawValue, forKey: "liveTranscriptLanguage") }
+    }
+    @Published private(set) var activeLanguage: MeetingLanguage
     private let preferences: UserDefaults
     let revision: LiveTranscriptRevision
     let glossary: MeetingGlossary
@@ -161,14 +165,14 @@ final class MeetingCaptions: ObservableObject {
     }
 
 
-    private let prepareReview: (() throws -> LiveTranscriptRevision.Reviewer)?
+    private let prepareReview: ((MeetingLanguage) throws -> LiveTranscriptRevision.Reviewer)?
     @Published private(set) var reviewSetupIssue: String?
 
     private func configureReview() -> Bool {
         reviewSetupIssue = nil
         guard let prepareReview else { return true }  // Injected reviewer.
         do {
-            revision.setReviewer(try prepareReview())
+            revision.setReviewer(try prepareReview(activeLanguage))
             return true
         } catch {
             reviewSetupIssue = "請先喺設定選擇可用嘅 AI 供應商，再開啟校訂。"
@@ -204,7 +208,7 @@ final class MeetingCaptions: ObservableObject {
     init(runtimeRoot: URL = AppPaths.live.appSupportDirectory.appendingPathComponent("Live Speech 1"),
          helperScript: URL? = Bundle.main.url(forResource: "dialogue_captions", withExtension: "py"),
          preferences: UserDefaults = .standard, revision: LiveTranscriptRevision? = nil,
-         runtime: RecorderSpeechRuntime = .init(), prepareReview: (() throws -> LiveTranscriptRevision.Reviewer)? = nil) {
+         runtime: RecorderSpeechRuntime = .init(), prepareReview: ((MeetingLanguage) throws -> LiveTranscriptRevision.Reviewer)? = nil) {
         self.runtime = runtime
         self.prepareReview = prepareReview
         self.revision = revision ?? LiveTranscriptRevision()
@@ -214,6 +218,9 @@ final class MeetingCaptions: ObservableObject {
         let engine = saved.flatMap(LiveTranscriptEngine.init(rawValue:)) ?? .qwenHK17
         self.selectedEngine = engine
         self.activeEngine = engine
+        let language = preferences.string(forKey: "liveTranscriptLanguage").flatMap(MeetingLanguage.init(rawValue:)) ?? .cantonese
+        self.selectedLanguage = language
+        self.activeLanguage = language
         if saved != engine.rawValue { preferences.set(engine.rawValue, forKey: "liveTranscriptEngine") }
         self.runtimeRoot = runtimeRoot
         self.helperScript = helperScript
@@ -265,6 +272,7 @@ final class MeetingCaptions: ObservableObject {
         hasStructuredRows = false
         lastEditedCheckpoint = nil
         activeEngine = selectedEngine
+        activeLanguage = selectedLanguage
         reviewPaused = false
         reviewSetupIssue = nil
         reviewSessionEnabled = reviewRequested && cloudAllowed && configureReview()
@@ -414,13 +422,17 @@ final class MeetingCaptions: ObservableObject {
         launch()
     }
 
+    func workerArguments(script: URL, model: URL) -> [String] {
+        ["-I", "-B", script.path, activeEngine.rawValue, model.path, "--language", activeLanguage.rawValue]
+    }
+
     private func launch() {
         let id = UUID()
         sessionID = id
         stopWorker()
         ready = false
         canRetry = false
-        status = "Starting Cantonese recognition…"
+        status = "Starting \(activeLanguage.displayName) recognition…"
 
         let size = activeEngine == .qwenHK17 ? "1.7B" : "0.6B"
         let model = runtime.captionModel(root: runtimeRoot, engine: activeEngine)
@@ -443,7 +455,7 @@ final class MeetingCaptions: ObservableObject {
         }
         do {
             process = try OwnedCaptionWorker(executable: python,
-                arguments: ["-I", "-B", script.path, activeEngine.rawValue, model.path], input: input, output: output)
+                arguments: workerArguments(script: script, model: model), input: input, output: output)
         } catch {
             fail("Could not start the local speech engine.")
             return
@@ -505,7 +517,7 @@ final class MeetingCaptions: ObservableObject {
             }
         }
         if recorder != nil {
-            status = confirmedText.isEmpty && partialText.isEmpty ? "Listening · Waiting for speech" : "Transcribing · Cantonese"
+            status = confirmedText.isEmpty && partialText.isEmpty ? "Listening · Waiting for speech" : "Transcribing · \(activeLanguage.displayName)"
         }
     }
 
@@ -609,7 +621,7 @@ struct MeetingCaptionControls: View {
             if !recorder.isRecording {
                 Toggle("Live Transcript for this recording", isOn: $captions.requested)
                     .disabled(busy)
-                Text("Cantonese subtitles from system audio and microphone. Saves a draft with this recording.")
+                Text("Live captions use system audio and microphone input. A draft is saved with this recording.")
                     .font(.caption).foregroundStyle(.secondary)
             }
             if !captions.isEnabled(on: recorder) && !recorder.isStopping {
@@ -620,6 +632,14 @@ struct MeetingCaptionControls: View {
                 }
                 .frame(maxWidth: 400, alignment: .leading)
                 .accessibilityIdentifier("recorder.record.caption-engine")
+                .disabled(busy)
+                Picker("Spoken language", selection: $captions.selectedLanguage) {
+                    ForEach(MeetingLanguage.allCases, id: \.self) { language in
+                        Text(language.displayName).tag(language)
+                    }
+                }
+                .frame(maxWidth: 400, alignment: .leading)
+                .accessibilityIdentifier("recorder.record.caption-language")
                 .disabled(busy)
             }
             if (captions.requested || recorder.isRecording) && !captions.isEnabled(on: recorder) && !recorder.isStopping {
@@ -712,7 +732,7 @@ private struct MeetingCaptionWindow: View {
         let copy = turns.rows.isEmpty ? captions.text : [confirmed, partial].filter { !$0.isEmpty }.joined(separator: "\n")
         return ZStack {
             if captions.windowExpanded {
-                CaptionWindowPresentation(modelTitle: captions.activeEngine.title, status: captions.status,
+                CaptionWindowPresentation(modelTitle: "\(captions.activeEngine.title) · \(captions.activeLanguage.displayName)", status: captions.status,
                                   rows: turns.rows, confirmed: confirmed, provisional: partial,
                                   effectiveText: copy,
                                   reviewed: captions.reviewSessionEnabled ? revision.reviewedText : nil,

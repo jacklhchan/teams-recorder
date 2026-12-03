@@ -1,5 +1,6 @@
 """Live dialogue from independent microphone/system tracks, signed 16-bit stereo at 16 kHz."""
 from array import array
+import argparse
 import json
 import os
 import queue
@@ -10,7 +11,7 @@ import sys
 
 # Python -I omits the script directory. Only add the recorder's bundled helpers.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from qwen_live_captions import BLOCK, Segment
+from qwen_live_captions import BLOCK, DEFAULT_LANGUAGE, ENGINES, LANGUAGES, Segment, model_files
 
 SPEAKERS = ("我", "對方")
 
@@ -127,19 +128,27 @@ def local_stream(source, decode, send, preview_blocks=9):
         stopping.set()
 
 
-def run(engine, argument, source, send):
-    if engine not in ("qwenHK", "qwenHK17"):
-        raise ValueError("Unknown live caption engine")
+def run(engine, argument, source, send, language=DEFAULT_LANGUAGE):
     from qwen_live_captions import decode, model_server
-    size = "1.7B" if engine == "qwenHK17" else "0.6B"
-    name = f"Qwen3-ASR-{size}-Cantonese-HK"
-    with model_server(Path(argument), name + "-Q8_0.gguf", name + ".mmproj-Q8_0.gguf") as endpoint:
-        send(ready=True)
-        local_stream(source, lambda pcm, preview: decode(endpoint, pcm, preview), send)
-    send(finished=True)
+    files = model_files(engine)
+    if language not in LANGUAGES:
+        raise ValueError("Unsupported live caption language")
+    with model_server(Path(argument), *files) as endpoint:
+        send(ready=True, engine=engine, language=language)
+        local_stream(source, lambda pcm, preview: decode(endpoint, pcm, preview, language), send)
+    send(finished=True, engine=engine, language=language)
+
+
+def arguments(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("engine", choices=ENGINES)
+    parser.add_argument("model_root", type=Path)
+    parser.add_argument("--language", choices=LANGUAGES, default=DEFAULT_LANGUAGE)
+    return parser.parse_args(argv)
 
 
 if __name__ == "__main__":
+    options = arguments()
     # Preserve the JSON pipe even when a native model writes directly to stdout.
     events = os.fdopen(os.dup(sys.stdout.fileno()), "w", encoding="utf-8", buffering=1)
     os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
@@ -165,7 +174,7 @@ if __name__ == "__main__":
     signal.signal(signal.SIGTERM, stop)
     try:
         with os.fdopen(os.dup(sys.stdin.fileno()), "rb", buffering=0) as source:
-            run(sys.argv[1], sys.argv[2], source, emit)
+            run(options.engine, options.model_root, source, emit, options.language)
     except Exception as error:
         emit(error=str(error) or type(error).__name__)
         sys.exit(1)

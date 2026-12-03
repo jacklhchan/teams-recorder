@@ -483,9 +483,9 @@ final class AppModel: ObservableObject {
             repository: activeProviderRepository, privacy: activePrivacyModePolicy
         )
         transcriptReviewService = activeReviewService
-        captions = MeetingCaptions(preferences: defaults, prepareReview: {
+        captions = MeetingCaptions(preferences: defaults, prepareReview: { language in
             let snapshot = try activeReviewService.snapshot()
-            return CaptionRevisionProvider().reviewer(snapshot: snapshot, privacy: activePrivacyModePolicy)
+            return CaptionRevisionProvider().reviewer(snapshot: snapshot, privacy: activePrivacyModePolicy, language: language)
         })
         aiProviderSettingsModel = AIProviderSettingsModel(
             repository: activeProviderRepository,

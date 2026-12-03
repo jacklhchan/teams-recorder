@@ -3,6 +3,34 @@ import XCTest
 @testable import RecorderApp
 
 final class CaptionRuntimeTests: XCTestCase {
+    @MainActor
+    func testLiveLanguageDefaultsToCantoneseAndPersistsIndependentlyOfEngine() throws {
+        let suite = "caption-language-" + UUID().uuidString
+        let prefs = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { prefs.removePersistentDomain(forName: suite) }
+        let initial = MeetingCaptions(preferences: prefs)
+        XCTAssertEqual(initial.selectedLanguage, .cantonese)
+        initial.selectedLanguage = .english
+        initial.selectedEngine = .qwenHK
+        XCTAssertEqual(initial.activeLanguage, .cantonese)
+        let restored = MeetingCaptions(preferences: prefs)
+        XCTAssertEqual(restored.selectedLanguage, .english)
+        XCTAssertEqual(restored.selectedEngine, .qwenHK)
+        restored.selectedLanguage = .mandarin
+        XCTAssertEqual(MeetingCaptions(preferences: prefs).selectedLanguage, .mandarin)
+        let script = URL(fileURLWithPath: "/fixture/dialogue_captions.py")
+        let model = URL(fileURLWithPath: "/fixture/model")
+        for language in MeetingLanguage.allCases {
+            prefs.set(language.rawValue, forKey: "liveTranscriptLanguage")
+            let captions = MeetingCaptions(preferences: prefs)
+            captions.selectedLanguage = .english
+            XCTAssertEqual(captions.workerArguments(script: script, model: model),
+                           ["-I", "-B", script.path, LiveTranscriptEngine.qwenHK.rawValue, model.path, "--language", language.rawValue])
+        }
+        prefs.set("unknown", forKey: "liveTranscriptLanguage")
+        XCTAssertEqual(MeetingCaptions(preferences: prefs).selectedLanguage, .cantonese)
+    }
+
     func testConfiguredRuntimeTakesPriorityAndMissingOverrideFailsClosed() throws {
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -94,7 +122,7 @@ extension TranscriptReviewClientTests {
         let snapshot = try OpenAICompatibleProviderSnapshot.validated(profile: .hktValidated(groupID: "77", asrModel: "speech", llmModel: "fixture-llm", language: "yue", prompt: ""), apiKey: "fixture-key")
         let provider = CaptionRevisionProvider(transport: transport)
         let batch = CaptionRevisionBatch(preceding: [], targets: [.init(id: 0, prefix: "我：", text: "example")], following: [])
-        let review = provider.reviewer(snapshot: snapshot, privacy: privacy)
+        let review = provider.reviewer(snapshot: snapshot, privacy: privacy, language: .english)
         let response = try await review(batch)
         XCTAssertEqual(response.first?.text, "Example")
         let requests = await transport.requests
@@ -103,6 +131,10 @@ extension TranscriptReviewClientTests {
         XCTAssertEqual(request.value(forHTTPHeaderField: "X-API-KEY"), "fixture-key")
         let body = try XCTUnwrap(JSONSerialization.jsonObject(with: try XCTUnwrap(request.httpBody)) as? [String: Any])
         XCTAssertEqual(body["model"] as? String, "fixture-llm")
+        let messages = try XCTUnwrap(body["messages"] as? [[String: String]])
+        let instructions = try XCTUnwrap(messages.first?["content"])
+        XCTAssertTrue(instructions.contains("English"))
+        XCTAssertFalse(instructions.contains("香港粵語 ASR 校對員"))
         privacy.setEnabled(true)
         do { _ = try await review(batch); XCTFail("Local Only must block transport") } catch {}
         let after = await transport.requests

@@ -1,4 +1,5 @@
-"""Local, incremental Hong Kong Cantonese captions from the recording's mixed PCM."""
+"""Local incremental transcription with the Hong Kong Qwen ASR models."""
+import argparse
 import base64
 import contextlib
 import http.client
@@ -16,8 +17,25 @@ from array import array
 
 RATE = 16000
 BLOCK = RATE * 2 // 10  # 100 ms, mono signed Int16
-MODEL = "Qwen3-ASR-0.6B-Cantonese-HK-Q8_0.gguf"
-PROJECTOR = "Qwen3-ASR-0.6B-Cantonese-HK.mmproj-Q8_0.gguf"
+ENGINES = {"qwenHK": "0.6B", "qwenHK17": "1.7B"}
+LANGUAGES = {"yue": "Cantonese", "en": "English", "zh": "Chinese"}
+DEFAULT_LANGUAGE = "yue"
+
+
+def model_files(engine):
+    if engine not in ENGINES:
+        raise ValueError("Unknown live caption engine")
+    name = f"Qwen3-ASR-{ENGINES[engine]}-Cantonese-HK"
+    return name + "-Q8_0.gguf", name + ".mmproj-Q8_0.gguf"
+
+
+MODEL, PROJECTOR = model_files("qwenHK")
+
+
+def asr_prefix(language):
+    if language not in LANGUAGES:
+        raise ValueError("Unsupported live caption language")
+    return f"language {LANGUAGES[language]}<asr_text>"
 
 
 def emit(**event):
@@ -42,7 +60,7 @@ def model_server(root, model=MODEL, projector=PROJECTOR):
         process = subprocess.Popen(
             [str(root / "bin/llama-server"), "-m", str(root / model),
              "--mmproj", str(root / projector), "--host", str(path),
-             "-c", "4096", "-np", "1"],
+             "-c", "4096", "-np", "1", "--prefill-assistant"],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=sys.stderr)
         try:
             deadline = time.monotonic() + 35
@@ -67,15 +85,36 @@ def model_server(root, model=MODEL, projector=PROJECTOR):
                 process.wait()
 
 
-def decode(path, pcm, publish):
+# Runtimes may echo headers (including an unspecified language) before the
+# continuation. Consume complete headers and withhold incomplete ones during SSE.
+ASR_HEADERS = tuple(asr_prefix(code) for code in LANGUAGES) + ("language None<asr_text>", "<asr_text>")
+
+
+def transcription_text(raw, final=False):
+    text = raw.lstrip()
+    while text:
+        header = next((h for h in ASR_HEADERS if text.startswith(h)), None)
+        if header is None:
+            if not final and any(h.startswith(text) for h in ASR_HEADERS):
+                return ""
+            break
+        text = text[len(header):].lstrip()
+    return text.rstrip()
+
+
+def decode(path, pcm, publish, language=DEFAULT_LANGUAGE):
+    prefix = asr_prefix(language)
     audio = io.BytesIO()
     with wave.open(audio, "wb") as wav:
         wav.setparams((1, 2, RATE, 0, "NONE", ""))
         wav.writeframes(pcm)
     data = base64.b64encode(audio.getvalue()).decode("ascii")
     message = {"role": "user", "content": [{"type": "input_audio", "input_audio": {"data": data, "format": "wav"}}]}
-    payload = json.dumps({"messages": [message], "stream": True, "temperature": 0, "seed": 1,
-                          "cache_prompt": False, "max_tokens": 240})
+    # Qwen3-ASR's forced-language token sequence goes immediately after
+    # <|im_start|>assistant. Continue it without appending a new assistant turn.
+    payload = json.dumps({"messages": [message, {"role": "assistant", "content": prefix}],
+                          "continue_final_message": True, "add_generation_prompt": False,
+                          "stream": True, "temperature": 0, "seed": 1, "cache_prompt": False, "max_tokens": 240})
     raw = ""
     text = ""
     with contextlib.closing(LocalConnection(path)) as connection:
@@ -87,12 +126,15 @@ def decode(path, pcm, publish):
             if not line.startswith(b"data: "):
                 continue
             if line.strip() == b"data: [DONE]":
-                return text
+                final = transcription_text(raw, final=True)
+                if final != text:
+                    publish(final)
+                return final
             choice = json.loads(line[6:])["choices"][0]
             raw += choice["delta"].get("content") or ""
-            _, marker, hypothesis = raw.partition("<asr_text>")
-            if marker and hypothesis.strip() != text:
-                text = hypothesis.strip()
+            hypothesis = transcription_text(raw)
+            if hypothesis != text:
+                text = hypothesis
                 publish(text)
     raise RuntimeError("local Qwen response ended early")
 
@@ -177,12 +219,22 @@ def transcribe(source, recognize, send):
     segment.finish()
 
 
+def arguments(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("model_root", type=Path)
+    parser.add_argument("--engine", choices=ENGINES, default="qwenHK")
+    parser.add_argument("--language", choices=LANGUAGES, default=DEFAULT_LANGUAGE)
+    return parser.parse_args(argv)
+
+
 if __name__ == "__main__":
+    options = arguments()
+
     def stop(signum, frame):
         raise SystemExit(0)
 
     signal.signal(signal.SIGTERM, stop)
-    with model_server(Path(sys.argv[1])) as endpoint:
-        emit(ready=True)
-        transcribe(sys.stdin.buffer, lambda pcm, publish: decode(endpoint, pcm, publish), emit)
-        emit(finished=True)
+    with model_server(options.model_root, *model_files(options.engine)) as endpoint:
+        emit(ready=True, engine=options.engine, language=options.language)
+        transcribe(sys.stdin.buffer, lambda pcm, publish: decode(endpoint, pcm, publish, options.language), emit)
+    emit(finished=True, engine=options.engine, language=options.language)

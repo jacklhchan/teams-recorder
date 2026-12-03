@@ -219,7 +219,14 @@ their folder directly from the app.
 
 ## Live captions and local speech runtimes
 
-Select Live Transcript before or during a recording for local Cantonese captions.
+In the recording view, choose the **Spoken language** before starting Live Transcript.
+Both Qwen HK engines accept Cantonese (the default), English and Mandarin.
+The app remembers the choice and uses it for both speakers and optional AI review
+throughout that caption session. For Hong Kong Cantonese mixed with English, choose Cantonese.
+The model authors evaluated Cantonese and Cantonese–English speech. See the
+[1.7B model card](https://huggingface.co/koelony/Qwen3-ASR-1.7B-Cantonese-HK) and
+[0.6B model card](https://huggingface.co/koelony/Qwen3-ASR-0.6B-Cantonese-HK).
+
 Optional AI review sends confirmed text and relevant wording context to the AI
 provider selected in Settings when you enable review for that recording. Local
 Only mode stops review requests. Click a corrected word to edit it or discard

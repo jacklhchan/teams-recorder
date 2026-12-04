@@ -115,6 +115,17 @@ final class LiveTranscriptRevision: ObservableObject {
         }
     }
 
+    var canRetryFailedReview: Bool {
+        enabled && worker == nil && failureReason != nil && hasUnreviewedText
+    }
+
+    func retryFailedReview() {
+        guard canRetryFailedReview else { return }
+        attempted.formIntersection(edits.keys)
+        failureReason = nil
+        startBatch()
+    }
+
     func setVocabulary(_ vocabulary: MeetingVocabulary) {
         guard self.vocabulary != vocabulary else { return }
         if self.vocabulary.projectID != nil, self.vocabulary.projectID != vocabulary.projectID {
@@ -196,7 +207,11 @@ final class LiveTranscriptRevision: ObservableObject {
             }
         }
         publish()
-        if !enabled || worker == nil && !hasUnreviewedText { status = completionStatus }
+        if !enabled || worker == nil && !hasUnreviewedText {
+            status = completionStatus
+        } else if worker == nil && failureReason == nil {
+            status = "等候下一輪校訂"
+        }
     }
 
     /// If either snapshot has duplicate raw lines, editing one may shift every later
@@ -387,7 +402,7 @@ final class LiveTranscriptRevision: ObservableObject {
                 result = try await review(batch)
             } catch {
                 guard let self, self.workerID == id, !Task.isCancelled else { return }
-                self.failureReason = "AI 供應商未能完成校訂"
+                self.failureReason = (error as? CodexCaptionReviewError)?.errorDescription ?? "AI 供應商未能完成校訂"
                 self.worker = nil
                 self.inFlight.removeAll()
                 self.status = self.completionStatus

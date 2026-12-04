@@ -59,6 +59,11 @@ struct RecorderSettingsView: View {
             sectionSurface(.transcription) { transcriptionSectionContent }
         case .aiProvider:
             sectionSurface(.aiProvider) {
+                SettingsGroup("即時字幕校訂") {
+                    CaptionReviewSourcePicker(captions: model.captions)
+                    Text("Codex 會沿用你現有嘅登入，用 GPT-6.2 Sol（Low）校訂。每次錄音開啟校訂後，先會送出已確認字幕同相關詞彙。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 AIProviderSettingsView(model: model.aiProviderSettingsModel)
                     .accessibilityIdentifier("recorder.settings.transcription-section")
                     .background(RecorderSettingsAccessibilityMarker(

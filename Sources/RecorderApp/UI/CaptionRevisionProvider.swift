@@ -7,7 +7,7 @@ struct CaptionRevisionProvider {
         self.transport = transport
     }
 
-    private static func instructions(for language: MeetingLanguage) -> String {
+    static func instructions(for language: MeetingLanguage) -> String {
         let wording: String
         switch language {
         case .cantonese: wording = "校對香港粵語；保留粵語口語及中英夾雜。"

@@ -3,6 +3,31 @@ import XCTest
 
 @MainActor
 final class LiveTranscriptRevisionTests: XCTestCase {
+    func testCodexLoginFailureCanRetryCurrentRecordingAfterLogin() async {
+        actor Login {
+            var signedIn = false
+            func signIn() { signedIn = true }
+            func review(_ batch: CaptionRevisionBatch) throws -> [CaptionRevisionBatch.Edit] {
+                guard signedIn else { throw CodexCaptionReviewError.loginRequired }
+                return batch.targets.map { .init(id: $0.id, text: $0.text + "。") }
+            }
+        }
+        let login = Login()
+        let revision = LiveTranscriptRevision(interval: .milliseconds(10)) { try await login.review($0) }
+        revision.begin(enabled: true)
+        revision.offer("我：開會")
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while !revision.canRetryFailedReview && ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(revision.status.contains("登入 Codex"))
+        await login.signIn()
+        revision.retryFailedReview()
+        await revision.finish("我：開會")
+        XCTAssertEqual(revision.reviewedText, "我：開會。")
+        XCTAssertFalse(revision.canRetryFailedReview)
+    }
+
     func testRebuildsReorderedConfirmedRowsWithLocalSpeakerAndTimestamp() async {
         let sut = LiveTranscriptRevision(interval: .milliseconds(10)) { batch in
             batch.targets.map { .init(id: $0.id, text: $0.text + "。") }

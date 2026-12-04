@@ -64,6 +64,21 @@ enum LiveTranscriptEngine: String, CaseIterable {
     }
 }
 
+enum CaptionReviewSource: String, CaseIterable {
+    case provider, codex
+
+    var title: String {
+        switch self {
+        case .provider: "已選 AI 供應商"
+        case .codex: "使用 Codex 校訂"
+        }
+    }
+
+    var destination: String {
+        self == .codex ? "Codex · GPT-6.2 Sol（Low）" : title
+    }
+}
+
 @MainActor
 final class MeetingCaptions: ObservableObject {
     @Published var requested = false {
@@ -165,17 +180,31 @@ final class MeetingCaptions: ObservableObject {
     }
 
 
-    private let prepareReview: ((MeetingLanguage) throws -> LiveTranscriptRevision.Reviewer)?
+    private(set) var activeReviewSource: CaptionReviewSource = .provider
+    @Published private(set) var selectedReviewSource: CaptionReviewSource
+    var reviewSelectionLocked: Bool { finishingCaptions || (recorder != nil && reviewSessionEnabled) }
+
+    func selectReviewSource(_ source: CaptionReviewSource) {
+        guard source != selectedReviewSource, !reviewSelectionLocked else { return }
+        selectedReviewSource = source
+        preferences.set(source.rawValue, forKey: "liveCaptionReviewSource")
+        reviewRequested = false
+        reviewSetupIssue = nil
+    }
+
+    private let prepareReview: ((CaptionReviewSource, MeetingLanguage) throws -> LiveTranscriptRevision.Reviewer)?
     @Published private(set) var reviewSetupIssue: String?
 
     private func configureReview() -> Bool {
         reviewSetupIssue = nil
+        activeReviewSource = selectedReviewSource
         guard let prepareReview else { return true }  // Injected reviewer.
         do {
-            revision.setReviewer(try prepareReview(activeLanguage))
+            revision.setReviewer(try prepareReview(selectedReviewSource, activeLanguage))
             return true
         } catch {
-            reviewSetupIssue = "請先喺設定選擇可用嘅 AI 供應商，再開啟校訂。"
+            reviewSetupIssue = (error as? CodexCaptionReviewError)?.errorDescription
+                ?? (selectedReviewSource == .codex ? "未能啟用 Codex 校訂，請檢查 Codex 登入。" : "請先喺設定選擇可用嘅 AI 供應商，再開啟校訂。")
             return false
         }
     }
@@ -208,11 +237,13 @@ final class MeetingCaptions: ObservableObject {
     init(runtimeRoot: URL = AppPaths.live.appSupportDirectory.appendingPathComponent("Live Speech 1"),
          helperScript: URL? = Bundle.main.url(forResource: "dialogue_captions", withExtension: "py"),
          preferences: UserDefaults = .standard, revision: LiveTranscriptRevision? = nil,
-         runtime: RecorderSpeechRuntime = .init(), prepareReview: ((MeetingLanguage) throws -> LiveTranscriptRevision.Reviewer)? = nil) {
+         runtime: RecorderSpeechRuntime = .init(), prepareReview: ((CaptionReviewSource, MeetingLanguage) throws -> LiveTranscriptRevision.Reviewer)? = nil) {
         self.runtime = runtime
         self.prepareReview = prepareReview
         self.revision = revision ?? LiveTranscriptRevision()
         self.preferences = preferences
+        selectedReviewSource = preferences.string(forKey: "liveCaptionReviewSource")
+            .flatMap(CaptionReviewSource.init(rawValue:)) ?? .provider
         self.glossary = MeetingGlossary(preferences: preferences)
         let saved = preferences.string(forKey: "liveTranscriptEngine")
         let engine = saved.flatMap(LiveTranscriptEngine.init(rawValue:)) ?? .qwenHK17
@@ -613,6 +644,36 @@ private enum LiveWordingError: LocalizedError {
     }
 }
 
+struct CaptionReviewSourcePicker: View {
+    @ObservedObject var captions: MeetingCaptions
+
+    var body: some View {
+        Picker("文字校訂方式", selection: Binding(get: { captions.selectedReviewSource }, set: captions.selectReviewSource)) {
+            ForEach(CaptionReviewSource.allCases, id: \.self) { source in
+                Text(source.title).tag(source)
+            }
+        }
+        .pickerStyle(.menu)
+        .disabled(captions.reviewSelectionLocked)
+        .accessibilityIdentifier("recorder.caption.review-source")
+    }
+}
+
+private struct CaptionReviewProgress: View {
+    @ObservedObject var revision: LiveTranscriptRevision
+    let source: CaptionReviewSource
+
+    var body: some View {
+        HStack {
+            Text("\(source.destination) · \(revision.status)")
+                .font(.caption).foregroundStyle(.secondary)
+            if revision.canRetryFailedReview {
+                Button("重試校訂") { revision.retryFailedReview() }
+            }
+        }
+    }
+}
+
 struct MeetingCaptionControls: View {
     @ObservedObject var captions: MeetingCaptions
     @ObservedObject var recorder: RecordingEngine
@@ -647,11 +708,15 @@ struct MeetingCaptionControls: View {
                 .accessibilityIdentifier("recorder.record.caption-language")
                 .disabled(busy)
             }
+            if (captions.requested || recorder.isRecording) && !recorder.isStopping && !captions.reviewSelectionLocked {
+                CaptionReviewSourcePicker(captions: captions)
+                    .frame(maxWidth: 400, alignment: .leading)
+            }
             if (captions.requested || recorder.isRecording) && !captions.isEnabled(on: recorder) && !recorder.isStopping {
-                Toggle("定時校訂 · 已選 AI 供應商", isOn: $captions.reviewRequested)
+                Toggle("為今次錄音開啟定時校訂", isOn: $captions.reviewRequested)
                     .disabled(!captions.cloudAllowed || busy)
                 if captions.reviewRequested {
-                    Text("每 30 秒將已確認嘅字幕文字送去已選 AI 供應商，校訂稿會另外儲存。")
+                    Text("每 30 秒將已確認嘅字幕文字送去\(captions.selectedReviewSource.destination)，校訂稿會另外儲存。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 if !captions.cloudAllowed {
@@ -672,14 +737,21 @@ struct MeetingCaptionControls: View {
             } else if !captions.status.isEmpty {
                 HStack {
                     if recorder.isRecording && captions.isEnabled(on: recorder) && (!captions.reviewSessionEnabled || captions.reviewPaused) && captions.cloudAllowed {
-                        Button("開啟 AI 文字校訂") { captions.enableReview() }
-                            .help("每 30 秒將已確認嘅字幕文字送去已選 AI 供應商 校訂")
+                        Button(captions.selectedReviewSource == .codex ? "使用 Codex 校訂" : "開啟 AI 文字校訂") { captions.enableReview() }
+                            .help("每 30 秒將已確認嘅字幕文字送去\(captions.selectedReviewSource.destination) 校訂")
                     }
                     if captions.finishingCaptions {
                         Button("Save Current Draft Now") { captions.saveCurrentDraftNow() }
                     }
                     Button("Open Live Transcript") { captions.showWindow() }
                     Text(captions.status).font(.caption).foregroundStyle(.secondary)
+                }
+                if recorder.isRecording && captions.reviewSessionEnabled {
+                    if captions.reviewPaused {
+                        Text("雲端校訂已暫停").font(.caption).foregroundStyle(.secondary)
+                    } else {
+                        CaptionReviewProgress(revision: captions.revision, source: captions.activeReviewSource)
+                    }
                 }
             }
         }
@@ -746,7 +818,8 @@ private struct MeetingCaptionWindow: View {
                                   resolveWord: wordAction, reviewedProvisional: captions.reviewedProvisional,
                                   saveWording: editAction,
                                   collapse: { [weak captions] in captions?.setWindowExpanded(false) },
-                                  dismiss: { [weak captions] in captions?.closeWindow() })
+                                  dismiss: { [weak captions] in captions?.closeWindow() },
+                                  reviewProviderTitle: captions.activeReviewSource.destination)
                     .transition(reduceMotion ? .identity : .opacity.combined(with: .offset(y: 4)))
             } else {
                 CompactCaptionCard(confirmed: confirmed, partial: partial, status: captions.status) { [weak captions] in

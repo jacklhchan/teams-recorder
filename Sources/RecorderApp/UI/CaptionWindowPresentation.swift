@@ -18,6 +18,7 @@ struct CaptionWindowPresentation: View {
     var saveWording: ((String, String) throws -> Void)?
     var collapse: (() -> Void)?
     var dismiss: (() -> Void)?
+    var reviewProviderTitle = "AI 文字校訂"
 
     private enum Focus: Hashable { case transcript, editButton(String), editor }
     @FocusState private var focus: Focus?
@@ -155,7 +156,7 @@ struct CaptionWindowPresentation: View {
                 Text(isReviewed ? "AI 校訂稿" : "即時逐字稿")
                     .font(.headline)
                     .fixedSize(horizontal: false, vertical: true)
-                let engine = isReviewed ? "AI 文字校訂" : modelTitle
+                let engine = isReviewed ? reviewProviderTitle : modelTitle
                 let state = isReviewed ? reviewStatus : status
                 Text([engine, state].filter { !$0.isEmpty }.joined(separator: " · "))
                     .font(.caption).foregroundStyle(.secondary)

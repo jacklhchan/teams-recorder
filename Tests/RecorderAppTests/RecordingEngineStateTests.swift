@@ -166,6 +166,42 @@ final class RecordingEngineStateTests: XCTestCase {
         }
     }
 
+    func testCodexReviewSelectionPersistsAndRequiresConsentForItsDestination() async throws {
+        let root = temporaryFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let suite = UUID().uuidString
+        let prefs = UserDefaults(suiteName: suite)!
+        defer { prefs.removePersistentDomain(forName: suite) }
+        var prepared = [CaptionReviewSource]()
+        let captions = MeetingCaptions(runtimeRoot: root, helperScript: nil, preferences: prefs) { source, _ in
+            prepared.append(source)
+            return { _ in [] }
+        }
+        defer { captions.closeWindow() }
+        XCTAssertEqual(captions.selectedReviewSource, .provider)
+        captions.reviewRequested = true
+        captions.selectReviewSource(.codex)
+        XCTAssertFalse(captions.reviewRequested)
+        XCTAssertEqual(MeetingCaptions(preferences: prefs).selectedReviewSource, .codex)
+
+        let (engine, _, _) = coordinatorEngine()
+        _ = try await engine.start(selection: .allSystemAudio, microphoneUID: "A", baseFolder: root)
+        captions.enableDuringRecording(on: engine)
+        captions.setPrivacyMode(true)
+        captions.enableReview()
+        XCTAssertTrue(prepared.isEmpty)
+        captions.setPrivacyMode(false)
+        captions.enableReview()
+        XCTAssertEqual(prepared, [.codex])
+        captions.selectReviewSource(.provider)
+        XCTAssertEqual(captions.selectedReviewSource, .codex)
+        XCTAssertTrue(captions.reviewSessionEnabled)
+        _ = await engine.stop()
+        captions.selectReviewSource(.provider)
+        XCTAssertEqual(captions.selectedReviewSource, .provider)
+        XCTAssertFalse(captions.reviewRequested)
+    }
+
     func testLocalEngineSelectionIsScopedToOneRecording() async throws {
         let root = temporaryFolder()
         defer { try? FileManager.default.removeItem(at: root) }

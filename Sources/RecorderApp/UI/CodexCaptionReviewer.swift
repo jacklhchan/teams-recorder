@@ -159,9 +159,11 @@ struct CodexCaptionReviewer: Sendable {
             if process.isRunning {
                 // exec may own helper children. Never signal Recorder's own process group.
                 let pid = process.processIdentifier
-                let target = getpgid(pid) == pid ? -pid : pid
-                _ = Darwin.kill(target, SIGKILL)
-                process.waitUntilExit()
+                if getpgid(pid) != pid || Darwin.kill(-pid, SIGKILL) != 0 {
+                    _ = Darwin.kill(pid, SIGKILL)
+                }
+                // Foundation reaps the child asynchronously. Waiting synchronously here
+                // can hang after SIGKILL and prevent cancellation or timeout from returning.
             }
             throw error
         }

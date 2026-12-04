@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import XCTest
 @testable import RecorderApp
@@ -91,25 +92,62 @@ final class CodexCaptionReviewerTests: XCTestCase {
         catch { XCTAssertEqual(error as? CodexCaptionReviewError, .privacyBlocked) }
     }
 
-    func testTimeoutAndCancellationTerminateUncooperativeProcessAndCleanUp() async throws {
-        for cancel in [false, true] {
-            let (runner, root) = try fixture("trap '' TERM; touch ../started; while :; do :; done", timeout: cancel ? .seconds(30) : .milliseconds(400))
-            let privacy = policy()
-            let task = Task { try await runner.review(batch, privacy: privacy, language: .english) }
-            if cancel {
-                for _ in 0..<100 {
-                    if FileManager.default.fileExists(atPath: root.appendingPathComponent("started").path) { break }
-                    try await Task.sleep(for: .milliseconds(20))
-                }
-                XCTAssertTrue(FileManager.default.fileExists(atPath: root.appendingPathComponent("started").path))
-                task.cancel()
-            }
-            do { _ = try await task.value; XCTFail() }
-            catch {
+    func testCancelledReviewStopsCLIAndHelperAndCanReviewAgain() async throws {
+        try await checkInterruptedReview(cancel: true)
+    }
+
+    func testTimedOutReviewStopsCLIAndHelperAndCanReviewAgain() async throws {
+        try await checkInterruptedReview(cancel: false)
+    }
+
+    private func checkInterruptedReview(cancel: Bool) async throws {
+        // Keep the real subprocesses identifiable even if the CLI gets killed before wait returns.
+        let script = #"""
+        if [ ! -f ../pids ]; then
+            trap '' TERM
+            /bin/sleep 12 &
+            helper=$!
+            echo "$$ $helper" > ../starting
+            mv ../starting ../pids
+            wait "$helper"
+            exit 1
+        fi
+        """# + "\n" + respond + "\n" + #"echo '{"edits":[{"id":7,"text":"Recovered."}]}' > "$out""#
+        let (runner, root) = try fixture(script, timeout: cancel ? .seconds(10) : .seconds(1))
+        let privacy = policy()
+        let started = root.appendingPathComponent("pids")
+        let finished = expectation(description: "Interrupted review returned within its cleanup budget")
+        let task = Task {
+            defer { finished.fulfill() }
+            do {
+                _ = try await runner.review(batch, privacy: privacy, language: .english)
+                XCTFail("The interrupted review returned edits")
+            } catch {
                 if cancel { XCTAssertTrue(error is CancellationError) }
                 else { XCTAssertEqual(error as? CodexCaptionReviewError, .timedOut) }
             }
-            XCTAssertEqual(Set(try FileManager.default.contentsOfDirectory(atPath: root.path)), ["codex", "started"])
         }
+        defer { task.cancel() }
+        let startupDeadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while !FileManager.default.fileExists(atPath: started.path), ContinuousClock.now < startupDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let pids = try String(contentsOf: started, encoding: .utf8).split(whereSeparator: \.isWhitespace)
+            .compactMap { pid_t($0) }
+        XCTAssertEqual(pids.count, 2)
+        if cancel { task.cancel() }
+        await fulfillment(of: [finished], timeout: 3)
+
+        func hasExited(_ pid: pid_t) -> Bool {
+            Darwin.kill(pid, 0) == -1 && errno == ESRCH
+        }
+        let exitDeadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while !pids.allSatisfy(hasExited), ContinuousClock.now < exitDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(pids.allSatisfy(hasExited), "CLI or helper still exists")
+        XCTAssertEqual(Set(try FileManager.default.contentsOfDirectory(atPath: root.path)), ["codex", "pids"])
+        let edits = try await runner.review(batch, privacy: privacy, language: .english)
+        XCTAssertEqual(edits.map(\.text), ["Recovered."])
     }
 }

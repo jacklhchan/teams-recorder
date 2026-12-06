@@ -100,13 +100,24 @@ enum AudioDeviceManager {
             return 0
         }
 
-        let bufferListPointer = UnsafeMutablePointer<AudioBufferList>.allocate(capacity: Int(dataSize))
-        defer { bufferListPointer.deallocate() }
+        let headerBytes = MemoryLayout<AudioBufferList>.offset(of: \.mBuffers)!
+        guard Int(dataSize) >= headerBytes else { return 0 }
+        let capacity = Int(dataSize)
+        let storage = UnsafeMutableRawPointer.allocate(
+            byteCount: max(capacity, MemoryLayout<AudioBufferList>.size),
+            alignment: MemoryLayout<AudioBufferList>.alignment
+        )
+        defer { storage.deallocate() }
+        let bufferListPointer = storage.bindMemory(to: AudioBufferList.self, capacity: 1)
 
         guard AudioObjectGetPropertyData(deviceID, &address, 0, nil, &dataSize, bufferListPointer) == noErr else {
             return 0
         }
 
+        guard Int(dataSize) >= headerBytes, Int(dataSize) <= capacity,
+              Int(bufferListPointer.pointee.mNumberBuffers) <= (Int(dataSize) - headerBytes) / MemoryLayout<AudioBuffer>.stride else {
+            return 0
+        }
         let bufferList = UnsafeMutableAudioBufferListPointer(bufferListPointer)
         return bufferList.reduce(0) { $0 + Int($1.mNumberChannels) }
     }

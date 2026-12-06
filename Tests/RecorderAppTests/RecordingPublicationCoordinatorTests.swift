@@ -213,6 +213,21 @@ final class RecordingPublicationCoordinatorTests: XCTestCase {
         XCTAssertTrue(try fixture.manifest.loadOrRebuild(from: fixture.pending).isEmpty)
     }
 
+    func testUnsupportedDirectorySyncRetainsSourceUntilManualRetry() async throws {
+        let fixture = try CoordinatorFixture(publisherErrors: [.directorySyncUnsupported])
+        fixture.coordinator.enqueue(fixture.request)
+        await fixture.waitForIdle()
+        fixture.coordinator.resume()
+        await fixture.waitForIdle()
+        XCTAssertEqual(fixture.publisher.attemptCount, 1)
+        XCTAssertEqual(fixture.persistedItems.first?.failureCategory, "directorySyncUnsupported")
+        XCTAssertTrue(fixture.sourceExists)
+        fixture.coordinator.retryNow()
+        await fixture.waitForIdle()
+        XCTAssertEqual(fixture.completions.values.count, 1)
+        XCTAssertFalse(fixture.sourceExists)
+    }
+
     func testInvalidMediaNeedsAttentionAndDoesNotAutoRetry() async throws {
         let fixture = try CoordinatorFixture(publisherError: .invalidMedia)
         fixture.coordinator.enqueue(fixture.request)

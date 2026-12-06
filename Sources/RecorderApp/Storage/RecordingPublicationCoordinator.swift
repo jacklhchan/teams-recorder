@@ -167,6 +167,11 @@ final class RecordingPublicationCoordinator: RecordingPublicationCoordinating {
         for index in items.indices where canRetryRecoveryMetadata(items[index]) {
             _ = RecordingPublicationManifestStore.resumeInterruptedCapture(&items[index], in: pendingStore)
         }
+        for index in items.indices where items[index].failureCategory == "directorySyncUnsupported" {
+            items[index].state = hasPublishedEvidence(items[index]) ? .published : .pending
+            items[index].failureCategory = nil
+            items[index].lastAttemptAt = nil
+        }
         let retryable = items.filter { $0.state == .waitingForDestination || ($0.state == .pending && $0.failureCategory == "transient") || ($0.state == .published && ($0.failureCategory == "destinationUnavailable" || $0.failureCategory == "transient")) }
         let retained = items.filter { item in !retryable.contains(where: { $0.id == item.id }) }
         items = retryable + retained
@@ -309,6 +314,7 @@ final class RecordingPublicationCoordinator: RecordingPublicationCoordinating {
         switch publicationError {
         case .some(.destinationUnavailable): return transition(id, to: .waitingForDestination, category: "destinationUnavailable")
         case .some(.invalidSource), .some(.unsafeEntry), .some(.invalidMedia), .some(.verificationMismatch): return transition(id, to: .needsAttention, category: "invalidSource")
+        case .some(.directorySyncUnsupported): return transition(id, to: .needsAttention, category: "directorySyncUnsupported")
         case .some(.destinationCollision): return transition(id, to: .needsAttention, category: "destinationCollision")
         default: return transition(id, to: .pending, category: "transient")
         }
@@ -356,7 +362,7 @@ final class RecordingPublicationCoordinator: RecordingPublicationCoordinating {
     private func retryDelay(for item: RecordingPublicationItem) -> TimeInterval { retryDelays[min(max(item.attemptCount - 1, 0), retryDelays.count - 1)] }
     private func isTerminalPublicationError(_ error: Error) -> Bool {
         switch error as? RecordingPublicationError {
-        case .some(.invalidSource), .some(.unsafeEntry), .some(.invalidMedia), .some(.verificationMismatch), .some(.destinationCollision): return true
+        case .some(.invalidSource), .some(.unsafeEntry), .some(.invalidMedia), .some(.verificationMismatch), .some(.destinationCollision), .some(.directorySyncUnsupported): return true
         default: return false
         }
     }
@@ -394,6 +400,11 @@ final class RecordingPublicationCoordinator: RecordingPublicationCoordinating {
         if canRetryRecoveryMetadata(item) {
             return .init(id: item.id, source: item.recordingSource, createdAt: item.createdAt,
                          state: .needsAttention, safeStatusText: "Could not save recovery details. Local recording retained.",
+                         canRetry: true)
+        }
+        if item.failureCategory == "directorySyncUnsupported" {
+            return .init(id: item.id, source: item.recordingSource, createdAt: item.createdAt, state: .needsAttention,
+                         safeStatusText: "The destination cannot confirm durable storage. Local recording retained. Retry when the destination supports directory sync.",
                          canRetry: true)
         }
         let needsAttention = item.sourceIdentity == nil || item.sourceRootIdentity == nil || item.state == .needsAttention

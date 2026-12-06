@@ -7,6 +7,7 @@ struct RecordingsLibraryView: View {
     @ObservedObject private var libraryFeature: LibraryFeatureModel
     @ObservedObject private var transcriptionFeature: TranscriptionFeatureModel
     @ObservedObject private var meetingIntelligenceFeature: MeetingIntelligenceFeatureModel
+    @State private var artifactCache = RecordingRowArtifactCache()
     @State private var searchText = ""
     @State private var libraryFilter: RecordingLibraryFilter = .all
     @State private var librarySort: RecordingLibrarySort = .newestFirst
@@ -40,6 +41,10 @@ struct RecordingsLibraryView: View {
             isTranscribing: transcription.transcribingSessionID != nil
         )
         let palette = RecordingsPalette(colorScheme: systemColorScheme)
+        let artifacts: (RecordingSession) -> RecordingRowArtifacts = { session in
+            artifactCache.artifacts(in: session.folderURL, revision: librarySnapshot.revision,
+                                    phase: transcription.transcriptionStatesBySessionID[session.id]?.phase)
+        }
         let presentation = RecordingsLibraryPresentation.make(
             sessions: librarySessions,
             query: query,
@@ -47,9 +52,7 @@ struct RecordingsLibraryView: View {
             sort: librarySort,
             now: Date(),
             calendar: .current,
-            hasTranscript: {
-                TranscriptDocumentStore.resolvedURL(in: $0.folderURL) != nil
-            },
+            hasTranscript: { artifacts($0).hasTranscript },
             transcriptionPhase: {
                 transcription.transcriptionStatesBySessionID[$0.id]?.phase
             }
@@ -59,6 +62,7 @@ struct RecordingsLibraryView: View {
             palette: palette,
             presentation: presentation,
             allSessions: librarySessions,
+            artifacts: artifacts,
             outputFolder: model.outputFolder,
             libraryRevision: librarySnapshot.revision,
             query: query,
@@ -216,6 +220,7 @@ private struct SessionListView: View {
     let palette: RecordingsPalette
     let presentation: RecordingsLibraryPresentation
     let allSessions: [RecordingSession]
+    let artifacts: (RecordingSession) -> RecordingRowArtifacts
     let outputFolder: URL
     let libraryRevision: UInt64
     let query: RecordingLibraryQuery
@@ -577,7 +582,7 @@ private struct SessionListView: View {
             if selected {
                 HStack(spacing: 8) {
                     Spacer()
-                    if hasTranscript(for: session) {
+                    if artifacts(session).hasTranscript {
                         actionButton(
                             "Open Transcript",
                             symbol: "doc.text.fill",
@@ -660,7 +665,7 @@ private struct SessionListView: View {
                 _ = admission.perform(sessionID: session.id) { metadataSession = $0 }
             }
         ]
-        if TranscriptDocumentStore.liveDraftURL(in: session.folderURL) != nil {
+        if artifacts(session).hasLiveDraft {
             items.append(.init(title: "Show Live Draft in Finder", identifier: "recorder.row.live-draft.\(rowID)") {
                 _ = admission.perform(sessionID: session.id) { canonical in
                     if let url = TranscriptDocumentStore.liveDraftURL(in: canonical.folderURL) {
@@ -669,7 +674,7 @@ private struct SessionListView: View {
                 }
             })
         }
-        if TranscriptDocumentStore.editedDraftURL(in: session.folderURL) != nil {
+        if artifacts(session).hasEditedDraft {
             items.append(.init(title: "顯示人手修訂稿", identifier: "recorder.row.edited-draft.\(rowID)") {
                 _ = admission.perform(sessionID: session.id) { canonical in
                     if let url = TranscriptDocumentStore.editedDraftURL(in: canonical.folderURL) {
@@ -678,7 +683,7 @@ private struct SessionListView: View {
                 }
             })
         }
-        if TranscriptDocumentStore.reviewedDraftURL(in: session.folderURL) != nil {
+        if artifacts(session).hasReviewedDraft {
             items.append(.init(title: "顯示 AI 校訂稿", identifier: "recorder.row.reviewed-draft.\(rowID)") {
                 _ = admission.perform(sessionID: session.id) { canonical in
                     if let url = TranscriptDocumentStore.reviewedDraftURL(in: canonical.folderURL) {
@@ -722,7 +727,7 @@ private struct SessionListView: View {
             .init(
                 title: "Open Transcript",
                 identifier: "recorder.row.transcript.\(rowID).menu",
-                enabled: hasTranscript(for: session)
+                enabled: artifacts(session).hasTranscript
             ) {
                 performAvailableArtifactAction(
                     .transcript,
@@ -734,7 +739,7 @@ private struct SessionListView: View {
             .init(
                 title: "Open ASR Log",
                 identifier: "recorder.row.log.\(rowID)",
-                enabled: hasTranscriptLog(for: session)
+                enabled: artifacts(session).hasLog
             ) {
                 performAvailableArtifactAction(
                     .transcriptLog,
@@ -915,14 +920,6 @@ private struct SessionListView: View {
         }
     }
 
-    private func hasTranscript(for session: RecordingSession) -> Bool {
-        TranscriptDocumentStore.resolvedURL(in: session.folderURL) != nil
-    }
-
-    private func hasTranscriptLog(for session: RecordingSession) -> Bool {
-        TranscriptDocumentStore.logURL(in: session.folderURL) != nil
-    }
-
     private func statusText(for session: RecordingSession) -> String {
         if transcribingSessionID == session.id {
             return transcriptionStatus.isEmpty ? "Transcribing..." : transcriptionStatus
@@ -930,19 +927,24 @@ private struct SessionListView: View {
         return transcriptionStatesBySessionID[session.id]?.message ?? (lastTranscriptionStatus.isEmpty ? "Transcription finished" : lastTranscriptionStatus)
     }
 
+    private func statusPhase(for session: RecordingSession) -> TranscriptionState.Phase? {
+        RecordingsLibraryPresentation.statusPhase(persisted: transcriptionStatesBySessionID[session.id]?.phase,
+                                                 isLatest: session.id == lastTranscriptionSessionID, latestFailed: lastTranscriptionDidFail)
+    }
+
     private func statusIcon(for session: RecordingSession) -> String {
-        switch transcriptionStatesBySessionID[session.id]?.phase {
+        switch statusPhase(for: session) {
         case .failed: "exclamationmark.triangle.fill"
         case .cancelled, .interrupted: "pause.circle.fill"
-        default: lastTranscriptionDidFail ? "exclamationmark.triangle.fill" : "checkmark.circle.fill"
+        default: "checkmark.circle.fill"
         }
     }
 
     private func statusColor(for session: RecordingSession) -> Color {
-        switch transcriptionStatesBySessionID[session.id]?.phase {
+        switch statusPhase(for: session) {
         case .failed: .orange
         case .cancelled, .interrupted: .secondary
-        default: lastTranscriptionDidFail ? .orange : .green
+        default: .green
         }
     }
 }

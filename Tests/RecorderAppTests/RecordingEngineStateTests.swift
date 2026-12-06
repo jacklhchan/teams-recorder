@@ -74,6 +74,45 @@ final class RecordingEngineStateTests: XCTestCase {
         XCTAssertEqual(try String(contentsOf: folder.appendingPathComponent(TranscriptDocumentStore.liveDraftName), encoding: .utf8), "我：咪高風\n對方：好\n")
     }
 
+    func testMeetingSpeakerRenamePersistsBesideOriginalAndPreservesWordResolution() async throws {
+        let root = temporaryFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let runtime = try createCaptionRuntime(in: root)
+        let worker = runtime.appendingPathComponent("python/bin/python3.12")
+        try #"""
+        #!/bin/sh
+        printf '%s\n' '{"confirmed":"對方 1：use forty","partial":"","committedRows":[{"id":"turn","speaker":"對方 1","speakerId":"remote-1","text":"use forty"}]}'
+        cat >/dev/null
+        printf '%s\n' '{"finished":true}'
+        """#.write(to: worker, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: worker.path)
+        let review = LiveTranscriptRevision(interval: .milliseconds(10)) { batch in
+            XCTAssertEqual(batch.targets.map(\.text), ["use forty"])
+            return batch.targets.map { .init(id: $0.id, text: "use FortiGate") }
+        }
+        let captions = MeetingCaptions(runtimeRoot: runtime, helperScript: worker,
+                                      preferences: UserDefaults(suiteName: UUID().uuidString)!, revision: review)
+        captions.setPrivacyMode(false)
+        captions.reviewRequested = true
+        let (engine, _, _) = coordinatorEngine()
+        let folder = try await engine.start(selection: .allSystemAudio, microphoneUID: "A", baseFolder: root)
+        captions.enableDuringRecording(on: engine)
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while review.reviewedText.isEmpty, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        let line = try XCTUnwrap(captions.displayedReviewLines.first)
+        let change = try XCTUnwrap(line.parts.first(where: \.isChange))
+        try captions.renameSpeaker("remote-1", to: "Alice")
+        XCTAssertEqual(captions.displayedReviewLines.first?.id, line.id)
+        XCTAssertEqual(captions.displayedReviewLines.first?.prefix, "Alice：")
+        try captions.resolveReviewWord(line: line.id, part: change.id, decision: .edit("Fortinet"))
+        _ = await engine.stop()
+        XCTAssertEqual(try TranscriptDocumentStore.read(in: folder), "Alice：use Fortinet\n")
+        let raw = folder.appendingPathComponent(TranscriptDocumentStore.liveDraftName)
+        XCTAssertEqual(try String(contentsOf: raw, encoding: .utf8), "對方 1：use forty\n")
+        let names = try JSONDecoder().decode([String: String].self, from: Data(contentsOf: folder.appendingPathComponent("speakers.json")))
+        XCTAssertEqual(names, ["remote-1": "Alice"])
+    }
+
     func testWordEditsDiscardAndDefaultAcceptanceReachFinalTranscriptAndKeepRawDraft() async throws {
         let root = temporaryFolder()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -636,7 +675,7 @@ final class RecordingEngineStateTests: XCTestCase {
             manualOverride: nil
         )
 
-        guard case .resolved(.ready(let match)) = outcome else {
+        guard case .resolved(.ready(let match), _, _) = outcome else {
             return XCTFail("Expected a resolved local Teams window")
         }
         XCTAssertEqual(match.window.identity, source.windows[0].identity)
@@ -1849,17 +1888,21 @@ final class RecordingEngineStateTests: XCTestCase {
             baseFolder: temporaryFolder()
         )
         source.emit(event: .applicationDisconnected(application.name))
-        await settle()
+        await waitUntil { !engine.isSystemCaptureConnected }
 
-        async let first: Void = engine.reconnect(selection: .application(application))
+        let first = Task { @MainActor in try await engine.reconnect(selection: .application(application)) }
         await waitUntil { source.reconnectCount == 1 }
-        async let second: Void = engine.reconnect(selection: .application(application))
-        await settle()
+        let secondEntered = expectation(description: "Second caller enters the main-actor reconnect")
+        let second = Task { @MainActor in
+            secondEntered.fulfill()
+            try await engine.reconnect(selection: .application(application))
+        }
+        await fulfillment(of: [secondEntered], timeout: 2)
 
         XCTAssertEqual(source.reconnectCount, 1)
         source.resumeAllReconnects()
-        try await first
-        try await second
+        try await first.value
+        try await second.value
         XCTAssertEqual(source.reconnectCount, 1)
     }
 
@@ -2584,14 +2627,14 @@ private final class FakeCaptureSource: CaptureSourceProtocol, @unchecked Sendabl
     private(set) var maximumConcurrentStarts = 0
     private(set) var startedSelections: [ResolvedCaptureSelection] = []
     private(set) var reconnectedSelection: ResolvedCaptureSelection?
-    private(set) var reconnectCount = 0
+    @MainActor private(set) var reconnectCount = 0
     private(set) var filterUpdateCount = 0
     private(set) var videoTargets: [TeamsWindowIdentity?] = []
     private(set) var videoRevisions: [CaptureFilterRevision] = []
     private(set) var streamIdentityAtStart: UUID?
     private(set) var streamIdentityAtReconnect: UUID?
     var pauseStarts = false
-    var pauseReconnect = false
+    @MainActor var pauseReconnect = false
     var startErrors: [Int: Error] = [:]
     var reconnectError: Error?
     var pauseStop = false
@@ -2605,7 +2648,7 @@ private final class FakeCaptureSource: CaptureSourceProtocol, @unchecked Sendabl
     var teamsWindowRefreshError: Error?
     var videoTargetErrors: [Int: Error] = [:]
     private var startContinuations: [CheckedContinuation<Void, Never>] = []
-    private var reconnectContinuations: [CheckedContinuation<Void, Never>] = []
+    @MainActor private var reconnectContinuations: [CheckedContinuation<Void, Never>] = []
     private var stopContinuation: CheckedContinuation<Void, Never>?
     private var videoTargetContinuations: [CheckedContinuation<CaptureFilterRevision, Error>] = []
     private var microphoneSwitchContinuations: [CheckedContinuation<MicrophoneSwitchOutcome, Never>] = []
@@ -2654,12 +2697,15 @@ private final class FakeCaptureSource: CaptureSourceProtocol, @unchecked Sendabl
         microphoneSwitchContinuations.removeFirst().resume(returning: outcome)
     }
 
+    @MainActor
     func reconnect(selection: ResolvedCaptureSelection) async throws {
-        reconnectCount += 1
         if pauseReconnect {
             await withCheckedContinuation { continuation in
                 reconnectContinuations.append(continuation)
+                reconnectCount += 1
             }
+        } else {
+            reconnectCount += 1
         }
         if let reconnectError { throw reconnectError }
         filterUpdateCount += 1
@@ -2764,12 +2810,13 @@ private final class FakeCaptureSource: CaptureSourceProtocol, @unchecked Sendabl
         continuations.forEach { $0.resume() }
     }
 
-    func resumeReconnect() {
+    @MainActor func resumeReconnect() {
         guard !reconnectContinuations.isEmpty else { return }
         reconnectContinuations.removeFirst().resume()
     }
 
-    func resumeAllReconnects() {
+    @MainActor func resumeAllReconnects() {
+        pauseReconnect = false
         let continuations = reconnectContinuations
         reconnectContinuations.removeAll()
         continuations.forEach { $0.resume() }

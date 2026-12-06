@@ -38,6 +38,7 @@ protocol CaptureSourceProtocol: AnyObject {
     var supportsLiveMicrophoneSwitch: Bool { get }
     func refreshContent() async throws -> [CaptureApplication]
     func refreshTeamsWindows() async throws -> [TeamsWindowSnapshot]
+    func teamsAudioActivity(processID: pid_t) async -> TeamsProcessAudioActivity
     func reconnect(selection: ResolvedCaptureSelection) async throws
     func updateVideoTarget(_ target: TeamsWindowIdentity?) async throws -> CaptureFilterRevision
     func switchMicrophone(
@@ -55,6 +56,7 @@ protocol CaptureSourceProtocol: AnyObject {
 }
 
 extension CaptureSourceProtocol {
+    func teamsAudioActivity(processID: pid_t) async -> TeamsProcessAudioActivity { .unknown }
     var supportsLiveMicrophoneSwitch: Bool { false }
 
     func switchMicrophone(
@@ -65,7 +67,11 @@ extension CaptureSourceProtocol {
     }
 }
 
-extension ScreenCaptureSource: CaptureSourceProtocol {}
+extension ScreenCaptureSource: CaptureSourceProtocol {
+    func teamsAudioActivity(processID: pid_t) async -> TeamsProcessAudioActivity {
+        await Task.detached(priority: .utility) { TeamsProcessAudioActivity.read(for: processID) }.value
+    }
+}
 
 struct RecordingContinuitySnapshot: Equatable {
     let sourceSessionID: UUID?
@@ -96,7 +102,7 @@ enum TeamsWindowObservationMode: Equatable, Sendable {
 }
 
 enum TeamsWindowRefreshOutcome: Equatable, Sendable {
-    case resolved(TeamsWindowResolution)
+    case resolved(TeamsWindowResolution, windows: [TeamsWindowSnapshot], audio: TeamsProcessAudioActivity)
     case unknown
 }
 
@@ -155,8 +161,8 @@ final class RecordingEngine: ObservableObject {
     private var currentHealth = RecordingHealthReport()
     private var latestSystemLevel = LevelSnapshot()
     private var latestMicLevel = LevelSnapshot()
-    private var rollingSystemSamples = Array(repeating: Float(0), count: 160)
-    private var rollingMicSamples = Array(repeating: Float(0), count: 160)
+    private var rollingSystemSamples = MeterWaveformHistory(count: 160)
+    private var rollingMicSamples = MeterWaveformHistory(count: 160)
     private var meterTimer: Timer?
     private var captionGeneration: UInt64 = 0
     private var monitoringTransition: MonitoringTransition?
@@ -728,6 +734,7 @@ final class RecordingEngine: ObservableObject {
     func refreshTeamsWindows(
         selectedTeamsProcessID: pid_t,
         mode: TeamsWindowObservationMode,
+        includeAudioActivity: Bool = false,
         manualOverride: TeamsWindowIdentity?
     ) async -> TeamsWindowRefreshOutcome {
         screenToggleGeneration &+= 1
@@ -751,6 +758,7 @@ final class RecordingEngine: ObservableObject {
             let windows = try await captureSource.refreshTeamsWindows().filter {
                 $0.identity.processID == selectedTeamsProcessID
             }
+            let activity = includeAudioActivity ? await captureSource.teamsAudioActivity(processID: selectedTeamsProcessID) : .unknown
             guard generation == screenToggleGeneration else { return .unknown }
             let now = Date()
             teamsWindowCandidates = windows.compactMap { window in
@@ -818,7 +826,8 @@ final class RecordingEngine: ObservableObject {
                     await applyWaitingScreenTarget(generation: generation)
                 }
             }
-            return .resolved(resolution)
+            guard generation == screenToggleGeneration else { return .unknown }
+            return .resolved(resolution, windows: windows, audio: activity)
         } catch {
             guard generation == screenToggleGeneration else { return .unknown }
             meetingScreenCaptureState = .failed(error.localizedDescription)
@@ -1215,8 +1224,8 @@ final class RecordingEngine: ObservableObject {
         captureStatus = nil
         latestSystemLevel = LevelSnapshot()
         latestMicLevel = LevelSnapshot()
-        rollingSystemSamples = Array(repeating: 0, count: 160)
-        rollingMicSamples = Array(repeating: 0, count: 160)
+        rollingSystemSamples = MeterWaveformHistory(count: 160)
+        rollingMicSamples = MeterWaveformHistory(count: 160)
         systemLevel = LevelSnapshot()
         micLevel = LevelSnapshot()
         publishConnectionSnapshot()
@@ -1292,26 +1301,21 @@ final class RecordingEngine: ObservableObject {
     private func startMeterTimer() {
         stopMeterTimer()
         meterTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
-            Task { @MainActor in
+            // This timer is installed on the main run loop.
+            MainActor.assumeIsolated {
                 guard let self else { return }
-                self.rollingSystemSamples = Self.roll(
-                    self.rollingSystemSamples,
-                    next: Self.waveformSample(from: self.latestSystemLevel)
-                )
-                self.rollingMicSamples = Self.roll(
-                    self.rollingMicSamples,
-                    next: self.micMuted ? 0 : Self.waveformSample(from: self.latestMicLevel)
-                )
+                let systemSamples = self.rollingSystemSamples.append(Self.waveformSample(from: self.latestSystemLevel))
+                let micSamples = self.rollingMicSamples.append(self.micMuted ? 0 : Self.waveformSample(from: self.latestMicLevel))
                 self.systemLevel = Self.smoothedLevel(
                     current: self.systemLevel,
                     target: self.latestSystemLevel,
-                    samples: self.rollingSystemSamples
+                    samples: systemSamples
                 )
                 let displayedMicLevel = self.micMuted ? LevelSnapshot() : self.latestMicLevel
                 self.micLevel = Self.smoothedLevel(
                     current: self.micLevel,
                     target: displayedMicLevel,
-                    samples: self.rollingMicSamples
+                    samples: micSamples
                 )
             }
         }
@@ -1326,11 +1330,6 @@ final class RecordingEngine: ObservableObject {
         if let peak = snapshot.samples.max(), peak > 0 { return min(1, max(0, peak)) }
         guard snapshot.rms > -90 else { return 0 }
         return min(1, max(0, pow(10, snapshot.rms / 20)))
-    }
-
-    nonisolated private static func roll(_ samples: [Float], next sample: Float) -> [Float] {
-        guard !samples.isEmpty else { return [sample] }
-        return Array(samples.dropFirst()) + [sample]
     }
 
     nonisolated private static func smoothedLevel(
@@ -1704,5 +1703,31 @@ private final class LegacyMediaCoordinator: RecordingMediaCoordinating {
             videoFailureDescription: nil,
             safetyCleanupDiagnostic: nil
         )
+    }
+}
+
+
+// The published snapshot can retain the previous frame. Fill a second buffer and
+// swap them so normal ticks reuse storage while retained snapshots keep value semantics.
+struct MeterWaveformHistory {
+    private var previous: [Float]
+    private var next: [Float]
+
+    init(count: Int) {
+        precondition(count > 0)
+        previous = Array(repeating: 0, count: count)
+        next = Array(repeating: 0, count: count)
+    }
+
+    mutating func append(_ sample: Float) -> [Float] {
+        previous.withUnsafeBufferPointer { source in
+            next.withUnsafeMutableBufferPointer { destination in
+                let last = destination.count - 1
+                destination.baseAddress!.update(from: source.baseAddress! + 1, count: last)
+                destination[last] = sample
+            }
+        }
+        swap(&previous, &next)
+        return previous
     }
 }

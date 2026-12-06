@@ -43,3 +43,8 @@ extension RecoveryCenterSnapshot {
         return items.map { $0.id.uuidString }.sorted().joined(separator: ",")
     }
 }
+
+
+extension RecordingPublicationPresentation {
+    var dashboardRetainedCount: Int { waitingCount + needsAttentionCount }
+}

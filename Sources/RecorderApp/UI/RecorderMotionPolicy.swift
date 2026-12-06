@@ -54,12 +54,16 @@ private struct RecorderPageChange<Value: Equatable>: ViewModifier {
     func body(content: Content) -> some View {
         let reduced = override ?? reduceMotion
         let policy = RecorderMotionPolicy.make(reduceMotion: reduced)
-        content.keyframeAnimator(initialValue: 1.0, trigger: selection) { view, progress in
-            let appearance = policy.pageAppearance(at: progress)
-            view.opacity(appearance.opacity).offset(y: appearance.offset)
-        } keyframes: { _ in
-            MoveKeyframe(reduced ? 1.0 : 0.0)
-            CubicKeyframe(1.0, duration: reduced ? 0 : policy.revealDuration)
+        if reduced {
+            content
+        } else {
+            content.keyframeAnimator(initialValue: 1.0, trigger: selection) { view, progress in
+                let appearance = policy.pageAppearance(at: progress)
+                view.opacity(appearance.opacity).offset(y: appearance.offset)
+            } keyframes: { _ in
+                MoveKeyframe(0.0)
+                CubicKeyframe(1.0, duration: policy.revealDuration)
+            }
         }
     }
 }

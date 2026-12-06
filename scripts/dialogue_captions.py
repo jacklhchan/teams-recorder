@@ -35,7 +35,8 @@ def stereo_blocks(source):
 
 
 class Dialogue:
-    def __init__(self):
+    def __init__(self, named_speakers=False):
+        self.named_speakers = named_speakers
         self.turns = {}
 
     def update(self, channel, event):
@@ -45,15 +46,19 @@ class Dialogue:
         if final and not text:
             self.turns.pop(key, None)
         else:
-            self.turns[key] = text, final
+            self.turns[key] = text, final, event.get("speaker_number")
 
     def snapshot(self):
         committed, pending = [], []
         stable = True
-        for (start, channel), (text, final) in sorted(self.turns.items()):
+        for (start, channel), (text, final, number) in sorted(self.turns.items()):
             stable = stable and final
             if text:
                 row = {"id": f"{start}:{channel}", "speaker": SPEAKERS[channel], "text": text}
+                if self.named_speakers and channel == 0:
+                    row["speakerId"] = "me"
+                elif number is not None:
+                    row.update(speaker=f"對方 {number}", speakerId=f"remote-{number}")
                 (committed if stable else pending).append(row)
 
         def render(rows):
@@ -63,8 +68,8 @@ class Dialogue:
                 "committedRows": committed, "pendingRows": pending}
 
 
-def publisher(send):
-    dialogue = Dialogue()
+def publisher(send, named_speakers=False):
+    dialogue = Dialogue(named_speakers)
     previous = dialogue.snapshot()
 
     def publish(channel, **event):
@@ -78,9 +83,10 @@ def publisher(send):
     return publish
 
 
-def local_stream(source, decode, send, preview_blocks=9):
-    publish = publisher(send)
-    channels = [Segment(decode, lambda c=c, **event: publish(c, **event), preview_blocks)
+def local_stream(source, decode, send, preview_blocks=9, identify=None):
+    publish = publisher(send, identify is not None)
+    channels = [Segment(decode, lambda c=c, **event: publish(c, **event), preview_blocks,
+                        identify=identify if c == 1 else None)
                 for c in range(2)]
     # Thirty seconds / 1.92 MB of stereo PCM. Only the main thread performs
     # inference and publishes results, in input order for both channels.
@@ -128,14 +134,30 @@ def local_stream(source, decode, send, preview_blocks=9):
         stopping.set()
 
 
-def run(engine, argument, source, send, language=DEFAULT_LANGUAGE):
+def run(engine, argument, source, send, language=DEFAULT_LANGUAGE, speaker_model=None):
     from qwen_live_captions import decode, model_server
     files = model_files(engine)
     if language not in LANGUAGES:
         raise ValueError("Unsupported live caption language")
     with model_server(Path(argument), *files) as endpoint:
-        send(ready=True, engine=engine, language=language)
-        local_stream(source, lambda pcm, preview: decode(endpoint, pcm, preview, language), send)
+        tracker = None
+        if speaker_model:
+            try:
+                from remote_speakers import LocalSpeakerTracker
+                tracker = LocalSpeakerTracker(speaker_model)
+            except Exception:  # Model/provider failures must not stop ASR.
+                pass
+        tracking = {"speakerTracking": tracker is not None} if speaker_model else {}
+        send(ready=True, engine=engine, language=language, **tracking)
+        def identify(pcm):
+            nonlocal tracker
+            try:
+                return tracker.identify(pcm) if tracker else None
+            except Exception:  # A failed optional speaker model leaves the turn anonymous.
+                tracker = None
+                return None
+        local_stream(source, lambda pcm, preview: decode(endpoint, pcm, preview, language), send,
+                     identify=identify if tracker else None)
     send(finished=True, engine=engine, language=language)
 
 
@@ -144,6 +166,7 @@ def arguments(argv=None):
     parser.add_argument("engine", choices=ENGINES)
     parser.add_argument("model_root", type=Path)
     parser.add_argument("--language", choices=LANGUAGES, default=DEFAULT_LANGUAGE)
+    parser.add_argument("--speaker-model", type=Path)
     return parser.parse_args(argv)
 
 
@@ -174,7 +197,7 @@ if __name__ == "__main__":
     signal.signal(signal.SIGTERM, stop)
     try:
         with os.fdopen(os.dup(sys.stdin.fileno()), "rb", buffering=0) as source:
-            run(options.engine, options.model_root, source, emit, options.language)
+            run(options.engine, options.model_root, source, emit, options.language, options.speaker_model)
     except Exception as error:
         emit(error=str(error) or type(error).__name__)
         sys.exit(1)

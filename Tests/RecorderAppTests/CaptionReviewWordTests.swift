@@ -3,6 +3,19 @@ import XCTest
 
 @MainActor
 final class CaptionReviewWordTests: XCTestCase {
+    func testPendingRowIdentitySurvivesAppendAndReorderAndWordSheetTargetsAreDistinct() throws {
+        let review = LiveTranscriptRevision()
+        review.begin(enabled: true)
+        defer { review.cancel() }
+        review.offer("我：甲", rowIDs: ["a"])
+        let initial = try XCTUnwrap(review.reviewLines.first)
+        review.offer("對方：乙\n我：甲", rowIDs: ["b", "a"])
+        XCTAssertEqual(review.reviewLines.last?.id, initial.id)
+        let one = CaptionWordEditTarget(lineID: initial.id, part: .init(id: 1, original: "a", text: "A"))
+        let two = CaptionWordEditTarget(lineID: initial.id, part: .init(id: 2, original: "b", text: "B"))
+        XCTAssertNotEqual(one.id, two.id)
+    }
+
     func testEachChangeDefaultsToAIAndCanBeEditedOrDiscardedIndependently() async throws {
         let review = LiveTranscriptRevision { batch in
             batch.targets.map { .init(id: $0.id, text: "Use FortiGate and Aruba.") }

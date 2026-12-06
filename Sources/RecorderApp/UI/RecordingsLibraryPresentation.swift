@@ -130,3 +130,42 @@ struct RecordingsLibraryPresentation: Equatable {
         return components.joined(separator: " ") + " total"
     }
 }
+
+extension RecordingsLibraryPresentation {
+    static func statusPhase(persisted: TranscriptionState.Phase?, isLatest: Bool, latestFailed: Bool) -> TranscriptionState.Phase? {
+        persisted ?? (isLatest && latestFailed ? .failed : nil)
+    }
+}
+
+struct RecordingRowArtifacts {
+    let hasTranscript: Bool
+    let hasLog: Bool
+    let hasLiveDraft: Bool
+    let hasEditedDraft: Bool
+    let hasReviewedDraft: Bool
+
+    init(in folder: URL) {
+        hasTranscript = TranscriptDocumentStore.resolvedURL(in: folder) != nil
+        hasLog = TranscriptDocumentStore.logURL(in: folder) != nil
+        hasLiveDraft = TranscriptDocumentStore.liveDraftURL(in: folder) != nil
+        hasEditedDraft = TranscriptDocumentStore.editedDraftURL(in: folder) != nil
+        hasReviewedDraft = TranscriptDocumentStore.reviewedDraftURL(in: folder) != nil
+    }
+}
+
+/// Cache presentation flags. Actions still resolve the canonical artifact at click time.
+final class RecordingRowArtifactCache {
+    private var revision: UInt64?
+    private var entries: [URL: (phase: TranscriptionState.Phase?, value: RecordingRowArtifacts)] = [:]
+
+    func artifacts(in folder: URL, revision: UInt64, phase: TranscriptionState.Phase?) -> RecordingRowArtifacts {
+        if self.revision != revision {
+            self.revision = revision
+            entries.removeAll(keepingCapacity: true)
+        }
+        if let entry = entries[folder], entry.phase == phase { return entry.value }
+        let value = RecordingRowArtifacts(in: folder)
+        entries[folder] = (phase, value)
+        return value
+    }
+}

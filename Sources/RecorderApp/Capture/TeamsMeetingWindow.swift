@@ -58,7 +58,7 @@ struct TeamsMeetingWindowResolver {
     static let minimumHeight: CGFloat = 360
     static let minimumArea: CGFloat = 230_400
     static let ambiguityAreaRatio: CGFloat = 0.9
-    private static let meetingJoinTitleSegment = "meeting join"
+    private static let meetingJoinTitles: Set<String> = ["meeting join", "join meeting", "加入會議", "加入会议", "加入會議前", "加入会议前"]
     private static let nonMeetingTitleSegments: Set<String> = [
         "activity",
         "calendar",
@@ -69,7 +69,8 @@ struct TeamsMeetingWindowResolver {
         "notification",
         "onedrive",
         "settings",
-        "teams"
+        "teams", "活動", "活动", "行事曆", "日曆", "日历", "通話", "通话", "聊天", "交談", "團隊", "团队",
+        "通知", "設定", "設置", "设置", "檔案", "文件", "應用程式", "应用", "files", "apps", "channels", "頻道", "频道"
     ]
 
     private struct TrackedWindow {
@@ -93,9 +94,7 @@ struct TeamsMeetingWindowResolver {
         allowingMeetingJoin: Bool = false
     ) -> Set<TeamsWindowRejectionReason> {
         var reasons: Set<TeamsWindowRejectionReason> = []
-        let titleSegment = firstTitleSegment(window.title)
-        if nonMeetingTitleSegments.contains(titleSegment) ||
-            (titleSegment == meetingJoinTitleSegment && !allowingMeetingJoin) {
+        if isNavigationTitle(window.title) || (isMeetingJoinTitle(window.title) && !allowingMeetingJoin) {
             reasons.insert(.utilityTitle)
         }
         if window.layer != 0 {
@@ -114,13 +113,31 @@ struct TeamsMeetingWindowResolver {
     }
 
     static func isMeetingJoinTitle(_ title: String) -> Bool {
-        firstTitleSegment(title) == meetingJoinTitleSegment
+        guard let first = segments(title).first else { return false }
+        return meetingJoinTitles.contains(first)
     }
 
-    private static func firstTitleSegment(_ title: String) -> String {
-        String(title.split(separator: "|", maxSplits: 1).first ?? "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
+    static func isNavigationTitle(_ title: String) -> Bool {
+        let parts = segments(title)
+        guard let first = parts.first else { return false }
+        if first == "microsoft teams" || nonMeetingTitleSegments.contains(first) { return true }
+        // The final Teams/Microsoft Teams suffix identifies the application.
+        return parts.dropFirst().contains { $0 != "teams" && nonMeetingTitleSegments.contains($0) }
+    }
+
+    static func isUtilityOrPrejoinTitle(_ title: String) -> Bool {
+        isNavigationTitle(title) || isMeetingJoinTitle(title)
+    }
+
+    static func hasExplicitCallTitle(_ title: String) -> Bool {
+        guard let first = segments(title).first else { return false }
+        return ["meeting", "microsoft teams meeting", "會議", "会议", "teams 會議", "teams 会议"].contains(first)
+            || first.hasPrefix("meeting with ") || first.hasPrefix("call with ")
+    }
+
+    private static func segments(_ title: String) -> [String] {
+        title.components(separatedBy: CharacterSet(charactersIn: "|｜"))
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
     }
 
     mutating func observe(
@@ -189,7 +206,8 @@ struct TeamsMeetingWindowResolver {
             return .waiting
         }
 
-        if let currentIdentity, descriptors[currentIdentity] != nil {
+        if let currentIdentity, let current = windows.first(where: { $0.identity == currentIdentity }),
+           !Self.isUtilityOrPrejoinTitle(current.title) {
             return resolution(for: currentIdentity, descriptors: descriptors, windows: windows, manual: false)
         }
         currentIdentity = nil

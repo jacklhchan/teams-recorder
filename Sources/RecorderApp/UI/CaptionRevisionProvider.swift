@@ -31,29 +31,53 @@ struct CaptionRevisionProvider {
             let input = try JSONEncoder().encode(batch)
             guard input.count <= 96 * 1024 else { throw TranscriptReviewError.tooLarge }
             let instruction = Self.instructions(for: language) + #" 回覆格式：{"edits":[{"id":0,"text":"校訂後文字"}]}"#
-            let body: [String: Any] = ["model": snapshot.profile.llmModel, "stream": false,
+            var body: [String: Any] = ["model": snapshot.profile.llmModel, "stream": false,
+                                       "response_format": ["type": "json_object"],
                                        "messages": [["role": "system", "content": instruction],
                                                     ["role": "user", "content": String(decoding: input, as: UTF8.self)]]]
             var request = URLRequest(url: snapshot.profile.baseURL.appendingPathComponent("chat/completions"))
             request.httpMethod = "POST"
             request.timeoutInterval = 25
-            request.httpBody = try JSONSerialization.data(withJSONObject: body)
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.setValue("application/json", forHTTPHeaderField: "Accept")
             ProviderRequestAuthentication.apply(snapshot: snapshot, to: &request)
-            try Task.checkCancellation()
-            guard await privacy.admitThirdPartyProcessing() == .allowed else { throw TranscriptReviewError.unavailable }
-            let (data, response) = try await transport.response(for: request, maximumBodyBytes: 128 * 1024)
-            try Task.checkCancellation()
-            guard await privacy.admitThirdPartyProcessing() == .allowed,
-                  (200..<300).contains(response.statusCode),
-                  let result = try? JSONDecoder().decode(Completion.self, from: data),
-                  result.choices.count == 1, let choice = result.choices.first,
-                  choice.finish_reason == nil || choice.finish_reason == "stop",
-                  let reply = try? JSONDecoder().decode(Reply.self, from: Data(choice.message.content.utf8)),
-                  reply.edits.count == batch.targets.count else { throw TranscriptReviewError.invalidOutput }
-            return reply.edits
+            for attempt in 0..<2 {
+                try Task.checkCancellation()
+                guard await privacy.admitThirdPartyProcessing() == .allowed else { throw TranscriptReviewError.unavailable }
+                request.httpBody = try JSONSerialization.data(withJSONObject: body)
+                let (data, response) = try await transport.response(for: request, maximumBodyBytes: 128 * 1024)
+                try Task.checkCancellation()
+                guard await privacy.admitThirdPartyProcessing() == .allowed else { throw TranscriptReviewError.unavailable }
+                if attempt == 0, [400, 422].contains(response.statusCode), Self.rejectsJSONFormat(data) {
+                    body.removeValue(forKey: "response_format")
+                    continue
+                }
+                guard (200..<300).contains(response.statusCode),
+                      let result = try? JSONDecoder().decode(Completion.self, from: data),
+                      result.choices.count == 1, let choice = result.choices.first,
+                      choice.finish_reason == nil || choice.finish_reason == "stop",
+                      let reply = try? JSONDecoder().decode(Reply.self, from: Self.jsonContent(choice.message.content)),
+                      reply.edits.map(\.id) == batch.targets.map(\.id) else { throw TranscriptReviewError.invalidOutput }
+                return reply.edits
+            }
+            throw TranscriptReviewError.invalidOutput
         }
+    }
+
+    private static func rejectsJSONFormat(_ data: Data) -> Bool {
+        let body = String(decoding: data, as: UTF8.self).lowercased()
+        return (body.contains("response_format") || body.contains("json_object"))
+            && ["unsupported", "not supported", "unknown", "unrecognized", "not permitted", "not allowed", "extra_forbidden"].contains(where: body.contains)
+    }
+
+    private static func jsonContent(_ content: String) -> Data {
+        let text = content.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lines = text.components(separatedBy: .newlines)
+        if lines.count >= 3, let opening = lines.first?.lowercased(),
+           ["```json", "```"].contains(opening), lines.last == "```" {
+            return Data(lines.dropFirst().dropLast().joined(separator: "\n").utf8)
+        }
+        return Data(text.utf8)
     }
 
     private struct Reply: Decodable { let edits: [CaptionRevisionBatch.Edit] }

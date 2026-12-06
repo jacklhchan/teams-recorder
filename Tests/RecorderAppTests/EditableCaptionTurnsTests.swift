@@ -6,6 +6,32 @@ final class EditableCaptionTurnsTests: XCTestCase {
     let first = CaptionUtterance(id: "20:1", text: "收到", speaker: "對方")
     let earlier = CaptionUtterance(id: "10:0", text: "幾點？", speaker: "我")
 
+    func testSpeakerRenameKeepsEditsPendingCanonicalAndRetryGroupsSeparate() throws {
+        var turns = EditableCaptionTurns()
+        let generation = UUID()
+        let one = CaptionUtterance(id: "one", text: "原文", speaker: "對方 1", speakerId: "remote-1")
+        let two = CaptionUtterance(id: "two", text: "第二句", speaker: "對方 1", speakerId: "remote-1")
+        turns.replace([one], generation: generation, pending: [two])
+        let row = try XCTUnwrap(turns.rows.first)
+        XCTAssertTrue(turns.edit(id: row.id, text: "人手"))
+        XCTAssertTrue(turns.renameSpeaker("remote-1", to: "Alice"))
+        XCTAssertFalse(turns.renameSpeaker("remote-1", to: "Alice：額外"))
+        XCTAssertEqual(turns.confirmedText, "Alice：人手")
+        XCTAssertEqual(turns.effectivePartial(""), "Alice：第二句")
+        XCTAssertEqual(turns.reviewText, "對方 1：人手")
+        XCTAssertEqual(turns.rawText(id: row.id), "原文")
+        XCTAssertEqual(turns.displayReview("對方 1：已校訂"), "Alice：已校訂")
+        turns.replace([one, two], generation: generation)
+        turns.freezeForRetry()
+        turns.replace([one], generation: UUID())
+        XCTAssertEqual(turns.rows.map(\.speaker), ["Alice", "Alice", "對方 2"])
+        XCTAssertEqual(turns.rows.last?.speakerId, "remote-2")
+        var next = EditableCaptionTurns()
+        next.replace([one], generation: UUID())
+        XCTAssertEqual(next.rows.first?.speaker, "對方 1")
+        XCTAssertEqual(next.speakerNames, [:])
+    }
+
     func testEditSurvivesLateEarlierTurnAndASRTextRevision() throws {
         var turns = EditableCaptionTurns()
         let generation = UUID()

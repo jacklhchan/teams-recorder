@@ -32,6 +32,10 @@ FORBIDDEN_WORKFLOW_TERMS = (
 
 
 class WorkflowContractTests(unittest.TestCase):
+    def test_local_dot_bridge_tests_run_in_ci_and_release(self):
+        for workflow in (WORKFLOW, RELEASE_WORKFLOW):
+            self.assertIn("python3 -m unittest discover -s Tests/DotBridgeTests", workflow.read_text())
+
     def read_workflow(self):
         self.assertTrue(WORKFLOW.is_file(), f"Missing workflow: {WORKFLOW}")
         return WORKFLOW.read_text(encoding="utf-8")

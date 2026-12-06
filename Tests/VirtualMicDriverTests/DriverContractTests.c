@@ -1,6 +1,8 @@
 #include <CoreAudio/AudioServerPlugIn.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <math.h>
+#include <dispatch/dispatch.h>
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -18,6 +20,7 @@ static int gFailures = 0;
 static AudioServerPlugInDriverRef gDriver = NULL;
 
 void LocalRecorderVirtualMic_TestSetConsoleUser(uid_t uid);
+void LocalRecorderVirtualMic_TestSetAttachHook(void (*hook)(UInt32));
 
 static OSStatus startRegisteredClient(AudioObjectID device, UInt32 clientID) {
     AudioServerPlugInClientInfo info = {.mClientID = clientID, .mProcessID = getpid()};
@@ -730,6 +733,53 @@ static void testActiveClientAttachesWhenProducerStartsLater(void) {
     REQUIRE(VMSharedMemoryUnlink(VM_DEFAULT_SHARED_MEMORY_NAME) == VM_STATUS_OK);
 }
 
+static dispatch_semaphore_t attachStarted;
+static dispatch_semaphore_t resumeAttach;
+static dispatch_semaphore_t attachResumed;
+static atomic_bool pauseOneAttach;
+
+// Hold one ordinary reconnect at its control-plane boundary. StopIO and another
+// client's StartIO must complete while the broker request remains in flight.
+static void pauseReconnect(UInt32 clientID) {
+    if (clientID == 404 && atomic_exchange(&pauseOneAttach, false)) {
+        dispatch_semaphore_signal(attachStarted);
+        dispatch_semaphore_wait(resumeAttach, DISPATCH_TIME_FOREVER);
+        dispatch_semaphore_signal(attachResumed);
+    }
+}
+
+static void testClientLifecycleCanAdvanceDuringReconnect(void) {
+    const AudioObjectID device = publishedDevice();
+    REQUIRE(startRegisteredClient(device, 404) == noErr);
+    attachStarted = dispatch_semaphore_create(0);
+    resumeAttach = dispatch_semaphore_create(0);
+    attachResumed = dispatch_semaphore_create(0);
+    dispatch_semaphore_t progressed = dispatch_semaphore_create(0);
+    dispatch_semaphore_t finished = dispatch_semaphore_create(0);
+    atomic_store(&pauseOneAttach, true);
+    LocalRecorderVirtualMic_TestSetAttachHook(pauseReconnect);
+    REQUIRE(dispatch_semaphore_wait(attachStarted, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        REQUIRE((*gDriver)->StopIO(gDriver, device, 404) == noErr);
+        REQUIRE(startRegisteredClient(device, 405) == noErr);
+        dispatch_semaphore_signal(progressed);
+        REQUIRE((*gDriver)->StopIO(gDriver, device, 405) == noErr);
+        dispatch_semaphore_signal(finished);
+    });
+    long waitResult = dispatch_semaphore_wait(progressed, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC));
+    LocalRecorderVirtualMic_TestSetAttachHook(NULL);
+    dispatch_semaphore_signal(resumeAttach);
+    REQUIRE(waitResult == 0);
+    dispatch_semaphore_wait(finished, DISPATCH_TIME_FOREVER);
+    dispatch_release(progressed);
+    dispatch_release(finished);
+    if (dispatch_semaphore_wait(attachResumed, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0) {
+        dispatch_release(attachStarted);
+        dispatch_release(resumeAttach);
+        dispatch_release(attachResumed);
+    }
+}
+
 static void testFixedFormatRejectsMutation(void) {
     AudioObjectID deviceID = publishedDevice();
     AudioObjectID streamID = publishedInputStream(deviceID);
@@ -872,6 +922,7 @@ int main(void) {
         testReadInputProducesFreshSilence();
         testEachHALClientReadsTheSamePublishedMicrophoneFrames();
         testActiveClientAttachesWhenProducerStartsLater();
+        testClientLifecycleCanAdvanceDuringReconnect();
         testFixedFormatRejectsMutation();
         testClockCatchesUpWithoutResetForExtraClient();
     }

@@ -231,6 +231,13 @@ struct RecordingPendingStore: Sendable {
                                                    in: session.fileDescriptor)
     }
 
+    func saveCaptionSpeakerNames(_ names: [String: String], in session: RecordingPendingSession) throws {
+        try validateRetainedSession(session)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        try OwnerOnlyArtifactWriter.writeAtomically(encoder.encode(names), named: "speakers.json", in: session.fileDescriptor)
+    }
+
     func saveEditedCaptionDraft(_ text: String, in session: RecordingPendingSession) throws {
         try validateRetainedSession(session)
         try OwnerOnlyArtifactWriter.writeAtomically(Data(text.utf8), named: TranscriptDocumentStore.editedDraftName,

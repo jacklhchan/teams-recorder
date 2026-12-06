@@ -35,6 +35,27 @@ private struct WordWindowRoot: View {
 
 @MainActor
 final class CaptionWordEditorWindowTests: XCTestCase {
+    func testSpeakerNameCanBeEditedByClickingTheCaptionLabel() async throws {
+        try XCTSkipIf(NSScreen.main == nil, "This interaction needs a macOS window-server display.")
+        var submitted: [String] = []
+        let row = CaptionUtterance(id: "t1", text: "OK", speaker: "對方 1", speakerId: "remote-1")
+        let view = CaptionWindowPresentation(modelTitle: "Qwen", status: "", rows: [row], confirmed: row.line,
+                                             provisional: "", effectiveText: row.line, reviewed: nil, reviewStatus: "",
+                                             speakers: [.init(id: "remote-1", name: "對方 1")],
+                                             renameSpeaker: { submitted = [$0, $1] })
+        let window = CaptionWidgetWindow(content: view)
+        defer { window.close() }
+        window.resizeCard(expanded: true, animated: false)
+        window.makeKeyAndOrderFront(nil)
+        try await press("caption.speaker.t1")
+        let field = try await fieldEditor(in: window)
+        let editor = try XCTUnwrap(field)
+        editor.selectAll(nil)
+        editor.insertText("Alice", replacementRange: editor.selectedRange())
+        try await press("caption.speaker.save")
+        XCTAssertEqual(submitted, ["remote-1", "Alice"])
+    }
+
     func testDetachedWordEditorKeepsTypingWhenItsTurnDisappearsAndReturns() async throws {
         try XCTSkipIf(NSScreen.main == nil, "This interaction needs a macOS window-server display.")
         let data = WordWindowFixture()

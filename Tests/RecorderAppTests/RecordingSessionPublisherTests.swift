@@ -1,9 +1,81 @@
+import AVFoundation
+import CryptoKit
 import Darwin
 import Foundation
 import XCTest
 @testable import RecorderApp
 
 final class RecordingSessionPublisherTests: XCTestCase {
+    func testOnlyFinalizedArtifactsArePublishedAndPrivatePartialRemainsInPending() async throws {
+        let fixture = try PublisherFixture()
+        let partial = fixture.sourceFolder.appendingPathComponent("recording.partial.mp4")
+        try Data("unpublished frames".utf8).write(to: partial)
+        let result = try await fixture.publisher.publish(item: fixture.item, destination: fixture.destination)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: partial.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: result.folderURL.appendingPathComponent(partial.lastPathComponent).path))
+        let retried = try await fixture.publisher.publish(item: fixture.item, destination: fixture.destination)
+        XCTAssertEqual(retried.folderURL, result.folderURL)
+    }
+
+    func testRetryRecognizesOlderMarkerWhoseSourceInventoryIncludesPrivatePartial() async throws {
+        let fixture = try PublisherFixture()
+        let result = try await fixture.publisher.publish(item: fixture.item, destination: fixture.destination)
+        let partial = "recording.partial.mp4"
+        try Data("private".utf8).write(to: fixture.sourceFolder.appendingPathComponent(partial))
+        try Data("private".utf8).write(to: result.folderURL.appendingPathComponent(partial))
+        try Data("later notes".utf8).write(to: result.folderURL.appendingPathComponent("notes.txt"))
+        let markerURL = result.folderURL.appendingPathComponent(".lmr-publication-v1.json")
+        var marker = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: markerURL)) as? [String: Any])
+        func digest(_ data: Data) -> String { SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() }
+        let entries: [[String: Any]] = [fixture.recording.lastPathComponent, partial].sorted().map { name in
+            let bytes = Data((name == partial ? "private" : "media").utf8)
+            return ["path": name, "bytes": bytes.count, "sha256": digest(bytes)]
+        }
+        marker["inventoryDigest"] = digest(try JSONSerialization.data(withJSONObject: entries, options: [.sortedKeys]))
+        try JSONSerialization.data(withJSONObject: marker).write(to: markerURL)
+        let retried = try await fixture.publisher.publish(item: fixture.item, destination: fixture.destination)
+        XCTAssertEqual(retried.folderURL, result.folderURL)
+        XCTAssertEqual(fixture.publishedFolders.count, 1)
+    }
+
+    func testUnsupportedDirectorySyncReturnsActionableErrorAndRetainsPending() async throws {
+        let fixture = try PublisherFixture()
+        for failure in Set([EINVAL, ENOTSUP, EOPNOTSUPP, ENOTTY, ENOSYS]) {
+            let publisher = RecordingSessionPublisher(pendingStore: fixture.store, mediaValidator: { _, _ in true }, synchronize: { fd in
+                var info = stat()
+                if fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFDIR { errno = failure; return -1 }
+                return fsync(fd)
+            })
+            await XCTAssertThrowsErrorAsync(try await publisher.publish(item: fixture.item, destination: fixture.destination)) {
+                XCTAssertEqual($0 as? RecordingPublicationError, .directorySyncUnsupported, "errno \(failure)")
+            }
+            XCTAssertTrue(fixture.sourceExists)
+        }
+    }
+
+    func testDescriptorMediaProbeChecksActualPlayableUnlinkedFile() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("recording.wav")
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1))
+        do {
+            let file = try AVAudioFile(forWriting: url, settings: format.settings)
+            let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 16_000))
+            buffer.frameLength = 16_000
+            try file.write(from: buffer)
+        }
+        let fd = open(url.path, O_RDONLY)
+        XCTAssertGreaterThanOrEqual(fd, 0)
+        defer { Darwin.close(fd) }
+        try FileManager.default.removeItem(at: url)
+        try Data([1, 2, 3]).write(to: url)
+        XCTAssertTrue(DescriptorMediaProbe.isPlayable(fd, name: url.lastPathComponent))
+        let invalid = open(url.path, O_RDONLY)
+        defer { Darwin.close(invalid) }
+        XCTAssertFalse(DescriptorMediaProbe.isPlayable(invalid, name: url.lastPathComponent))
+    }
+
     func testLegacyMarkerWithEditedSidecarsCompletesValidationUsingAdmittedSource() async throws {
         let fixture = try PublisherFixture()
         let result = try await fixture.publisher.publish(item: fixture.item, destination: fixture.destination)

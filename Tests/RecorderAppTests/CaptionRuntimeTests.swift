@@ -20,13 +20,20 @@ final class CaptionRuntimeTests: XCTestCase {
         XCTAssertEqual(MeetingCaptions(preferences: prefs).selectedLanguage, .mandarin)
         let script = URL(fileURLWithPath: "/fixture/dialogue_captions.py")
         let model = URL(fileURLWithPath: "/fixture/model")
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
         for language in MeetingLanguage.allCases {
             prefs.set(language.rawValue, forKey: "liveTranscriptLanguage")
-            let captions = MeetingCaptions(preferences: prefs)
+            let captions = MeetingCaptions(runtimeRoot: root, preferences: prefs)
             captions.selectedLanguage = .english
             XCTAssertEqual(captions.workerArguments(script: script, model: model),
                            ["-I", "-B", script.path, LiveTranscriptEngine.qwenHK.rawValue, model.path, "--language", language.rawValue])
         }
+        let speaker = root.appendingPathComponent("model/remote-speaker-campplus.onnx")
+        try FileManager.default.createDirectory(at: speaker.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data([1]).write(to: speaker)
+        let installed = MeetingCaptions(runtimeRoot: root, preferences: prefs)
+        XCTAssertEqual(Array(installed.workerArguments(script: script, model: model).suffix(2)), ["--speaker-model", speaker.path])
         prefs.set("unknown", forKey: "liveTranscriptLanguage")
         XCTAssertEqual(MeetingCaptions(preferences: prefs).selectedLanguage, .cantonese)
     }
@@ -131,6 +138,7 @@ extension TranscriptReviewClientTests {
         XCTAssertEqual(request.value(forHTTPHeaderField: "X-API-KEY"), "fixture-key")
         let body = try XCTUnwrap(JSONSerialization.jsonObject(with: try XCTUnwrap(request.httpBody)) as? [String: Any])
         XCTAssertEqual(body["model"] as? String, "fixture-llm")
+        XCTAssertEqual((body["response_format"] as? [String: String])?["type"], "json_object")
         let messages = try XCTUnwrap(body["messages"] as? [[String: String]])
         let instructions = try XCTUnwrap(messages.first?["content"])
         XCTAssertTrue(instructions.contains("English"))
@@ -140,13 +148,44 @@ extension TranscriptReviewClientTests {
         let after = await transport.requests
         XCTAssertEqual(after.count, 1)
     }
+    @MainActor
+    func testLiveReviewRetriesUnsupportedJSONFormatOnceAndRejectsUnrelatedFailures() async throws {
+        let privacy = PrivacyModePolicy(defaults: UserDefaults(suiteName: UUID().uuidString)!)
+        let profile = try OpenAICompatibleProviderProfile.hktValidated(groupID: "77", asrModel: "s", llmModel: "l", language: "yue", prompt: "")
+        let snapshot = try OpenAICompatibleProviderSnapshot.validated(profile: profile, apiKey: "fixture")
+        let batch = CaptionRevisionBatch(preceding: [], targets: [.init(id: 0, prefix: "", text: "example")], following: [])
+        for message in ["Unsupported parameter: response_format", "invalid model"] {
+            let transport = CaptionFixtureTransport(firstError: message)
+            let review = CaptionRevisionProvider(transport: transport).reviewer(snapshot: snapshot, privacy: privacy, language: .english)
+            if message.contains("response_format") {
+                let edits = try await review(batch)
+                XCTAssertEqual(edits.first?.text, "Example")
+                let requests = await transport.requests
+                XCTAssertEqual(requests.count, 2)
+                let body = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(requests.last?.httpBody)) as? [String: Any])
+                XCTAssertNil(body["response_format"])
+            } else {
+                do { _ = try await review(batch); XCTFail("Unexpected retry") } catch {}
+                let calls = await transport.requests.count
+                XCTAssertEqual(calls, 1)
+            }
+        }
+    }
+
 }
 
 private actor CaptionFixtureTransport: ProviderHTTPTransport {
     var requests: [URLRequest] = []
+    let firstError: String?
+    init(firstError: String? = nil) { self.firstError = firstError }
     func response(for request: URLRequest, maximumBodyBytes: Int) async throws -> (Data, HTTPURLResponse) {
         requests.append(request)
-        let envelope = ["choices": [["finish_reason": "stop", "message": ["content": #"{"edits":[{"id":0,"text":"Example"}]}"#]]]]
+        if let firstError, requests.count == 1 {
+            return (try JSONSerialization.data(withJSONObject: ["error": ["message": firstError]]),
+                    HTTPURLResponse(url: request.url!, statusCode: 400, httpVersion: nil, headerFields: nil)!)
+        }
+        let reply = #"{"edits":[{"id":0,"text":"Example"}]}"#
+        let envelope = ["choices": [["finish_reason": "stop", "message": ["content": "```json\n" + reply + "\n```"]]]]
         return (try JSONSerialization.data(withJSONObject: envelope), HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
     }
 }

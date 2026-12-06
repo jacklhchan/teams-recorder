@@ -42,7 +42,7 @@ final class LiveTranscriptRevision: ObservableObject {
     private static let followingLimit = 3
 
     private static let prefixPattern = try! NSRegularExpression(
-        pattern: #"^\s*(?:(?:\[[^\]\n]*\d:\d[^\]\n]*\]|\d{1,2}:\d{2}(?::\d{2})?(?:[.,]\d+)?)\s*)?(?:(?:我|對方|本機|遠端|Speaker\s*\d+)\s*[：:]\s*)?"#,
+        pattern: #"^\s*(?:(?:\[[^\]\n]*\d:\d[^\]\n]*\]|\d{1,2}:\d{2}(?::\d{2})?(?:[.,]\d+)?)\s*)?(?:(?:我|對方(?:\s+[0-9]+)?|本機|遠端|Speaker\s*\d+)\s*[：:]\s*)?"#,
         options: .caseInsensitive
     )
     private typealias Row = (key: Key, prefix: String, text: String, isProtected: Bool)
@@ -59,6 +59,12 @@ final class LiveTranscriptRevision: ObservableObject {
     private var protected = [Int: Key]()
     private var snapshot = ""
     private var rows: [Row] = []
+    private enum PendingRowID: Hashable {
+        case turn(String)
+        case legacy(Key)
+        init(_ key: Key) { self = key.turnID.map(Self.turn) ?? .legacy(key) }
+    }
+    private var pendingIDs: [PendingRowID: UUID] = [:]
     private var edits: [Key: CaptionReviewLine] = [:]
     private var humanDecisions: [Key: CaptionReviewLine] = [:]
     private var manualTurns: [String: CaptionReviewLine] = [:]
@@ -83,6 +89,7 @@ final class LiveTranscriptRevision: ObservableObject {
         rows = []
         sourceIDs = []
         reviewLines = []
+        pendingIDs.removeAll()
         humanDecisions = [:]
         manualTurns = [:]
         hiddenTurns = [:]
@@ -295,9 +302,15 @@ final class LiveTranscriptRevision: ObservableObject {
     }
 
     private func publish() {
+        var nextIDs: [PendingRowID: UUID] = [:]
         reviewLines = rows.map { row in
-            edits[row.key] ?? CaptionReviewLine(prefix: row.prefix, parts: [.init(id: 0, original: row.text, text: row.text)])
+            if let edited = edits[row.key] { return edited }
+            let key = PendingRowID(row.key)
+            let id = pendingIDs[key] ?? UUID()
+            nextIDs[key] = id
+            return CaptionReviewLine(id: id, prefix: row.prefix, parts: [.init(id: 0, original: row.text, text: row.text)])
         }
+        pendingIDs = nextIDs
         reviewedText = edits.isEmpty && protected.isEmpty ? "" : reviewLines.map(\.text).joined(separator: "\n")
     }
 
@@ -412,7 +425,7 @@ final class LiveTranscriptRevision: ObservableObject {
             if self.valid(result, for: targets) {
                 let present = Set(self.rows.lazy.filter { !$0.isProtected }.map(\.key))
                 for ((key, row), edit) in zip(zip(keys, targets), result) where present.contains(key) {
-                    self.edits[key] = CaptionReviewLine(prefix: row.prefix, parts: CaptionReviewPart.diff(
+                    self.edits[key] = CaptionReviewLine(id: self.pendingIDs[PendingRowID(key)] ?? UUID(), prefix: row.prefix, parts: CaptionReviewPart.diff(
                         original: row.text, corrected: edit.text.trimmingCharacters(in: .whitespaces)
                     ))
                 }

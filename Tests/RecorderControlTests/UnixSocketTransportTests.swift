@@ -301,6 +301,7 @@ final class UnixSocketTransportTests: XCTestCase {
         let client = try makeConnectedSocket(path: fixture.socketPath)
         defer { Darwin.close(client) }
         let descriptor = try XCTUnwrap(accepted.waitForDescriptor())
+        XCTAssertNotEqual(fcntl(descriptor, F_GETFD) & FD_CLOEXEC, 0)
 
         server.stop()
 
@@ -412,6 +413,7 @@ final class UnixSocketTransportTests: XCTestCase {
         let server = RecorderControlSocketServer(
             socketPath: fixture.socketPath,
             socketIdentityProvider: { descriptor, path, userID in
+                XCTAssertNotEqual(fcntl(descriptor, F_GETFD) & FD_CLOEXEC, 0)
                 let identity = try SocketIdentity.readBoundSocket(
                     from: descriptor,
                     at: path,

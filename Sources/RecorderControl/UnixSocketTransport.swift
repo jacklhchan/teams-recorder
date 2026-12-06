@@ -256,7 +256,7 @@ public final class RecorderControlSocketServer: @unchecked Sendable {
                 return
             }
             do {
-                try SocketDescriptor.preventSIGPIPE(client)
+                try SocketDescriptor.configure(client)
                 try SocketDescriptor.setNonBlocking(client)
             } catch {
                 Darwin.close(client)
@@ -572,7 +572,7 @@ private enum SocketDescriptor {
         let descriptor = socket(AF_UNIX, SOCK_STREAM, 0)
         guard descriptor >= 0 else { throw posixError() }
         do {
-            try preventSIGPIPE(descriptor)
+            try configure(descriptor)
         } catch {
             Darwin.close(descriptor)
             throw error
@@ -580,7 +580,11 @@ private enum SocketDescriptor {
         return descriptor
     }
 
-    static func preventSIGPIPE(_ descriptor: Int32) throws {
+    static func configure(_ descriptor: Int32) throws {
+        let flags = fcntl(descriptor, F_GETFD)
+        guard flags >= 0, fcntl(descriptor, F_SETFD, flags | FD_CLOEXEC) == 0 else {
+            throw posixError()
+        }
         var enabled: Int32 = 1
         guard setsockopt(
             descriptor,

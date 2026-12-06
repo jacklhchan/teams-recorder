@@ -43,6 +43,7 @@ final class AppModelControlAdapterTests: XCTestCase {
             tick: { await ticker.waitForTick() }
         )
         let source = ControlAdapterCaptureSource()
+        source.processAudio = .duplex
         let engine = RecordingEngine(
             captureSource: source,
             writerFactory: { _ in ControlAdapterWriter() }
@@ -114,10 +115,13 @@ final class AppModelControlAdapterTests: XCTestCase {
             manufacturer: "Tests",
             channelCount: 1
         )
+        let paths = AppPaths(homeDirectory: folder, applicationSupportRoot: folder)
+        try RecordingPendingStore(root: paths.pendingRecordingsDirectory).prepareRoot()
         let model = makeModel(
             microphone: microphone,
             outputFolder: folder,
-            recorder: engine
+            recorder: engine,
+            appPaths: paths
         )
         model.systemAudioPermission = .granted
         model.microphonePermission = .granted
@@ -126,6 +130,8 @@ final class AppModelControlAdapterTests: XCTestCase {
         let first = await adapter.handle(.init(requestID: "start-1", command: .start))
         XCTAssertTrue(first.ok)
         await waitUntil { engine.isRecording }
+        XCTAssertEqual(engine.copyAdmittedPendingSession()?.displayURL.deletingLastPathComponent().standardizedFileURL,
+                       paths.pendingRecordingsDirectory.standardizedFileURL)
         let second = await adapter.handle(.init(requestID: "start-2", command: .start))
         XCTAssertTrue(second.ok)
 
@@ -317,7 +323,7 @@ final class AppModelControlAdapterTests: XCTestCase {
         recorder: RecordingEngine? = nil,
         teamsAutoMeetingCoordinator: TeamsAutoMeetingCoordinator? = nil,
         autoModeEnabled: Bool = false,
-        appPaths: AppPaths = .live
+        appPaths: AppPaths = .forAppModel
     ) -> AppModel {
         let suiteName = "AppModelControlAdapterTests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
@@ -363,6 +369,8 @@ private final class ControlAdapterCaptureSource: CaptureSourceProtocol, @uncheck
     private(set) var startCount = 0
 
     func refreshContent() async throws -> [CaptureApplication] { [] }
+    var processAudio = TeamsProcessAudioActivity.unknown
+    func teamsAudioActivity(processID: pid_t) async -> TeamsProcessAudioActivity { processAudio }
     var teamsWindows: [TeamsWindowSnapshot] = []
     func refreshTeamsWindows() async throws -> [TeamsWindowSnapshot] { teamsWindows }
     func reconnect(selection _: ResolvedCaptureSelection) async throws {}

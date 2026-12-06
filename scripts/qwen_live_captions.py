@@ -149,7 +149,8 @@ def voice_offset(block):
 class Segment:
     """Bound one mono recognition window and anchor hypotheses to its first voiced sample block."""
 
-    def __init__(self, recognize, send, preview_blocks=9):
+    def __init__(self, recognize, send, preview_blocks=9, identify=None):
+        self.identify = identify
         self.recognize = recognize
         self.send = send
         self.preview_bytes = BLOCK * preview_blocks
@@ -169,7 +170,9 @@ class Segment:
     def decode(self, final):
         value = self.recognize(self.audio, self.preview)
         if final:
-            self.send(start=self.start, commit=value)
+            speaker = self.identify(self.audio) if value and self.identify else None
+            label = {"speaker_number": speaker} if speaker is not None else {}
+            self.send(start=self.start, commit=value, **label)
             self.audio.clear()
             self.partial = ""
             self.last_decode = self.quiet = 0

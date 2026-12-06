@@ -136,7 +136,7 @@ extension LiveCaptionPresentationTests {
     @MainActor
     func testCaptionOpensAsTransparentCompactWindow() async throws {
         let captions = MeetingCaptions(preferences: UserDefaults(suiteName: UUID().uuidString)!)
-        let existingWindows = Set(NSApp.windows.map(ObjectIdentifier.init))
+        let existingWindows = Set(NSApplication.shared.windows.map(ObjectIdentifier.init))
         captions.showWindow()
         defer { captions.closeWindow() }
         let window = try XCTUnwrap(NSApp.windows.first {

@@ -38,6 +38,9 @@ jobs:
           -p 'test_*.py'
           -v
 
+      - name: Dot bridge tests
+        run: python3 -m unittest discover -s Tests/DotBridgeTests -p 'test_*.py' -v
+
   packaging:
     runs-on: macos-26
     timeout-minutes: 20

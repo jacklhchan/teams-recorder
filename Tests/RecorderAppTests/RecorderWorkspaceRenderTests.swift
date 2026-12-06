@@ -1172,11 +1172,7 @@ final class RecorderWorkspaceRenderTests: XCTestCase {
     }
 
     func testRecordingReadinessWarningUsesRealRecordControlsAndSafeCopy() throws {
-        let fixture = makeStartupDisabledFixture(
-            systemPermission: .granted,
-            microphonePermission: .granted,
-            permissionRequestHandler: { _, _ in }
-        )
+        let fixture = try makeRecordingReadinessFixture()
         let host = try makeWorkspaceHost(
             model: fixture.model,
             size: .init(width: 860, height: 680)
@@ -1207,11 +1203,7 @@ final class RecorderWorkspaceRenderTests: XCTestCase {
     }
 
     func testRecordingReadinessWarningCancelIsVisibleForRenderedRequest() throws {
-        let fixture = makeStartupDisabledFixture(
-            systemPermission: .granted,
-            microphonePermission: .granted,
-            permissionRequestHandler: { _, _ in }
-        )
+        let fixture = try makeRecordingReadinessFixture()
         let host = try makeWorkspaceHost(
             model: fixture.model,
             size: .init(width: 860, height: 680)
@@ -2977,7 +2969,17 @@ final class RecorderWorkspaceRenderTests: XCTestCase {
         XCTAssertTrue(host.containsAccessibilityIdentifier("recorder.settings.capture-section"))
     }
 
+    private func makeRecordingReadinessFixture() throws -> StartupDisabledFixture {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let paths = AppPaths(homeDirectory: root, applicationSupportRoot: root)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        try RecordingPendingStore(root: paths.pendingRecordingsDirectory).prepareRoot()
+        return makeStartupDisabledFixture(appPaths: paths, systemPermission: .granted,
+                                          microphonePermission: .granted, permissionRequestHandler: { _, _ in })
+    }
+
     private func makeStartupDisabledFixture(
+        appPaths: AppPaths = .forAppModel,
         systemPermission: CapturePermissionState = .notDetermined,
         microphonePermission: CapturePermissionState = .granted,
         permissionRequestHandler: (@MainActor (Bool, Bool) async -> Void)? = nil,
@@ -2990,6 +2992,7 @@ final class RecorderWorkspaceRenderTests: XCTestCase {
         defaults.removePersistentDomain(forName: suiteName)
         let model = AppModel(
             defaults: defaults,
+            appPaths: appPaths,
             inputDevices: { [] },
             defaultInputDeviceID: { nil },
             performStartupWork: false,

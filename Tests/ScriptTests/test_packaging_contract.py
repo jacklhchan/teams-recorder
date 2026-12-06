@@ -152,6 +152,10 @@ class PackagingContractTests(unittest.TestCase):
         script = (ROOT / "scripts/install-app.sh").read_text()
         self.assertIn('--bundle-id local.meeting.recorder', script)
         self.assertIn('--configuration release', script)
+        self.assertIn('--version "$version" --build-number "$build"', script)
+        self.assertIn('--sign development', script)
+        self.assertNotIn('pkill', script)
+        self.assertNotIn('rm -rf "$TARGET_APP"', script)
         self.assertNotIn('PlistBuddy', script)
         self.assertNotIn('--deep --sign', script)
 

@@ -122,7 +122,7 @@ final class MeetingCaptions: ObservableObject {
     private var hasStructuredRows = false
     var canEdit: Bool { recorder != nil && !finishingCaptions }
     private var confirmedForReview: String {
-        hasStructuredRows ? turns.confirmedText : confirmedText
+        hasStructuredRows ? turns.reviewText : confirmedText
     }
     private var reviewRowIDs: [String] {
         guard hasStructuredRows else { return [] }
@@ -139,12 +139,19 @@ final class MeetingCaptions: ObservableObject {
         }
     }
 
-    var reviewedProvisional: String? { revision.pendingReview(turns.pendingRows) }
+    var reviewedProvisional: String? { revision.pendingReview(turns.reviewPendingRows).map(turns.displayReview) }
+
+    var displayedReviewLines: [CaptionReviewLine] {
+        guard !turns.speakerNames.isEmpty else { return revision.reviewLines }
+        return revision.reviewLines.map {
+            CaptionReviewLine(id: $0.id, prefix: turns.displayReview($0.prefix), parts: $0.parts)
+        }
+    }
 
     private func reviewBody(confirmed: String) -> String {
         let pending = reviewedProvisional
         guard !confirmed.isEmpty || pending != nil else { return "" }
-        return [confirmed.isEmpty ? confirmedForReview : confirmed, pending ?? visiblePartial]
+        return [turns.displayReview(confirmed.isEmpty ? confirmedForReview : confirmed), pending ?? visiblePartial]
             .filter { !$0.isEmpty }.joined(separator: "\n")
     }
 
@@ -152,7 +159,7 @@ final class MeetingCaptions: ObservableObject {
         turns.effectivePartial(partialText)
     }
     private var workingText: String {
-        [confirmedForReview, visiblePartial].filter { !$0.isEmpty }.joined(separator: "\n")
+        [hasStructuredRows ? turns.confirmedText : confirmedText, visiblePartial].filter { !$0.isEmpty }.joined(separator: "\n")
     }
 
     func saveLiveWording(id: String, text: String) throws {
@@ -169,6 +176,25 @@ final class MeetingCaptions: ObservableObject {
             revision.offer(confirmedForReview, protectedRows: turns.protectedRows, rowIDs: reviewRowIDs)
         } else if reviewSessionEnabled {
             revision.reconcileLocally(confirmedForReview, protectedRows: turns.protectedRows, rowIDs: reviewRowIDs)
+        }
+    }
+
+    func renameSpeaker(_ id: String, to name: String) throws {
+        guard canEdit, let session = draftSession else { throw LiveWordingError.recordingEnded }
+        var updated = turns
+        guard updated.renameSpeaker(id, to: name) else { throw LiveWordingError.invalidSpeaker }
+        let store = RecordingPendingStore(root: session.displayURL.deletingLastPathComponent())
+        try store.saveCaptionSpeakerNames(updated.speakerNames, in: session)
+        turns = updated
+        // The mapping is durable. Keep retrying the derived draft in the normal checkpoint on disk errors.
+        do {
+            try storeEdited(workingText + "\n", session: session)
+            if !revision.reviewedText.isEmpty {
+                reviewSequence += 1
+                try reviewCheckpoint.write(reviewBody(confirmed: revision.reviewedText), sequence: reviewSequence, session: session)
+            }
+        } catch {
+            status = "講者名稱已儲存，字幕稿將於下次儲存時更新。"
         }
     }
 
@@ -329,7 +355,7 @@ final class MeetingCaptions: ObservableObject {
                 do { try await Task.sleep(for: .seconds(5)) } catch { break }
                 guard let self else { break }
                 let snapshot = self.text
-                if self.lastEditedCheckpoint != nil, let session = self.draftSession {
+                if self.lastEditedCheckpoint != nil || self.turns.hasSpeakerGroups, let session = self.draftSession {
                     do { try self.storeEdited(self.workingText + "\n", session: session) }
                     catch { self.status = "未能儲存修改，下次會重試。" }
                 }
@@ -385,12 +411,12 @@ final class MeetingCaptions: ObservableObject {
         let acceptedBody = reviewBody(confirmed: revision.reviewedText)
         var finalReview = acceptedBody
         if reviewSessionEnabled && revision.hasUnreviewedText {
-            if finalReview.isEmpty { finalReview = confirmedForReview }
+            if finalReview.isEmpty { finalReview = turns.displayReview(confirmedForReview) }
             finalReview += "\n\n[校訂未全部完成，未校訂段落保留原文。]\n"
         }
         var editableText: String?
         var editedCopySaved = true
-        if lastEditedCheckpoint != nil, let session = draftSession {
+        if lastEditedCheckpoint != nil || turns.hasSpeakerGroups, let session = draftSession {
             var final = workingText
             if interrupted { final += "\n\n[辨識曾中斷，請對照原錄音。]" }
             editableText = final + "\n"
@@ -459,7 +485,13 @@ final class MeetingCaptions: ObservableObject {
     }
 
     func workerArguments(script: URL, model: URL) -> [String] {
-        ["-I", "-B", script.path, activeEngine.rawValue, model.path, "--language", activeLanguage.rawValue]
+        var arguments = ["-I", "-B", script.path, activeEngine.rawValue, model.path, "--language", activeLanguage.rawValue]
+        let speakerModel = runtimeRoot.appendingPathComponent("model/remote-speaker-campplus.onnx")
+        var isDirectory: ObjCBool = false
+        if FileManager.default.fileExists(atPath: speakerModel.path, isDirectory: &isDirectory), !isDirectory.boolValue {
+            arguments += ["--speaker-model", speakerModel.path]
+        }
+        return arguments
     }
 
     private func launch() {
@@ -635,11 +667,12 @@ final class MeetingCaptions: ObservableObject {
 }
 
 private enum LiveWordingError: LocalizedError {
-    case recordingEnded, invalidEdit
+    case recordingEnded, invalidEdit, invalidSpeaker
     var errorDescription: String? {
         switch self {
         case .recordingEnded: "錄音已經結束。請複製修改內容，到 Open Transcript 儲存。"
         case .invalidEdit: "請輸入一段非空白字幕。"
+        case .invalidSpeaker: "請輸入最多 64 字的單行講者名稱，名稱不可包含冒號。"
         }
     }
 }
@@ -798,6 +831,14 @@ private struct MeetingCaptionWindow: View {
         }
     }
 
+    private var speakerAction: ((String, String) throws -> Void)? {
+        guard let captions = observer.captions, captions.canEdit else { return nil }
+        return { [weak captions] id, name in
+            guard let captions else { throw LiveWordingError.recordingEnded }
+            try captions.renameSpeaker(id, to: name)
+        }
+    }
+
     var body: some View {
         if let captions = observer.captions { presentation(captions) }
     }
@@ -807,22 +848,26 @@ private struct MeetingCaptionWindow: View {
         let confirmed = turns.rows.isEmpty ? captions.displayedConfirmed : turns.confirmedText
         let partial = captions.visiblePartial
         let copy = turns.rows.isEmpty ? captions.text : [confirmed, partial].filter { !$0.isEmpty }.joined(separator: "\n")
-        return ZStack {
-            if captions.windowExpanded {
-                CaptionWindowPresentation(modelTitle: "\(captions.activeEngine.title) · \(captions.activeLanguage.displayName)", status: captions.status,
+        func expanded() -> CaptionWindowPresentation {
+            CaptionWindowPresentation(modelTitle: "\(captions.activeEngine.title) · \(captions.activeLanguage.displayName)", status: captions.status,
                                   rows: turns.rows, confirmed: confirmed, provisional: partial,
                                   effectiveText: copy,
-                                  reviewed: captions.reviewSessionEnabled ? revision.reviewedText : nil,
+                                  reviewed: captions.reviewSessionEnabled ? turns.displayReview(revision.reviewedText) : nil,
                                   reviewStatus: revision.status, retry: retryAction,
-                                  reviewLines: revision.reviewLines,
+                                  reviewLines: captions.displayedReviewLines,
                                   resolveWord: wordAction, reviewedProvisional: captions.reviewedProvisional,
                                   saveWording: editAction,
                                   collapse: { [weak captions] in captions?.setWindowExpanded(false) },
                                   dismiss: { [weak captions] in captions?.closeWindow() },
-                                  reviewProviderTitle: captions.activeReviewSource.destination)
+                                  reviewProviderTitle: captions.activeReviewSource.destination,
+                                  speakers: turns.speakers, renameSpeaker: speakerAction)
+        }
+        return ZStack {
+            if captions.windowExpanded {
+                expanded()
                     .transition(reduceMotion ? .identity : .opacity.combined(with: .offset(y: 4)))
             } else {
-                CompactCaptionCard(confirmed: confirmed, partial: partial, status: captions.status) { [weak captions] in
+                CompactCaptionCard(confirmed: confirmed, partial: partial, status: captions.status, speakerLabels: turns.speakers.map(\.name)) { [weak captions] in
                     captions?.setWindowExpanded(true)
                 }
                 .transition(reduceMotion ? .identity : .opacity)

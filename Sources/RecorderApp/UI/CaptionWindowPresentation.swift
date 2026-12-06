@@ -19,6 +19,9 @@ struct CaptionWindowPresentation: View {
     var collapse: (() -> Void)?
     var dismiss: (() -> Void)?
     var reviewProviderTitle = "AI 文字校訂"
+    var speakers: [CaptionSpeaker] = []
+    var renameSpeaker: ((String, String) throws -> Void)?
+    @State private var renamingSpeaker: CaptionSpeaker?
 
     private enum Focus: Hashable { case transcript, editButton(String), editor }
     @FocusState private var focus: Focus?
@@ -133,6 +136,12 @@ struct CaptionWindowPresentation: View {
                 try resolveWord(target.lineID, target.part.id, .edit(draft))
             }
         }
+        .sheet(item: $renamingSpeaker) { speaker in
+            SpeakerNameEditor(speaker: speaker) { name in
+                guard let renameSpeaker else { throw CaptionWordError.stale }
+                try renameSpeaker(speaker.id, name)
+            }
+        }
         .task(id: shownProvisional) {
             preview.update(shownProvisional)
             while !reduceMotion && !preview.isComplete {
@@ -164,6 +173,18 @@ struct CaptionWindowPresentation: View {
             }
             .gesture(WindowDragGesture())
             Spacer(minLength: 0)
+            if renameSpeaker != nil && !speakers.isEmpty {
+                Menu {
+                    ForEach(speakers) { speaker in
+                        Button(speaker.name) { renamingSpeaker = speaker }
+                    }
+                } label: {
+                    Label("講者改名", systemImage: "person.2").labelStyle(.iconOnly)
+                }
+                .fixedSize()
+                .help("為今次會議的講者改名")
+                .accessibilityIdentifier("caption.speakers")
+            }
             if let collapse {
                 Button(action: collapse) { Image(systemName: "arrow.down.right.and.arrow.up.left") }
                     .accessibilityLabel("縮細字幕卡").accessibilityIdentifier("caption.collapse")
@@ -184,7 +205,7 @@ struct CaptionWindowPresentation: View {
         let structured = !isReviewed && !rows.isEmpty
         let annotated = isReviewed && !reviewLines.isEmpty
         let fallback = isReviewed && !(reviewed ?? "").isEmpty ? reviewed ?? "" : confirmed
-        let confirmedRows = annotated ? [] : (structured ? rows : Self.renderedRows(fallback))
+        let confirmedRows = annotated ? [] : (structured ? rows : renderedRows(fallback))
         if annotated {
             ForEach(reviewLines) { line in
                 CaptionReviewLineView(line: line, resolve: resolveWord, pauseFollowing: { following = false }) { target in
@@ -206,7 +227,7 @@ struct CaptionWindowPresentation: View {
             VStack(alignment: .leading, spacing: 7) {
                 Label("暫定字幕", systemImage: "ellipsis")
                     .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                ForEach(Self.renderedRows(text)) { row in
+                ForEach(renderedRows(text)) { row in
                     line(row, editable: false)
                 }
             }
@@ -224,10 +245,18 @@ struct CaptionWindowPresentation: View {
     private func line(_ row: CaptionUtterance, editable: Bool) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 10) {
             if !row.speaker.isEmpty {
-                Text(row.speaker)
-                    .font(.callout.weight(.semibold))
-                    .foregroundStyle(row.speaker == "我" ? Color.accentColor : Color.secondary)
-                    .frame(width: 32, alignment: .leading)
+                if let id = row.speakerId, id.hasPrefix("remote-"), renameSpeaker != nil {
+                    Button(row.speaker) { renamingSpeaker = CaptionSpeaker(id: id, name: row.speaker) }
+                        .buttonStyle(.link)
+                        .font(.callout.weight(.semibold))
+                        .help("為今次會議的講者改名")
+                        .lineLimit(2)
+                        .captionActionIdentifier("caption.speaker." + row.id)
+                } else {
+                    Text(row.speaker)
+                        .font(.callout.weight(.semibold))
+                        .foregroundStyle(row.speaker == "我" ? Color.accentColor : Color.secondary)
+                }
             }
             Text(LiveCaptionPresentation.display(row.text))
                 .font(.title2)
@@ -295,13 +324,47 @@ struct CaptionWindowPresentation: View {
         if following && editing == nil && wordEditor == nil { proxy.scrollTo("caption.bottom", anchor: .bottom) }
     }
 
-    private static func renderedRows(_ text: String) -> [CaptionUtterance] {
+    private func renderedRows(_ text: String) -> [CaptionUtterance] {
         text.split(separator: "\n").enumerated().map { index, body in
-            let speaker = ["我", "對方"].first { body.hasPrefix($0 + "：") }
+            let speaker = (["我", "對方"] + speakers.map(\.name)).first { body.hasPrefix($0 + "：") }
             return CaptionUtterance(id: "display-\(index)",
                                     text: speaker.map { String(body.dropFirst($0.count + 1)) } ?? String(body),
                                     speaker: speaker ?? "")
         }
+    }
+}
+
+private struct SpeakerNameEditor: View {
+    let save: (String) throws -> Void
+    @State private var name: String
+    @FocusState private var focused: Bool
+    @State private var error: String?
+    @Environment(\.dismiss) private var dismiss
+
+    init(speaker: CaptionSpeaker, save: @escaping (String) throws -> Void) {
+        self.save = save
+        _name = State(initialValue: speaker.name)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("講者改名").font(.headline)
+            TextField("今次會議的講者名稱", text: $name)
+                .focused($focused)
+                .accessibilityIdentifier("caption.speaker.name")
+            if let error { Text(error).font(.caption).foregroundStyle(.red) }
+            HStack {
+                Spacer()
+                Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("儲存") {
+                    do { try save(name); dismiss() } catch { self.error = error.localizedDescription }
+                }
+                .keyboardShortcut(.defaultAction)
+                .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .captionActionIdentifier("caption.speaker.save")
+            }
+        }.padding().frame(minWidth: 280)
+        .onAppear { focused = true }
     }
 }
 

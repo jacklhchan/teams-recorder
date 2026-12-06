@@ -295,7 +295,7 @@ final class AppModel: ObservableObject {
         privacyModePolicy: PrivacyModePolicy? = nil,
         localRecorderControlPolicy: LocalRecorderControlPolicy? = nil,
         providerRepository: (any OpenAICompatibleProviderManaging)? = nil,
-        appPaths: AppPaths = .live,
+        appPaths: AppPaths = .forAppModel,
         recorder: RecordingEngine? = nil,
         recordingDestinationStore: (any RecordingDestinationStoring)? = nil,
         recordingPublicationCoordinator: (any RecordingPublicationCoordinating)? = nil,
@@ -1049,6 +1049,14 @@ final class AppModel: ObservableObject {
         guard !isShutDown else { return }
         isShutDown = true
         postMeetingTask?.cancel()
+        if !recorder.isRecording && !recorder.isStopping { captureLifecycleTask?.cancel() }
+        testRecordingStopTask?.cancel()
+        invalidateStorageMonitoring()
+        if inputMuteHandlingInstalled {
+            inputMuteController.uninstall()
+            inputMuteHandlingInstalled = false
+        }
+        hotKeyManager.unregister()
         captions.shutdown()
         invalidateRecordingPreflight()
         stopRecordingHealthMonitoring()
@@ -1090,7 +1098,7 @@ final class AppModel: ObservableObject {
             do {
                 let applications = try await recorder.refreshCaptureApplications()
                 guard recordingSessionCoordinator.accepts(token) else { return }
-                let previousTeamsProcessID = selectedTeamsApplication?.processID
+                let previousTeamsProcessID = teamsDetectionApplication?.processID
                 let previousResolvedSelection = resolvedCaptureSelection
                 availableCaptureApplications = applications
                 resolvedCaptureSelection = CaptureConnectionProjection.resolveAfterRefresh(
@@ -1101,7 +1109,7 @@ final class AppModel: ObservableObject {
                 if previousResolvedSelection != resolvedCaptureSelection {
                     invalidateRecordingPreflight()
                 }
-                if previousTeamsProcessID != selectedTeamsApplication?.processID {
+                if previousTeamsProcessID != teamsDetectionApplication?.processID {
                     handleTeamsScreenSourceChange()
                 }
                 if !recorder.isRecording {
@@ -1374,27 +1382,17 @@ final class AppModel: ObservableObject {
     }
 
     func refreshTeamsScreenCaptureNow() async {
-        guard let selectedTeamsApplication else { return }
+        guard let detectionApp = teamsDetectionApplication else { return }
         let generation = teamsScreenRefreshGeneration
         let outcome = await recorder.refreshTeamsWindows(
-            selectedTeamsProcessID: selectedTeamsApplication.processID,
+            selectedTeamsProcessID: detectionApp.processID,
             mode: .localDetection,
+            includeAudioActivity: teamsAutoMeetingEnabled,
             manualOverride: teamsManualWindowIdentity
         )
         guard generation == teamsScreenRefreshGeneration else { return }
         if teamsAutoMeetingEnabled {
-            let observation: TeamsLocalMeetingObservation
-            switch outcome {
-            case .resolved(.ready(let match)) where TeamsMeetingWindowResolver.isMeetingJoinTitle(match.window.title):
-                observation = .resolved(.waiting)
-            case .resolved(let resolution):
-                observation = .resolved(resolution)
-            case .unknown:
-                observation = .unknown
-            }
-            applyLocalMeetingUpdate(
-                teamsLocalMeetingDetector.observe(observation, isRecording: recorder.isRecording)
-            )
+            applyLocalMeetingUpdate(teamsLocalMeetingDetector.observeScan(outcome, isRecording: recorder.isRecording))
         }
         guard generation == teamsScreenRefreshGeneration else { return }
         reconcileTeamsManualWindowIdentity()
@@ -1424,6 +1422,25 @@ final class AppModel: ObservableObject {
         return application
     }
 
+    private var allowsTeamsAutomaticCapture: Bool {
+        switch resolvedCaptureSelection {
+        case .allSystemAudio: return captureSelection.mode == .allSystemAudio
+        case .application(let app): return app.bundleIdentifier == "com.microsoft.teams2"
+        case .disconnected: return false
+        }
+    }
+
+    private static let teamsSourceUnavailableMessage = "Select Microsoft Teams or All System Audio to record a Teams meeting."
+
+    private var teamsDetectionApplication: CaptureApplication? {
+        switch resolvedCaptureSelection {
+        case .application: return selectedTeamsApplication
+        case .allSystemAudio:
+            return availableCaptureApplications.first { $0.bundleIdentifier == "com.microsoft.teams2" }
+        case .disconnected: return nil
+        }
+    }
+
     private func handleTeamsScreenSourceChange() {
         invalidateTeamsScreenRefresh()
         invalidateTeamsScreenCaptureIntent()
@@ -1432,7 +1449,10 @@ final class AppModel: ObservableObject {
         teamsManualWindowIdentity = nil
         teamsScreenCaptureCandidates = []
         recorder.resetTeamsWindowResolution()
-        guard selectedTeamsApplication != nil else { return }
+        guard teamsDetectionApplication != nil else {
+            teamsAutoMeetingCoordinator.handleMeetingState(isInMeeting: false)
+            return
+        }
         restartTeamsScreenRefreshIfNeeded()
         Task { @MainActor [weak self] in
             await self?.refreshTeamsScreenCaptureNow()
@@ -1451,7 +1471,7 @@ final class AppModel: ObservableObject {
 
     private func restartTeamsScreenRefreshIfNeeded() {
         invalidateTeamsScreenRefresh()
-        guard selectedTeamsApplication != nil,
+        guard teamsDetectionApplication != nil,
               teamsAutoMeetingEnabled || recorder.isRecording
                 || isTeamsScreenCaptureRequested else { return }
         let generation = teamsScreenRefreshGeneration
@@ -1499,7 +1519,9 @@ final class AppModel: ObservableObject {
         isTerminated: Bool
     ) {
         if isTerminated,
-           selectedTeamsApplication?.processID == processID {
+           teamsDetectionApplication?.processID == processID {
+            invalidateTeamsScreenRefresh()
+            teamsLocalMeetingDetectionState = teamsLocalMeetingDetector.reset().state
             teamsAutoMeetingCoordinator.handleConfirmedMeetingEnd()
         }
         refreshCaptureApplications()
@@ -1556,6 +1578,10 @@ final class AppModel: ObservableObject {
 
     private func beginAutomaticRecordingPreflight() {
         guard !isShutDown else { return }
+        if !allowsTeamsAutomaticCapture {
+            teamsAutoMeetingCoordinator.automaticStartBlocked(Self.teamsSourceUnavailableMessage)
+            return
+        }
         invalidateRecordingPreflight()
         activeRecordingReadinessWarnings = []
         recordingPreflightGeneration &+= 1
@@ -1971,8 +1997,17 @@ final class AppModel: ObservableObject {
             await completeRecordingStartAttempt(attempt)
             return
         }
+        if acceptedRecordingAttempt(matching: attempt)?.ownership == .teamsAutomatic,
+           !allowsTeamsAutomaticCapture {
+            teamsAutoMeetingCoordinator.automaticStartBlocked(Self.teamsSourceUnavailableMessage)
+            await completeRecordingStartAttempt(attempt)
+            return
+        }
         guard let destinationIdentity = recordingDestinationIdentity else {
             statusMessage = "Recording destination needs folder access."
+            if acceptedRecordingAttempt(matching: attempt)?.ownership == .teamsAutomatic {
+                teamsAutoMeetingCoordinator.automaticStartBlocked(statusMessage)
+            }
             await completeRecordingStartAttempt(attempt)
             return
         }
@@ -2569,7 +2604,7 @@ final class AppModel: ObservableObject {
             teamsLocalMeetingDetectionState = teamsLocalMeetingDetector.reset().state
         }
         restartTeamsScreenRefreshIfNeeded()
-        guard selectedTeamsApplication != nil else { return }
+        guard teamsDetectionApplication != nil else { return }
         Task { @MainActor [weak self] in
             await self?.refreshTeamsScreenCaptureNow()
         }

@@ -123,7 +123,11 @@ private struct CaptionChangeButton: View {
 struct CaptionWordEditTarget: Identifiable {
     let lineID: UUID
     let part: CaptionReviewPart
-    var id: UUID { lineID }
+    struct ID: Hashable {
+        let line: UUID
+        let part: Int
+    }
+    var id: ID { ID(line: lineID, part: part.id) }
 }
 
 struct CaptionWordEditor: View {
@@ -216,7 +220,7 @@ private struct CaptionWordLayout: Layout {
     }
 }
 
-private extension View {
+extension View {
     @ViewBuilder
     func captionActionIdentifier(_ id: String) -> some View {
         #if DEBUG

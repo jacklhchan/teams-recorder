@@ -3,6 +3,14 @@ import XCTest
 
 @MainActor
 final class RecordDashboardPresentationTests: XCTestCase {
+    func testNormalPublicationStaysInRecoveryWithoutFlashingWarningOnRecord() {
+        let publishing = RecordingPublicationPresentation(stateText: "Publishing", pendingCount: 1, waitingCount: 0, needsAttentionCount: 0)
+        XCTAssertEqual(publishing.retainedLocalCount, 1)
+        XCTAssertEqual(publishing.dashboardRetainedCount, 0)
+        let mixed = RecordingPublicationPresentation(stateText: "Needs attention", pendingCount: 3, waitingCount: 1, needsAttentionCount: 2)
+        XCTAssertEqual(mixed.dashboardRetainedCount, 3)
+    }
+
     func testDismissingOldAttentionDoesNotHideNewOrPendingRecordings() {
         let first = RecoveryCenterItem(id: UUID(), source: .manual, createdAt: .now, state: .needsAttention, safeStatusText: "", canRetry: false)
         let second = RecoveryCenterItem(id: UUID(), source: .manual, createdAt: .now, state: .needsAttention, safeStatusText: "", canRetry: false)

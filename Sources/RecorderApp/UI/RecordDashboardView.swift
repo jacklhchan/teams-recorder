@@ -3,7 +3,9 @@ import SwiftUI
 struct RecordDashboardView: View {
     @ObservedObject var model: AppModel
     let openCaptureSettings: () -> Void
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
+    @Environment(\.recorderReduceMotionOverride) private var motionOverride
+    private var reduceMotion: Bool { motionOverride ?? systemReduceMotion }
     @AppStorage("recordDashboardAcknowledgedAttention") private var acknowledgedAttention = ""
 
     var body: some View {
@@ -79,7 +81,7 @@ struct RecordDashboardView: View {
                     )
                 }
                 let acknowledgmentKey = model.recoveryCenterSnapshot.dashboardAcknowledgmentKey
-                if model.recordingPublicationPresentation.retainedLocalCount > 0 && acknowledgmentKey != acknowledgedAttention {
+                if model.recordingPublicationPresentation.dashboardRetainedCount > 0 && acknowledgmentKey != acknowledgedAttention {
                     RecordDashboardPendingPublicationBanner(model: model, dismiss: acknowledgmentKey.map { key in
                         { acknowledgedAttention = key }
                     })
@@ -447,13 +449,13 @@ private struct RecordDashboardPendingPublicationBanner: View {
     var body: some View {
         let publication = model.recordingPublicationPresentation
         VStack(alignment: .leading, spacing: 8) {
-            Label("\(retainedCopyText(for: publication.retainedLocalCount))", systemImage: "externaldrive.badge.exclamationmark")
+            Label("\(retainedCopyText(for: publication.dashboardRetainedCount))", systemImage: "externaldrive.badge.exclamationmark")
                 .font(.callout.weight(.semibold))
             Text(publication.stateText)
                 .font(.caption)
                 .foregroundStyle(.secondary)
             HStack {
-                if publication.pendingCount + publication.waitingCount > 0 {
+                if publication.waitingCount > 0 || model.recoveryCenterSnapshot.items.contains(where: \.canRetry) {
                     Button("Retry Now", action: model.retryPendingRecordings)
                         .accessibilityIdentifier(RecorderActionID.storageRetry)
                         .background(RecorderDestinationAccessibilityMarker(
@@ -481,7 +483,7 @@ private struct RecordDashboardPendingPublicationBanner: View {
         ))
         .background(RecorderDestinationAccessibilityMarker(
             identifier: "\(RecorderActionID.storagePendingBanner).retained-copy",
-            label: retainedCopyText(for: publication.retainedLocalCount)
+            label: retainedCopyText(for: publication.dashboardRetainedCount)
         ))
     }
 
@@ -494,7 +496,9 @@ private struct RecordDashboardHeader: View {
     let status: String
     let isRecording: Bool
     let startedAt: Date?
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
+    @Environment(\.recorderReduceMotionOverride) private var motionOverride
+    private var reduceMotion: Bool { motionOverride ?? systemReduceMotion }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {

@@ -64,21 +64,22 @@ struct CompactCaptionCard: View {
     let confirmed: String
     let partial: String
     let status: String
+    var speakerLabels: [String] = []
     let expand: () -> Void
 
-    static func latestLine(confirmed: String, partial: String) -> (speaker: String, text: String) {
+    static func latestLine(confirmed: String, partial: String, speakerLabels: [String] = []) -> (speaker: String, text: String) {
         let source = partial.isEmpty ? confirmed : partial
         var last = source[...]
         while last.last?.isNewline == true { last = last.dropLast() }
         let line = last.lastIndex(of: "\n").map { last[last.index(after: $0)...] } ?? last
-        for speaker in ["我", "對方"] where line.hasPrefix(speaker + "：") {
+        for speaker in ["我", "對方"] + speakerLabels where line.hasPrefix(speaker + "：") {
             return (speaker, LiveCaptionPresentation.display(String(line.dropFirst(speaker.count + 1))))
         }
         return ("", LiveCaptionPresentation.display(String(line)))
     }
 
     var body: some View {
-        let latest = Self.latestLine(confirmed: confirmed, partial: partial)
+        let latest = Self.latestLine(confirmed: confirmed, partial: partial, speakerLabels: speakerLabels)
         Button(action: expand) {
             HStack(alignment: .center, spacing: 11) {
                 Image(systemName: "waveform")

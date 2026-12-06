@@ -87,7 +87,8 @@ final class AppModelTeamsAutoMeetingTests: XCTestCase {
         for _ in 0..<2 {
             await fixture.model.refreshTeamsScreenCaptureNow()
         }
-        fixture.source.teamsWindows = []
+        fixture.source.processAudio = .idle
+        fixture.source.teamsWindows = [localTeamsWindow(id: 88, title: "Calendar | Microsoft Teams")]
 
         for _ in 0..<30 {
             await fixture.model.refreshTeamsScreenCaptureNow()
@@ -140,6 +141,7 @@ final class AppModelTeamsAutoMeetingTests: XCTestCase {
         )
         fixture.model.availableCaptureApplications = [teamsApplication]
         fixture.model.resolvedCaptureSelection = .application(teamsApplication)
+        fixture.source.processAudio = .duplex
         fixture.source.teamsWindows = [localTeamsWindow(id: 71)]
         fixture.model.setTeamsAutoMeetingEnabled(true)
         await waitUntil {
@@ -150,6 +152,7 @@ final class AppModelTeamsAutoMeetingTests: XCTestCase {
             await fixture.model.refreshTeamsScreenCaptureNow()
         }
         fixture.model.cancelTeamsAutoMeetingCountdown()
+        fixture.source.processAudio = .idle
         XCTAssertEqual(
             fixture.model.teamsAutoMeetingState,
             .suppressedUntilMeetingEnd
@@ -159,14 +162,15 @@ final class AppModelTeamsAutoMeetingTests: XCTestCase {
             id: 71,
             title: "Calendar | pccw.com | Microsoft Teams"
         )]
-        for _ in 0..<30 {
-            await fixture.model.refreshTeamsScreenCaptureNow()
-        }
+        // A brief return to the same Teams calendar is enough to clear a skip
+        // before the next meeting starts on that same window identity.
+        await fixture.model.refreshTeamsScreenCaptureNow()
         XCTAssertEqual(
             fixture.model.teamsAutoMeetingState,
             .waitingForMeeting
         )
 
+        fixture.source.processAudio = .duplex
         fixture.source.teamsWindows = [localTeamsWindow(
             id: 71,
             title: "Second sync | pccw.com | Microsoft Teams"
@@ -178,6 +182,61 @@ final class AppModelTeamsAutoMeetingTests: XCTestCase {
             fixture.model.teamsAutoMeetingState,
             .startCountdown(secondsRemaining: 5)
         )
+    }
+
+    func testAllSystemAudioDetectsTeamsButAnotherSelectedAppDoesNot() async {
+        let fixture = makeRecordingFixture()
+        let teams = CaptureApplication(processID: 42, bundleIdentifier: "com.microsoft.teams2", name: "Teams")
+        let other = CaptureApplication(processID: 54, bundleIdentifier: "com.example.Unrelated", name: "Other")
+        fixture.source.discoverableApplications = [teams, other]
+        fixture.model.availableCaptureApplications = [teams, other]
+        fixture.model.resolvedCaptureSelection = .allSystemAudio
+        fixture.source.teamsWindows = [localTeamsWindow(id: 10)]
+        fixture.source.processAudio = .idle
+        fixture.model.setTeamsAutoMeetingEnabled(true)
+        for _ in 0..<4 { await fixture.model.refreshTeamsScreenCaptureNow() }
+        XCTAssertEqual(fixture.model.teamsAutoMeetingState, .waitingForMeeting)
+        fixture.source.processAudio = .duplex
+        for _ in 0..<3 { await fixture.model.refreshTeamsScreenCaptureNow() }
+        XCTAssertEqual(fixture.model.teamsAutoMeetingState, .startCountdown(secondsRemaining: 5))
+        await waitUntil { fixture.model.sourceControlsEnabled }
+        fixture.model.selectCaptureMode(.selectedApplication)
+        await waitUntil { fixture.model.sourceControlsEnabled }
+        fixture.model.selectCaptureApplication(bundleIdentifier: other.bundleIdentifier)
+        await waitUntil { fixture.model.sourceControlsEnabled }
+        for _ in 0..<4 { await fixture.model.refreshTeamsScreenCaptureNow() }
+        XCTAssertEqual(fixture.model.resolvedCaptureSelection, .application(other))
+        XCTAssertFalse(fixture.engine.isRecording)
+        XCTAssertEqual(fixture.model.teamsAutoMeetingState, .waitingForMeeting)
+    }
+
+    func testTrueLeaveStopsWhileTheTeamsAppRemainsOpen() async {
+        let fixture = makeRecordingFixture()
+        let teams = CaptureApplication(processID: 42, bundleIdentifier: "com.microsoft.teams2", name: "Teams")
+        fixture.model.captureSelection = .init(mode: .selectedApplication, selectedBundleIdentifier: teams.bundleIdentifier)
+        fixture.model.resolvedCaptureSelection = .application(teams)
+        fixture.model.availableCaptureApplications = [teams]
+        fixture.source.teamsWindows = [localTeamsWindow(id: 17)]
+        fixture.model.setTeamsAutoMeetingEnabled(true)
+        await waitUntil { fixture.model.teamsLocalMeetingDetectionState == .confirming(secondsRemaining: 2) }
+        for _ in 0..<2 { await fixture.model.refreshTeamsScreenCaptureNow() }
+        await fire(fixture.ticker, count: 5)
+        await waitUntil { fixture.engine.isRecording && !fixture.model.isCaptureLifecycleWorking }
+        fixture.source.processAudio = .idle
+        fixture.source.teamsWindows = [localTeamsWindow(id: 17, title: "行事曆 | Microsoft Teams")]
+        for _ in 0..<30 { await fixture.model.refreshTeamsScreenCaptureNow() }
+        await waitUntil { !fixture.engine.isRecording }
+        XCTAssertEqual(fixture.source.stopCount, 1)
+    }
+
+    func testMissingDestinationBlocksAutomaticStartWithoutOpeningCapture() async {
+        let fixture = makeRecordingFixture(hasDestinationIdentity: false)
+        fixture.model.setTeamsAutoMeetingEnabled(true)
+        emitMeeting(true, in: fixture)
+        await fire(fixture.ticker, count: 5)
+        await waitUntil { if case .startBlocked = fixture.model.teamsAutoMeetingState { return true }; return false }
+        XCTAssertEqual(fixture.source.startCount, 0)
+        XCTAssertFalse(fixture.engine.isRecording)
     }
 
     func testAutoModeDefaultsOffAndPersistsChanges() {
@@ -1080,6 +1139,7 @@ final class AppModelTeamsAutoMeetingTests: XCTestCase {
 
     private func makeRecordingFixture(
         initialOutputFolder: URL? = nil,
+        hasDestinationIdentity: Bool = true,
         storageProvider: AutoMeetingStorageProvider = .normal,
         storageMonitorTick: @escaping @Sendable () async -> Void = {
             try? await Task.sleep(for: .seconds(3_600))
@@ -1126,7 +1186,7 @@ final class AppModelTeamsAutoMeetingTests: XCTestCase {
             withIntermediateDirectories: true,
             attributes: [.posixPermissions: 0o700]
         )
-        let destinationStore = AutoMeetingDestinationStore(url: fixtureOutputFolder)
+        let destinationStore = AutoMeetingDestinationStore(url: fixtureOutputFolder, hasIdentity: hasDestinationIdentity)
         let publication = AutoMeetingPublicationCoordinator()
         let source = AutoMeetingRecordingCaptureSource()
         let writer = AutoMeetingRecordingWriter()
@@ -1373,7 +1433,10 @@ private final class AutoMeetingDestinationStore: RecordingDestinationStoring {
     private(set) var currentIdentity: RecordingDestinationIdentity? = .init(id: UUID())
     private var url: URL
 
-    init(url: URL) { self.url = url }
+    init(url: URL, hasIdentity: Bool = true) {
+        self.url = url
+        if !hasIdentity { currentIdentity = nil }
+    }
 
     func restore(defaultURL: URL) -> RecordingDestinationSelection {
         .init(identity: currentIdentity, url: url, state: .ready)
@@ -1567,10 +1630,14 @@ private final class AutoMeetingRecordingCaptureSource: CaptureSourceProtocol {
     private let stopLock = NSLock()
     private var stopCountStorage = 0
 
+    var discoverableApplications: [CaptureApplication] = []
     func refreshContent() async throws -> [CaptureApplication] {
         _ = await refreshPauseGate.waitIfRequested()
-        return []
+        return discoverableApplications
     }
+
+    var processAudio = TeamsProcessAudioActivity.duplex
+    func teamsAudioActivity(processID: pid_t) async -> TeamsProcessAudioActivity { processAudio }
 
     func refreshTeamsWindows() async throws -> [TeamsWindowSnapshot] {
         teamsRefreshCountLock.withLock { teamsRefreshCountStorage += 1 }

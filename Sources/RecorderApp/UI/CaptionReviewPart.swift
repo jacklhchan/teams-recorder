@@ -108,9 +108,16 @@ struct CaptionReviewPart: Identifiable, Equatable {
 }
 
 struct CaptionReviewLine: Identifiable, Equatable {
-    let id = UUID()
+    let id: UUID
     let prefix: String
     var parts: [CaptionReviewPart]
+
+    init(id: UUID = UUID(), prefix: String, parts: [CaptionReviewPart]) {
+        self.id = id
+        self.prefix = prefix
+        self.parts = parts
+    }
+
     var text: String { prefix + parts.map(\.text).joined() }
 }
 

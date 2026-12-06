@@ -104,7 +104,7 @@ final class TeamsAutoMeetingCoordinator {
 
     func handleMeetingState(isInMeeting: Bool) {
         self.isInMeeting = isInMeeting
-        guard isEnabled else { return }
+        guard isEnabled, automaticStopPhase != .committed else { return }
 
         if isInMeeting {
             switch state {
@@ -142,8 +142,7 @@ final class TeamsAutoMeetingCoordinator {
 
     func handleConfirmedMeetingEnd() {
         isInMeeting = false
-        guard isEnabled else { return }
-
+        guard isEnabled, automaticStopPhase != .committed else { return }
         switch state {
         case .startCountdown:
             invalidateTimer()
@@ -151,8 +150,13 @@ final class TeamsAutoMeetingCoordinator {
         case .starting:
             state = .waitingForMeeting
             onCommand?(.cancelAutomaticStart)
-        case .automaticRecording:
+        case .automaticRecording, .stopCountdown:
+            let suppressStop = suppressesStopCommandUntilEndDebounce
             invalidateTimer()
+            if suppressStop {
+                state = .waitingForMeeting
+                return
+            }
             automaticStopPhase = .committed
             onCommand?(.stopRecording)
         case .suppressedUntilMeetingEnd, .startBlocked, .startFailed:

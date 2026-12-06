@@ -146,6 +146,7 @@ final class AppModelScreenCaptureTests: XCTestCase {
             windows: [teamsWindow(id: 72)],
             autoMeetingEnabled: true
         )
+        fixture.source.processAudio = .duplex
         await selectTeams(in: fixture)
         for _ in 0..<2 {
             await fixture.model.refreshTeamsScreenCaptureNow()
@@ -2146,6 +2147,8 @@ private final class StorageTestCaptureSource: CaptureSourceProtocol {
     }
 
     func refreshContent() async throws -> [CaptureApplication] { applications }
+    var processAudio = TeamsProcessAudioActivity.unknown
+    func teamsAudioActivity(processID: pid_t) async -> TeamsProcessAudioActivity { processAudio }
     func refreshTeamsWindows() async throws -> [TeamsWindowSnapshot] {
         teamsRefreshCount += 1
         if pauseNextTeamsRefresh {

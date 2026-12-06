@@ -15,7 +15,9 @@ struct RecorderSidebar: View {
     @Binding var selection: RecorderDestination
     let outputFolder: URL
     let storageWarning: String?
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
+    @Environment(\.recorderReduceMotionOverride) private var motionOverride
+    private var reduceMotion: Bool { motionOverride ?? systemReduceMotion }
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     @Environment(\.recorderColorSchemeContrastOverride)
     private var contrastOverride

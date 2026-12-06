@@ -350,15 +350,13 @@ struct TranscriptEditorView: View {
                 identifier: "recorder.transcript.detail.root"
             )
         )
-        .onAppear {
+        .task(id: session.folderURL) {
             text = TranscriptEditorDraft.loadedText(
                 existing: text,
                 hasLoaded: hasLoadedDraft,
                 load: load
             )
             hasLoadedDraft = true
-        }
-        .task(id: session.folderURL) {
             let folder = session.folderURL
             let baseline = text
             let report = await Task.detached(priority: .utility) {
@@ -407,8 +405,13 @@ struct TranscriptEditorView: View {
                     .foregroundStyle(palette.secondary)
             }
             Spacer(minLength: 4)
+            if displayedSession.isFavorite {
+                Image(systemName: "star.fill")
+                    .foregroundStyle(.yellow)
+                    .accessibilityLabel("Favorite")
+            }
             Button { editDetails(displayedSession) } label: {
-                Image(systemName: displayedSession.isFavorite ? "star.fill" : "pencil")
+                Image(systemName: "pencil")
             }
             .buttonStyle(.borderless)
             .help("Edit recording details")

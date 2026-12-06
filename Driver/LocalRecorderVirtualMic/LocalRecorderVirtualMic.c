@@ -190,8 +190,11 @@ typedef struct LocalRecorderVirtualMicClientState
 	_Atomic(UInt32)						mReaders;
 	_Atomic(VMConsumerHandle*)			mConsumer;
 	UInt32								mStartCount;
-	uid_t mOwner;
-	_Atomic(UInt64) mConsoleGeneration;
+	_Atomic(uid_t) mOwner;
+    _Atomic(UInt64) mEpoch;  // Incremented on slot reuse.
+    bool mConnecting;       // gDevice_IOMutex
+    VMConsumerHandle *mRetired; // Detached handle still held by an RT reader.
+    _Atomic(UInt64) mConsoleGeneration;
 } LocalRecorderVirtualMicClientState;
 
 static LocalRecorderVirtualMicClientState	gDevice_IOClients[kDevice_MaxIOClients]	= { 0 };
@@ -1579,7 +1582,9 @@ static OSStatus	LocalRecorderVirtualMic_GetBoxPropertyData(AudioServerPlugInDriv
 		case kAudioBoxPropertyDeviceList:
 			//	This is used to indicate which devices came from this box
 			pthread_mutex_lock(&gPlugIn_StateMutex);
-			if(gBox_Acquired)
+			const bool acquired = gBox_Acquired;
+			pthread_mutex_unlock(&gPlugIn_StateMutex);
+			if(acquired)
 			{
 				FailWithAction(inDataSize < sizeof(AudioObjectID), theAnswer = kAudioHardwareBadPropertySizeError, Done, "LocalRecorderVirtualMic_GetBoxPropertyData: not enough space for the return value of kAudioBoxPropertyDeviceList for the box");
 				*((AudioObjectID*)outData) = kObjectID_Device;
@@ -1589,7 +1594,6 @@ static OSStatus	LocalRecorderVirtualMic_GetBoxPropertyData(AudioServerPlugInDriv
 			{
 				*outDataSize = 0;
 			}
-			pthread_mutex_unlock(&gPlugIn_StateMutex);
 			break;
 
 		default:
@@ -3720,23 +3724,74 @@ static LocalRecorderVirtualMicClientState*	LocalRecorderVirtualMic_FindAvailable
 	return NULL;
 }
 
-static void	LocalRecorderVirtualMic_AttachConsumer(LocalRecorderVirtualMicClientState* inClientState)
-{
-	VMConsumerHandle* theConsumer = NULL;
-	const UInt64 generation = atomic_load_explicit(&gConsoleGeneration, memory_order_acquire);
-	if(inClientState->mOwner == (uid_t)-1 ||
-	   inClientState->mOwner != atomic_load_explicit(&gConsoleOwner, memory_order_acquire)) return;
-	VMStatus theStatus = VMConsumerCreateForUser(
-		VM_DEFAULT_SHARED_MEMORY_NAME,
-		VM_SAMPLE_RATE, inClientState->mOwner,
-		&theConsumer
-	);
+// The realtime reader pins its slot before loading mConsumer. Publish/remove the
+// pointer and check the pin count in the same sequentially consistent order.
+static VMConsumerHandle *TakeRetiredIfIdle(LocalRecorderVirtualMicClientState *slot) {
+    if (atomic_load(&slot->mReaders) != 0) return NULL;
+    VMConsumerHandle *retired = slot->mRetired;
+    slot->mRetired = NULL;
+    return retired;
+}
 
-	if(theStatus == VM_STATUS_OK)
-	{
-		atomic_store_explicit(&inClientState->mConsoleGeneration, generation, memory_order_release);
-		atomic_store_explicit(&inClientState->mConsumer, theConsumer, memory_order_release);
-	}
+typedef struct {
+    LocalRecorderVirtualMicClientState *slot;
+    UInt64 epoch;
+    UInt64 consoleGeneration;
+    UInt32 clientID;
+    uid_t owner;
+} ConsumerConnection;
+
+// Caller holds gDevice_IOMutex. No second mapping is published before retirement.
+static ConsumerConnection ReserveConnection(LocalRecorderVirtualMicClientState *slot) {
+    ConsumerConnection request = {0};
+    const uid_t owner = atomic_load(&slot->mOwner);
+    if (slot->mStartCount && !slot->mConnecting && !atomic_load(&slot->mConsumer) &&
+        !slot->mRetired && owner != (uid_t)-1 && owner == atomic_load(&gConsoleOwner)) {
+        slot->mConnecting = true;
+        request = (ConsumerConnection){slot, atomic_load(&slot->mEpoch), atomic_load(&gConsoleGeneration),
+                                       atomic_load(&slot->mClientID), owner};
+    }
+    return request;
+}
+
+#ifdef LOCAL_RECORDER_VIRTUAL_MIC_TESTING
+typedef void (*AttachHook)(UInt32);
+static _Atomic(AttachHook) gAttachHook;
+void LocalRecorderVirtualMic_TestSetAttachHook(AttachHook hook) { atomic_store(&gAttachHook, hook); }
+#endif
+
+// Console lookup and broker IPC run outside the HAL state lock. A late result
+// from a stopped/reused client or a previous console login is discarded.
+static void CompleteConnection(ConsumerConnection request) {
+    if (!request.slot) return;
+#ifdef LOCAL_RECORDER_VIRTUAL_MIC_TESTING
+    AttachHook hook = atomic_load(&gAttachHook);
+    if (hook) hook(request.clientID);
+#endif
+    VMConsumerHandle *consumer = NULL;
+    VMConsumerCreateForUser(VM_DEFAULT_SHARED_MEMORY_NAME, VM_SAMPLE_RATE, request.owner, &consumer);
+    pthread_mutex_lock(&gDevice_IOMutex);
+    LocalRecorderVirtualMicClientState *slot = request.slot;
+    if (atomic_load(&slot->mEpoch) == request.epoch) {
+        slot->mConnecting = false;
+        if (consumer && slot->mStartCount && atomic_load(&gConsoleGeneration) == request.consoleGeneration &&
+            atomic_load(&gConsoleOwner) == request.owner) {
+            atomic_store(&slot->mConsoleGeneration, request.consoleGeneration);
+            atomic_store(&slot->mConsumer, consumer);
+            consumer = NULL;
+        }
+    }
+    pthread_mutex_unlock(&gDevice_IOMutex);
+    VMConsumerDestroy(consumer);
+}
+
+static void CancelReconnectTimerIfIdle(void) {
+    if (gDevice_IOIsRunning || !gDevice_ConsumerReconnectTimer) return;
+    for (UInt32 index = 0; index < kDevice_MaxIOClients; ++index)
+        if (gDevice_IOClients[index].mRetired) return;
+    dispatch_source_cancel(gDevice_ConsumerReconnectTimer);
+    dispatch_release(gDevice_ConsumerReconnectTimer);
+    gDevice_ConsumerReconnectTimer = NULL;
 }
 
 static void	LocalRecorderVirtualMic_EnsureConsumerReconnectTimer(void)
@@ -3773,26 +3828,23 @@ static void	LocalRecorderVirtualMic_EnsureConsumerReconnectTimer(void)
 	);
 	dispatch_source_set_event_handler(theTimer, ^
 	{
-		pthread_mutex_lock(&gDevice_IOMutex);
-		for(UInt32 theIndex = 0; theIndex < kDevice_MaxIOClients; ++theIndex)
-		{
-			LocalRecorderVirtualMicClientState* theClientState = &gDevice_IOClients[theIndex];
-			if(atomic_load_explicit(&theClientState->mIsActive, memory_order_acquire) == 0) continue;
-			VMConsumerHandle* current = atomic_load_explicit(&theClientState->mConsumer, memory_order_acquire);
-			if(current != NULL && (VMConsumerNeedsReconnect(current) ||
-			   atomic_load(&theClientState->mConsoleGeneration) != atomic_load(&gConsoleGeneration))) {
-				// Retire the old mapping after the last RT reader releases it.
-				atomic_store_explicit(&theClientState->mIsActive, 0, memory_order_seq_cst);
-				while(atomic_load_explicit(&theClientState->mReaders, memory_order_seq_cst) != 0) sched_yield();
-				atomic_store_explicit(&theClientState->mConsumer, NULL, memory_order_release);
-				VMConsumerDestroy(current);
-				atomic_store_explicit(&theClientState->mIsActive, 1, memory_order_seq_cst);
-				current = NULL;
-			}
-			if(current == NULL) LocalRecorderVirtualMic_AttachConsumer(theClientState);
-
-		}
-		pthread_mutex_unlock(&gDevice_IOMutex);
+        for (UInt32 index = 0; index < kDevice_MaxIOClients; ++index) {
+            LocalRecorderVirtualMicClientState *slot = &gDevice_IOClients[index];
+            pthread_mutex_lock(&gDevice_IOMutex);
+            VMConsumerHandle *current = atomic_load(&slot->mConsumer);
+            if (current && (atomic_load(&slot->mConsoleGeneration) != atomic_load(&gConsoleGeneration) ||
+                            VMConsumerNeedsReconnect(current))) { // nonblocking poll
+                slot->mRetired = atomic_exchange(&slot->mConsumer, NULL);
+            }
+            VMConsumerHandle *retired = TakeRetiredIfIdle(slot);
+            ConsumerConnection request = ReserveConnection(slot);
+            pthread_mutex_unlock(&gDevice_IOMutex);
+            VMConsumerDestroy(retired);
+            CompleteConnection(request);
+        }
+        pthread_mutex_lock(&gDevice_IOMutex);
+        CancelReconnectTimerIfIdle();
+        pthread_mutex_unlock(&gDevice_IOMutex);
 	});
 
 	gDevice_ConsumerReconnectTimer = theTimer;
@@ -3809,6 +3861,7 @@ static OSStatus	LocalRecorderVirtualMic_StartIO(AudioServerPlugInDriverRef inDri
 
 	//	declare the local variables
 	OSStatus theAnswer = 0;
+    ConsumerConnection request = {0};
 	LocalRecorderVirtualMicClientState* theClientState = NULL;
 
 	//	check the arguments
@@ -3835,14 +3888,6 @@ static OSStatus	LocalRecorderVirtualMic_StartIO(AudioServerPlugInDriverRef inDri
 			}
 			else
 			{
-				if(atomic_load_explicit(&theClientState->mConsumer, memory_order_acquire) == NULL)
-				{
-					LocalRecorderVirtualMic_AttachConsumer(theClientState);
-					if(atomic_load_explicit(&theClientState->mConsumer, memory_order_acquire) == NULL)
-					{
-						LocalRecorderVirtualMic_EnsureConsumerReconnectTimer();
-					}
-				}
 				++theClientState->mStartCount;
 			}
 		}
@@ -3861,17 +3906,15 @@ static OSStatus	LocalRecorderVirtualMic_StartIO(AudioServerPlugInDriverRef inDri
 				for(RegisteredClient *client = gRegisteredClients; client; client = client->next) {
 					if(client->clientID == inClientID) { theClientState->mOwner = client->owner; break; }
 				}
-				LocalRecorderVirtualMic_AttachConsumer(theClientState);
-				atomic_store_explicit(&theClientState->mIsActive, 1, memory_order_release);
-				if(atomic_load_explicit(&theClientState->mConsumer, memory_order_acquire) == NULL)
-				{
-					LocalRecorderVirtualMic_EnsureConsumerReconnectTimer();
-				}
+                atomic_fetch_add(&theClientState->mEpoch, 1);
+                theClientState->mConnecting = false;
+                atomic_store(&theClientState->mIsActive, 1);
 			}
 		}
 
 		if(theAnswer == 0)
 		{
+            request = ReserveConnection(theClientState);
 			LocalRecorderVirtualMic_EnsureConsumerReconnectTimer();
 			if(gDevice_IOIsRunning == 0)
 			{
@@ -3886,6 +3929,7 @@ static OSStatus	LocalRecorderVirtualMic_StartIO(AudioServerPlugInDriverRef inDri
 	}
 
 	pthread_mutex_unlock(&gDevice_IOMutex);
+    CompleteConnection(request);
 
 Done:
 	return theAnswer;
@@ -3919,31 +3963,18 @@ static OSStatus	LocalRecorderVirtualMic_StopIO(AudioServerPlugInDriverRef inDriv
 
 		if(theClientState->mStartCount == 0)
 		{
-			//	Prevent new realtime readers from acquiring this slot, then wait only for readers
-			//	that already completed the acquire/recheck handshake.
-			atomic_store_explicit(&theClientState->mIsActive, 0, memory_order_seq_cst);
-			while(atomic_load_explicit(&theClientState->mReaders, memory_order_seq_cst) != 0)
-			{
-				sched_yield();
-			}
-
-			theConsumer = atomic_exchange_explicit(
-				&theClientState->mConsumer,
-				NULL,
-				memory_order_acq_rel
-			);
-			atomic_store_explicit(&theClientState->mClientID, 0, memory_order_relaxed);
-			VMConsumerDestroy(theConsumer);
+			// Unpublish before checking readers. If the RT thread still has the
+            // previous mapping pinned, the utility timer reclaims it on a later tick.
+            atomic_store(&theClientState->mIsActive, 0);
+            VMConsumerHandle *current = atomic_exchange(&theClientState->mConsumer, NULL);
+            if (current) theClientState->mRetired = current;
+            theConsumer = TakeRetiredIfIdle(theClientState);
 		}
 	}
 
-	if(gDevice_IOIsRunning == 0 && gDevice_ConsumerReconnectTimer != NULL) {
-		dispatch_source_cancel(gDevice_ConsumerReconnectTimer);
-		dispatch_release(gDevice_ConsumerReconnectTimer);
-		gDevice_ConsumerReconnectTimer = NULL;
-	}
-
-	pthread_mutex_unlock(&gDevice_IOMutex);
+    CancelReconnectTimerIfIdle();
+    pthread_mutex_unlock(&gDevice_IOMutex);
+    VMConsumerDestroy(theConsumer);
 
 Done:
 	return theAnswer;
@@ -4072,6 +4103,7 @@ static OSStatus	LocalRecorderVirtualMic_DoIOOperation(AudioServerPlugInDriverRef
 		for(UInt32 theIndex = 0; theIndex < kDevice_MaxIOClients; ++theIndex)
 		{
 			LocalRecorderVirtualMicClientState* theClientState = &gDevice_IOClients[theIndex];
+			const UInt64 epoch = atomic_load(&theClientState->mEpoch);
 			if((atomic_load_explicit(&theClientState->mIsActive, memory_order_seq_cst) == 0) ||
 				(atomic_load_explicit(&theClientState->mClientID, memory_order_relaxed) != inClientID))
 			{
@@ -4084,9 +4116,9 @@ static OSStatus	LocalRecorderVirtualMic_DoIOOperation(AudioServerPlugInDriverRef
 			{
 				VMConsumerHandle* theConsumer = atomic_load_explicit(
 					&theClientState->mConsumer,
-					memory_order_acquire
+					memory_order_seq_cst
 				);
-				if(theConsumer != NULL && theClientState->mOwner == atomic_load(&gConsoleOwner) &&
+				if(theConsumer != NULL && epoch == atomic_load(&theClientState->mEpoch) && theClientState->mOwner == atomic_load(&gConsoleOwner) &&
 				   atomic_load(&theClientState->mConsoleGeneration) == atomic_load(&gConsoleGeneration))
 				{
 					UInt32 theFramesRead = 0;
@@ -4098,6 +4130,7 @@ static OSStatus	LocalRecorderVirtualMic_DoIOOperation(AudioServerPlugInDriverRef
 						&theFramesRead
 					);
 					if((theStatus != VM_STATUS_OK) || (theFramesRead != inIOBufferFrameSize) ||
+                       epoch != atomic_load(&theClientState->mEpoch) || !atomic_load(&theClientState->mIsActive) ||
 					   theClientState->mOwner != atomic_load(&gConsoleOwner) ||
 					   atomic_load(&theClientState->mConsoleGeneration) != atomic_load(&gConsoleGeneration))
 					{

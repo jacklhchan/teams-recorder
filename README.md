@@ -236,6 +236,13 @@ In the recording view, choose the **Spoken language** before starting Live Trans
 Both Qwen HK engines accept Cantonese (the default), English and Mandarin.
 The app remembers the choice and uses it for both speakers and optional AI review
 throughout that caption session. For Hong Kong Cantonese mixed with English, choose Cantonese.
+
+Run `scripts/install-live-speaker-model.sh` once after installing the local speech runtime
+to enable meeting-local speaker labels. It installs the checksum-pinned Chinese–English
+CAM++ model into Application Support. During live captions, click a numbered remote
+speaker label to rename that speaker for the meeting. Short or uncertain turns keep
+the generic label. Voice embeddings stay in worker memory and expire with the worker.
+
 The model authors evaluated Cantonese and Cantonese–English speech. See the
 [1.7B model card](https://huggingface.co/koelony/Qwen3-ASR-1.7B-Cantonese-HK) and
 [0.6B model card](https://huggingface.co/koelony/Qwen3-ASR-0.6B-Cantonese-HK).

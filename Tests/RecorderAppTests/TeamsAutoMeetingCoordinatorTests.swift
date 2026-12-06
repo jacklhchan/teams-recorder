@@ -17,6 +17,8 @@ final class TeamsAutoMeetingCoordinatorTests: XCTestCase {
         coordinator.automaticStartSucceeded()
 
         coordinator.handleConfirmedMeetingEnd()
+        coordinator.handleConfirmedMeetingEnd()
+        coordinator.handleMeetingState(isInMeeting: false)
 
         XCTAssertEqual(commands, [.startRecording, .stopRecording])
         XCTAssertFalse(coordinator.hasPendingTimer)
@@ -35,6 +37,27 @@ final class TeamsAutoMeetingCoordinatorTests: XCTestCase {
 
         XCTAssertEqual(coordinator.state, .waitingForMeeting)
         XCTAssertEqual(commands, [])
+    }
+
+    @MainActor
+    func testConfirmedEndDuringDebounceSendsOnlyTheUnsuppressedStopOnce() async {
+        for suppress in [false, true] {
+            let ticker = ManualAutoMeetingTicker()
+            let coordinator = TeamsAutoMeetingCoordinator(startCountdownSeconds: 1, tick: { await ticker.waitForTick() })
+            var commands: [TeamsAutoMeetingCommand] = []
+            coordinator.onCommand = { commands.append($0) }
+            coordinator.setEnabled(true)
+            coordinator.handleMeetingState(isInMeeting: true)
+            await ticker.fireAndWaitForAcknowledgement()
+            coordinator.automaticStartSucceeded()
+            coordinator.handleMeetingState(isInMeeting: false)
+            if suppress { coordinator.suppressUntilMeetingEnd() }
+            coordinator.handleConfirmedMeetingEnd()
+            coordinator.handleConfirmedMeetingEnd()
+            coordinator.handleMeetingState(isInMeeting: false)
+            XCTAssertFalse(coordinator.hasPendingTimer)
+            XCTAssertEqual(commands, suppress ? [.startRecording] : [.startRecording, .stopRecording])
+        }
     }
 
     @MainActor

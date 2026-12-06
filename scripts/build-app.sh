@@ -149,6 +149,7 @@ cp "$ROOT_DIR/Config/PrivacyInfo.xcprivacy" "$RESOURCES_DIR/PrivacyInfo.xcprivac
 cp "$ROOT_DIR/scripts/qwen_forced_aligner.py" "$RESOURCES_DIR/qwen_forced_aligner.py"
 cp "$ROOT_DIR/scripts/qwen_live_captions.py" "$RESOURCES_DIR/qwen_live_captions.py"
 cp "$ROOT_DIR/scripts/dialogue_captions.py" "$RESOURCES_DIR/dialogue_captions.py"
+cp "$ROOT_DIR/scripts/remote_speakers.py" "$RESOURCES_DIR/remote_speakers.py"
 cp "$ROOT_DIR/scripts/your_dot_bridge.py" "$RESOURCES_DIR/your_dot_bridge.py"
 cp "$ROOT_DIR/docs/your-dot-setup.md" "$RESOURCES_DIR/your-dot-setup.md"
 

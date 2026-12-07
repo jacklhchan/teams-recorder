@@ -1392,7 +1392,15 @@ final class AppModel: ObservableObject {
         )
         guard generation == teamsScreenRefreshGeneration else { return }
         if teamsAutoMeetingEnabled {
-            applyLocalMeetingUpdate(teamsLocalMeetingDetector.observeScan(outcome, isRecording: recorder.isRecording))
+            let suppressed = teamsAutoMeetingState == .suppressedUntilMeetingEnd && !recorder.isRecording
+            let update = teamsLocalMeetingDetector.observeScan(outcome, isRecording: recorder.isRecording,
+                                                               isSuppressed: suppressed)
+            if suppressed, update.meetingTransition == false {
+                // The previous meeting's window (including a manual selection) may still exist offscreen.
+                teamsManualWindowIdentity = nil
+                recorder.resetTeamsWindowResolution()
+            }
+            applyLocalMeetingUpdate(update)
         }
         guard generation == teamsScreenRefreshGeneration else { return }
         reconcileTeamsManualWindowIdentity()

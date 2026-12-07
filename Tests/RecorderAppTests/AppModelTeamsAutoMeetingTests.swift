@@ -673,6 +673,125 @@ final class AppModelTeamsAutoMeetingTests: XCTestCase {
         XCTAssertEqual(fixture.writer.closeCount, 1)
     }
 
+    func testManualStopThenSecondMeetingWhileFirstWindowRemainsHidden() async throws {
+        let fixture = makeRecordingFixture()
+        fixture.model.setTeamsAutoMeetingEnabled(true)
+        await detectTeamsMeeting(in: fixture)
+        await fire(fixture.ticker, count: 5)
+        await waitUntil { fixture.engine.isRecording && !fixture.model.isCaptureLifecycleWorking }
+        fixture.model.startOrStop()
+        await waitUntil { !fixture.engine.isRecording && !fixture.model.isCaptureLifecycleWorking }
+
+        let hidden = localTeamsWindow(id: 71, isOnScreen: false)
+        let calendar = localTeamsWindow(id: 80, title: "Calendar | Microsoft Teams")
+        fixture.source.teamsWindows = [hidden, calendar]
+        fixture.source.processAudio = .idle
+        await fixture.model.refreshTeamsScreenCaptureNow()
+
+        // Restoring the same window, even after an idle sample, respects Stop.
+        fixture.source.teamsWindows = [localTeamsWindow(id: 71), calendar]
+        fixture.source.processAudio = .duplex
+        for _ in 0..<5 { await fixture.model.refreshTeamsScreenCaptureNow() }
+        XCTAssertEqual(fixture.model.teamsAutoMeetingState, .suppressedUntilMeetingEnd)
+        XCTAssertEqual(fixture.source.startCount, 1)
+
+        // A brief gap between calls, then a new window with the same meeting title.
+        fixture.source.teamsWindows = [hidden, calendar]
+        fixture.source.processAudio = .idle
+        await fixture.model.refreshTeamsScreenCaptureNow()
+        fixture.source.teamsWindows = [hidden, calendar, localTeamsWindow(id: 72)]
+        fixture.source.processAudio = .duplex
+        for _ in 0..<5 { await fixture.model.refreshTeamsScreenCaptureNow() }
+        guard fixture.model.teamsAutoMeetingState == .startCountdown(secondsRemaining: 5) else {
+            return XCTFail("The second meeting did not start its countdown: \(fixture.model.teamsAutoMeetingState)")
+        }
+        await fire(fixture.ticker, count: 5)
+        await waitUntil { fixture.engine.isRecording && !fixture.model.isCaptureLifecycleWorking }
+        XCTAssertEqual(fixture.model.recordingOwnership, .teamsAutomatic)
+        XCTAssertEqual(fixture.source.startCount, 2)
+        fixture.model.startOrStop()
+        await waitUntil { !fixture.engine.isRecording && !fixture.model.isCaptureLifecycleWorking }
+        let requests = fixture.publication.requests
+        XCTAssertEqual(requests.count, 2)
+        XCTAssertEqual(Set(requests.map(\.sessionDirectoryName)).count, 2)
+    }
+
+    func testStoppedMeetingRearmsAcrossPrejoinOnReusedWindowWithHiddenLeftover() async {
+        let fixture = makeRecordingFixture()
+        fixture.model.setTeamsAutoMeetingEnabled(true)
+        await detectTeamsMeeting(in: fixture)
+        fixture.model.cancelTeamsAutoMeetingCountdown()
+        let leftover = localTeamsWindow(id: 83, isOnScreen: false)
+        fixture.source.processAudio = .idle
+        fixture.source.teamsWindows = [leftover, localTeamsWindow(id: 71, title: "Meeting join | Microsoft Teams")]
+        await fixture.model.refreshTeamsScreenCaptureNow()
+        fixture.source.processAudio = .duplex
+        fixture.source.teamsWindows = [leftover, localTeamsWindow(id: 71)]
+        for _ in 0..<3 { await fixture.model.refreshTeamsScreenCaptureNow() }
+        XCTAssertEqual(fixture.model.teamsAutoMeetingState, .startCountdown(secondsRemaining: 5))
+    }
+
+    func testNewPrejoinRearmsOnlyAfterStoppedCallWindowLeavesEvenWithDuplexPreview() async {
+        let fixture = makeRecordingFixture()
+        fixture.model.setTeamsAutoMeetingEnabled(true)
+        await detectTeamsMeeting(in: fixture)
+        fixture.model.cancelTeamsAutoMeetingCountdown()
+        let join = localTeamsWindow(id: 90, title: "Meeting join | Microsoft Teams")
+        fixture.source.teamsWindows = [localTeamsWindow(id: 71), join]
+        for _ in 0..<4 { await fixture.model.refreshTeamsScreenCaptureNow() }
+        XCTAssertEqual(fixture.model.teamsAutoMeetingState, .suppressedUntilMeetingEnd)
+        fixture.source.teamsWindows = [join]
+        await fixture.model.refreshTeamsScreenCaptureNow()
+        fixture.source.teamsWindows = [localTeamsWindow(id: 90)]
+        for _ in 0..<3 { await fixture.model.refreshTeamsScreenCaptureNow() }
+        XCTAssertEqual(fixture.model.teamsAutoMeetingState, .startCountdown(secondsRemaining: 5))
+    }
+
+    func testNewCallWindowCanAppearBeforeBothAudioStreamsOpen() async {
+        let fixture = makeRecordingFixture()
+        fixture.model.setTeamsAutoMeetingEnabled(true)
+        await detectTeamsMeeting(in: fixture)
+        fixture.model.cancelTeamsAutoMeetingCountdown()
+        fixture.source.teamsWindows = []
+        fixture.source.processAudio = .idle
+        await fixture.model.refreshTeamsScreenCaptureNow()
+        fixture.source.teamsWindows = [localTeamsWindow(id: 90, title: "Meeting")]
+        fixture.source.processAudio = .active
+        await fixture.model.refreshTeamsScreenCaptureNow()
+        fixture.source.processAudio = .duplex
+        for _ in 0..<5 { await fixture.model.refreshTeamsScreenCaptureNow() }
+        XCTAssertEqual(fixture.model.teamsAutoMeetingState, .startCountdown(secondsRemaining: 5))
+    }
+
+    func testOneCalendarOnlyScanDoesNotUndoStopWhenOriginalCallReturns() async {
+        let fixture = makeRecordingFixture()
+        fixture.model.setTeamsAutoMeetingEnabled(true)
+        await detectTeamsMeeting(in: fixture)
+        fixture.model.cancelTeamsAutoMeetingCountdown()
+        fixture.source.processAudio = .idle
+        fixture.source.teamsWindows = [localTeamsWindow(id: 81, title: "Calendar | Microsoft Teams")]
+        await fixture.model.refreshTeamsScreenCaptureNow()
+        fixture.source.processAudio = .duplex
+        fixture.source.teamsWindows = [localTeamsWindow(id: 71)]
+        for _ in 0..<4 { await fixture.model.refreshTeamsScreenCaptureNow() }
+        XCTAssertEqual(fixture.model.teamsAutoMeetingState, .suppressedUntilMeetingEnd)
+    }
+
+    func testSecondWindowIsAlreadyVisibleAtFirstIdleSample() async {
+        let fixture = makeRecordingFixture()
+        fixture.model.setTeamsAutoMeetingEnabled(true)
+        await detectTeamsMeeting(in: fixture)
+        fixture.model.cancelTeamsAutoMeetingCountdown()
+        fixture.source.teamsWindows = [localTeamsWindow(id: 71, isOnScreen: false), localTeamsWindow(id: 92)]
+        for _ in 0..<4 { await fixture.model.refreshTeamsScreenCaptureNow() }
+        XCTAssertEqual(fixture.model.teamsAutoMeetingState, .suppressedUntilMeetingEnd)
+        fixture.source.processAudio = .idle
+        await fixture.model.refreshTeamsScreenCaptureNow()
+        fixture.source.processAudio = .duplex
+        for _ in 0..<5 { await fixture.model.refreshTeamsScreenCaptureNow() }
+        XCTAssertEqual(fixture.model.teamsAutoMeetingState, .startCountdown(secondsRemaining: 5))
+    }
+
 
     func testDisablingAutoTransfersActiveRecordingToManualWithoutStopping() async {
         let fixture = makeRecordingFixture()
@@ -1367,13 +1486,14 @@ final class AppModelTeamsAutoMeetingTests: XCTestCase {
 
     private func localTeamsWindow(
         id: CGWindowID,
-        title: String = "Weekly sync"
+        title: String = "Weekly sync",
+        isOnScreen: Bool = true
     ) -> TeamsWindowSnapshot {
         TeamsWindowSnapshot(
             identity: .init(processID: 42, windowID: id),
             title: title,
             frame: CGRect(x: 0, y: 0, width: 1_280, height: 720),
-            isOnScreen: true,
+            isOnScreen: isOnScreen,
             layer: 0
         )
     }

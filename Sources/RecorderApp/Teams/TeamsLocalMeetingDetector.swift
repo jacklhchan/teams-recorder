@@ -25,6 +25,7 @@ struct TeamsLocalMeetingDetector {
     private var missingCount = 0
     private var meetingIsDetected = false
     private var observedCallAudio = false
+    private var sawIdleWhileSuppressedWindowWasAway = false
     private(set) var state: TeamsLocalMeetingDetectionState = .waiting
 
     init(confirmObservations: Int = 3, endObservations: Int = 30) {
@@ -61,11 +62,17 @@ struct TeamsLocalMeetingDetector {
 
     /// The picker resolves a video target. Automation also needs evidence of a
     /// call, since chat pop-outs can have the exact same dimensions as a call.
-    mutating func observeScan(_ scan: TeamsWindowRefreshOutcome, isRecording: Bool) -> TeamsLocalMeetingUpdate {
+    mutating func observeScan(_ scan: TeamsWindowRefreshOutcome, isRecording: Bool,
+                              isSuppressed: Bool = false) -> TeamsLocalMeetingUpdate {
+        if !isSuppressed { sawIdleWhileSuppressedWindowWasAway = false }
         guard case .resolved(let resolution, let windows, let audio) = scan else {
             missingCount = 0
             if !meetingIsDetected { clearCandidate(); state = .waiting }
             return update()
+        }
+        if isSuppressed, meetingIsDetected,
+           suppressedMeetingEnded(windows: windows, audio: audio) {
+            return finishDetectedMeeting()
         }
         if case .ambiguous = resolution {
             missingCount = 0
@@ -77,7 +84,11 @@ struct TeamsLocalMeetingDetector {
                !TeamsMeetingWindowResolver.isUtilityOrPrejoinTitle(title),
                (audio == .duplex || TeamsMeetingWindowResolver.hasExplicitCallTitle(title)
                 || (meetingIsDetected && candidateIdentity == match.window.identity)) {
-                if meetingIsDetected { candidateIdentity = match.window.identity }
+                // After an idle gap, keep the skipped window's identity until
+                // the replacement has live audio, or the original returns.
+                if meetingIsDetected && !sawIdleWhileSuppressedWindowWasAway {
+                    candidateIdentity = match.window.identity
+                }
                 let result = observeReadyWindow(match)
                 if meetingIsDetected && (audio == .duplex || audio == .active) { observedCallAudio = true }
                 return result
@@ -109,11 +120,38 @@ struct TeamsLocalMeetingDetector {
         return update()
     }
 
+    private mutating func suppressedMeetingEnded(windows: [TeamsWindowSnapshot], audio: TeamsProcessAudioActivity) -> Bool {
+        guard let candidateIdentity else { return false }
+        let previous = windows.first { $0.identity == candidateIdentity }
+        let stoppedIO = audio == .idle || (audio == .unregistered && observedCallAudio)
+        if let previous, previous.isOnScreen {
+            sawIdleWhileSuppressedWindowWasAway = false
+            return TeamsMeetingWindowResolver.isMeetingJoinTitle(previous.title)
+                || (stoppedIO && TeamsMeetingWindowResolver.isNavigationTitle(previous.title))
+        }
+        let visibleCalls = windows.filter {
+            $0.isOnScreen && !$0.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && TeamsMeetingWindowResolver.rejectionReasons(for: $0).isEmpty
+        }
+        if visibleCalls.isEmpty, previous == nil, windows.contains(where: {
+            $0.isOnScreen && $0.layer == 0 && TeamsMeetingWindowResolver.isMeetingJoinTitle($0.title)
+        }) {
+            // Teams can already have the mic open for the next call's pre-join preview.
+            return true
+        }
+        if stoppedIO {
+            // Keep respecting Stop if Teams merely minimized the same call.
+            sawIdleWhileSuppressedWindowWasAway = true
+        }
+        return sawIdleWhileSuppressedWindowWasAway && audio == .duplex && visibleCalls.count == 1
+    }
+
     mutating func reset() -> TeamsLocalMeetingUpdate {
         clearCandidate()
         missingCount = 0
         meetingIsDetected = false
         observedCallAudio = false
+        sawIdleWhileSuppressedWindowWasAway = false
         state = .waiting
         return update()
     }
@@ -167,6 +205,7 @@ struct TeamsLocalMeetingDetector {
         missingCount = 0
         meetingIsDetected = false
         observedCallAudio = false
+        sawIdleWhileSuppressedWindowWasAway = false
         state = .waiting
         return update(transition: false)
     }

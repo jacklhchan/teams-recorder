@@ -519,7 +519,11 @@ final class AppModelTeamsAutoMeetingTests: XCTestCase {
         fixture.model.setTeamsAutoMeetingEnabled(true)
         emitMeeting(true, in: fixture)
         await fire(fixture.ticker, count: 5)
-        await waitUntil { fixture.engine.isRecording && oldRequestID != nil }
+        await waitUntil {
+            fixture.engine.isRecording
+                && fixture.model.recordingOwnership == .teamsAutomatic
+                && oldRequestID != nil
+        }
 
         guard let oldRequestID else {
             return XCTFail("Expected automatic ready request")

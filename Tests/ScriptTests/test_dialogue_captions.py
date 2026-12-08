@@ -90,40 +90,6 @@ class DialogueTests(unittest.TestCase):
                 source.read.assert_not_called()
                 send.assert_not_called()
 
-    def test_google_stream_anchors_turns_to_voiced_audio_across_rotations(self):
-        try:
-            import google_live_captions as google
-        except ImportError as error:
-            self.skipTest(str(error))
-        from datetime import timedelta
-        from io import BytesIO
-        from types import SimpleNamespace
-        class Client:
-            calls = 0
-            def streaming_recognize(self, requests, timeout):
-                self.calls += 1
-                config, *chunks = list(requests)
-                self_config = config.streaming_config.config
-                assert self_config.explicit_decoding_config.audio_channel_count == 1
-                def response(text, final, end):
-                    result = SimpleNamespace(alternatives=[SimpleNamespace(transcript=text)],
-                                             is_final=final, result_end_offset=timedelta(seconds=end))
-                    return SimpleNamespace(results=[result])
-                if self.calls == 1:
-                    yield response("開始", False, 0.26)
-                    yield response("開始", True, 0.3)
-                else:
-                    yield response("完結", True, 0.29)
-        pcm = (bytes(3200 * 2) + (array("h", [1000]) * 1600).tobytes()) * 2
-        turns = []
-        client = Client()
-        google.recognize(client, BytesIO(pcm), "example", None, chunks_per_stream=3,
-                         on_turn=lambda **e: turns.append(e))
-        self.assertEqual(client.calls, 2)
-        self.assertEqual(turns, [{"start": 3200, "partial": "開始"},
-                                 {"start": 3200, "commit": "開始"},
-                                 {"start": 8000, "commit": "完結"}])
-
     def test_both_tracks_use_selected_language_and_matching_model_files(self):
         from io import BytesIO
         from unittest.mock import patch

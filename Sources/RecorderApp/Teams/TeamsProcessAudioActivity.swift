@@ -59,7 +59,10 @@ enum TeamsProcessAudioActivity: Equatable, Sendable {
             var info = kinfo_proc()
             var size = MemoryLayout<kinfo_proc>.stride
             guard sysctl(&mib, UInt32(mib.count), &info, &size, nil, 0) == 0,
-                  size == MemoryLayout<kinfo_proc>.stride else { return nil }
+                  size == MemoryLayout<kinfo_proc>.stride else {
+                // An unrelated short-lived audio helper exiting mid-scan is not a Teams read error.
+                return errno == ESRCH ? false : nil
+            }
             current = info.kp_eproc.e_ppid
         }
         return nil

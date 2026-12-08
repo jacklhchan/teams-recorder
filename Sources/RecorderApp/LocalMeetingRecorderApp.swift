@@ -21,25 +21,19 @@ struct LocalMeetingRecorderApp: App {
 
     var body: some Scene {
         Window("Local Meeting Recorder", id: "main") {
-            if CommandLine.arguments.contains("--teams-screen-viability-probe") {
-                TeamsCaptureViabilityProbeView()
-            } else {
-                ContentView(model: appDelegate.runtime.model, navigationOverride: $navigation)
-                    .environment(\.postMeetingNotifications, appDelegate.postMeetingNotifications)
-                    .background(PostMeetingWindowOpener(delegate: appDelegate))
-                    .background(
-                        MainWindowIdentifierView()
-                            .frame(width: 0, height: 0)
-                    )
-            }
+            ContentView(model: appDelegate.runtime.model, navigationOverride: $navigation)
+                .environment(\.postMeetingNotifications, appDelegate.postMeetingNotifications)
+                .background(PostMeetingWindowOpener(delegate: appDelegate))
+                .background(
+                    MainWindowIdentifierView()
+                        .frame(width: 0, height: 0)
+                )
         }
         .windowStyle(.titleBar)
         .commands {
             CommandMenu("Recording") {
-                if !CommandLine.arguments.contains("--teams-screen-viability-probe") {
-                    RecordingMenuButton(model: appDelegate.runtime.model) {
-                        navigation.select(.record, hasUnsavedChanges: false)
-                    }
+                RecordingMenuButton(model: appDelegate.runtime.model) {
+                    navigation.select(.record, hasUnsavedChanges: false)
                 }
             }
         }
@@ -96,8 +90,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     }
 
     func applicationWillFinishLaunching(_ notification: Notification) {
-        guard !CommandLine.arguments.contains("--teams-screen-viability-probe"),
-              PostMeetingNotifications.hasNotificationHost else { return }
+        guard PostMeetingNotifications.hasNotificationHost else { return }
         let center = UNUserNotificationCenter.current()
         center.delegate = self
         let review = UNNotificationAction(identifier: PostMeetingNotifications.reviewAction,
@@ -133,12 +126,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        if !CommandLine.arguments.contains("--teams-screen-viability-probe") {
-            postMeetingObservation = runtime.model.$postMeetingJobs
-                .map { Set($0.filter { $0.stage == .ready }.map(\.id)) }
-                .removeDuplicates()
-                .sink { [weak self] ids in self?.postMeetingNotifications.updateReadyIDs(ids) }
-        }
+        postMeetingObservation = runtime.model.$postMeetingJobs
+            .map { Set($0.filter { $0.stage == .ready }.map(\.id)) }
+            .removeDuplicates()
+            .sink { [weak self] ids in self?.postMeetingNotifications.updateReadyIDs(ids) }
         switch launchMode {
         case .interactive:
             NSApp.setActivationPolicy(.regular)

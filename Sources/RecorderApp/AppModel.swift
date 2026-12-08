@@ -707,6 +707,22 @@ final class AppModel: ObservableObject {
         capturePersistence = CaptureSelectionPersistence(defaults: defaults)
         captureSelection = capturePersistence.loadSelection()
         selectedMicrophoneUID = capturePersistence.loadMicrophoneUID()
+        activeRecorder.setInputMuteSessionHandlers(
+            onActivated: { [weak self] in
+                Task { @MainActor [weak self] in
+                    self?.reconcileNativeInputMuteFromSystem()
+                }
+            },
+            onHardwareMuteChange: { [weak self] muted in
+                microphoneMuteGate.setNativeInputMuted(muted, ensureAudioGateIsApplied: true)
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    let snapshot = self.microphoneMuteGate.snapshot
+                    self.publishMicrophoneMuteSnapshot(snapshot)
+                    self.statusMessage = "AirPods / input: recorder mic \(snapshot.effectiveMuted ? "muted" : "active")"
+                }
+            }
+        )
         activePrivacyModePolicy.$isEnabled
             .removeDuplicates()
             .sink { [weak self] enabled in
@@ -2707,7 +2723,7 @@ final class AppModel: ObservableObject {
             inputMuteHandlingInstalled = true
             inputMuteControlAvailable = true
             let snapshot = microphoneMuteGate.setNativeInputMuted(
-                inputMuteController.isMuted,
+                inputMuteController.refreshMutedState(),
                 ensureAudioGateIsApplied: true
             )
             publishMicrophoneMuteSnapshot(snapshot)
@@ -2715,6 +2731,16 @@ final class AppModel: ObservableObject {
             inputMuteControlAvailable = false
             statusMessage = "AirPods mute control unavailable: \(error.localizedDescription)"
         }
+    }
+
+    private func reconcileNativeInputMuteFromSystem() {
+        guard inputMuteHandlingInstalled else { return }
+        let muted = inputMuteController.refreshMutedState()
+        let snapshot = microphoneMuteGate.setNativeInputMuted(
+            muted,
+            ensureAudioGateIsApplied: true
+        )
+        publishMicrophoneMuteSnapshot(snapshot)
     }
 
     func setTeamsAutoLiveTranscriptEnabled(_ enabled: Bool) {

@@ -53,11 +53,7 @@ struct TranscriptReviewClient: Sendable {
         for attempt in 0..<2 {
             let body = try JSONSerialization.data(withJSONObject: payload)
             guard body.count <= 96 * 1_024 else { throw TranscriptReviewError.tooLarge }
-            var request = URLRequest(url: snapshot.profile.baseURL.appendingPathComponent("chat/completions"))
-            request.httpMethod = "POST"; request.timeoutInterval = 90; request.httpBody = body
-            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            request.setValue("application/json", forHTTPHeaderField: "Accept")
-            ProviderRequestAuthentication.apply(snapshot: snapshot, to: &request)
+            let request = OpenAICompatibleChatHelper.makeChatCompletionsRequest(snapshot: snapshot, timeout: 90, body: body)
             let data: Data; let response: HTTPURLResponse
             do {
                 (data, response) = try await transport.response(for: request, maximumBodyBytes: 128 * 1_024)

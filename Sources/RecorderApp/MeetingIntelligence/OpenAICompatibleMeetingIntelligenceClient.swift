@@ -144,13 +144,11 @@ struct OpenAICompatibleMeetingIntelligenceClient: MeetingIntelligenceRequesting,
             final: final
         )
         guard body.count <= Self.maximumRequestBytes else { throw MeetingIntelligenceClientError.requestTooLarge }
-        var request = URLRequest(url: snapshot.profile.baseURL.appendingPathComponent("chat/completions"))
-        request.httpMethod = "POST"
-        request.timeoutInterval = Self.timeout
-        request.httpBody = body
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
-        ProviderRequestAuthentication.apply(snapshot: snapshot, to: &request)
+        let request = OpenAICompatibleChatHelper.makeChatCompletionsRequest(
+            snapshot: snapshot,
+            timeout: Self.timeout,
+            body: body
+        )
         let data: Data
         let response: HTTPURLResponse
         do {

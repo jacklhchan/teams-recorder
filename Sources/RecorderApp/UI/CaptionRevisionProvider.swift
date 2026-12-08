@@ -35,12 +35,7 @@ struct CaptionRevisionProvider {
                                        "response_format": ["type": "json_object"],
                                        "messages": [["role": "system", "content": instruction],
                                                     ["role": "user", "content": String(decoding: input, as: UTF8.self)]]]
-            var request = URLRequest(url: snapshot.profile.baseURL.appendingPathComponent("chat/completions"))
-            request.httpMethod = "POST"
-            request.timeoutInterval = 25
-            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            request.setValue("application/json", forHTTPHeaderField: "Accept")
-            ProviderRequestAuthentication.apply(snapshot: snapshot, to: &request)
+            var request = OpenAICompatibleChatHelper.makeChatCompletionsRequest(snapshot: snapshot, timeout: 25)
             for attempt in 0..<2 {
                 try Task.checkCancellation()
                 guard await privacy.admitThirdPartyProcessing() == .allowed else { throw TranscriptReviewError.unavailable }
@@ -56,7 +51,7 @@ struct CaptionRevisionProvider {
                       let result = try? JSONDecoder().decode(Completion.self, from: data),
                       result.choices.count == 1, let choice = result.choices.first,
                       choice.finish_reason == nil || choice.finish_reason == "stop",
-                      let reply = try? JSONDecoder().decode(Reply.self, from: Self.jsonContent(choice.message.content)),
+                      let reply = try? JSONDecoder().decode(Reply.self, from: OpenAICompatibleChatHelper.unwrappedJSONData(from: choice.message.content)),
                       reply.edits.map(\.id) == batch.targets.map(\.id) else { throw TranscriptReviewError.invalidOutput }
                 return reply.edits
             }
@@ -68,16 +63,6 @@ struct CaptionRevisionProvider {
         let body = String(decoding: data, as: UTF8.self).lowercased()
         return (body.contains("response_format") || body.contains("json_object"))
             && ["unsupported", "not supported", "unknown", "unrecognized", "not permitted", "not allowed", "extra_forbidden"].contains(where: body.contains)
-    }
-
-    private static func jsonContent(_ content: String) -> Data {
-        let text = content.trimmingCharacters(in: .whitespacesAndNewlines)
-        let lines = text.components(separatedBy: .newlines)
-        if lines.count >= 3, let opening = lines.first?.lowercased(),
-           ["```json", "```"].contains(opening), lines.last == "```" {
-            return Data(lines.dropFirst().dropLast().joined(separator: "\n").utf8)
-        }
-        return Data(text.utf8)
     }
 
     private struct Reply: Decodable { let edits: [CaptionRevisionBatch.Edit] }

@@ -757,6 +757,7 @@ final class ScreenCaptureSource: NSObject {
 
     private let stateLock = NSLock()
     private let sessionGate = CaptureSessionGate()
+    private let inProcessMicrophone = InProcessInputMuteSession()
     private let systemAudioQueue = DispatchQueue(
         label: "local-meeting-recorder.capture.system",
         qos: .userInitiated
@@ -782,6 +783,16 @@ final class ScreenCaptureSource: NSObject {
     /// Configuration transactions are serialized with screen updates. Physical
     /// device continuity remains a release UAT requirement for this candidate.
     var supportsLiveMicrophoneSwitch: Bool { true }
+
+    func setInputMuteSessionHandlers(
+        onActivated: (@Sendable () -> Void)?,
+        onHardwareMuteChange: (@Sendable (Bool) -> Void)?
+    ) {
+        inProcessMicrophone.setHandlers(
+            onActivated: onActivated,
+            onHardwareMuteChange: onHardwareMuteChange
+        )
+    }
 
     func switchMicrophone(
         to microphoneUID: String?,
@@ -823,16 +834,8 @@ final class ScreenCaptureSource: NSObject {
             ),
             requestedUID: requestedUID
         )
-        let oldConfiguration = Self.liveConfiguration(
-            cadence: session.committedFilterIntent?.cadence ?? .idle,
-            microphoneUID: session.selectedMicrophoneUID,
-            pixelFormat: session.screenPixelFormat
-        )
-        let newConfiguration = Self.liveConfiguration(
-            cadence: session.committedFilterIntent?.cadence ?? .idle,
-            microphoneUID: plan.configuration.microphoneUID,
-            pixelFormat: session.screenPixelFormat
-        )
+        let previousUID = session.selectedMicrophoneUID
+        let targetUID = plan.configuration.microphoneUID
         return await withCheckedContinuation { continuation in
             stateLock.lock()
             guard activeSession === session,
@@ -845,7 +848,7 @@ final class ScreenCaptureSource: NSObject {
             }
             let pending = ActiveSession.PendingMicrophoneSwitch(
                 lifecycle: token,
-                previousUID: session.selectedMicrophoneUID,
+                previousUID: previousUID,
                 requestedUID: requestedUID,
                 continuation: continuation
             )
@@ -853,10 +856,10 @@ final class ScreenCaptureSource: NSObject {
             session.microphoneSwitchLifecycle.begin(token, requestedUID: requestedUID)
             session.microphoneSwitchLineage = (token.sourceSessionID, token.recordingEpoch, token.generation)
             stateLock.unlock()
-            Task { [weak self, weak session] in
-                guard let self, let session else { return }
-                do {
-                    try await session.stream.updateConfiguration(newConfiguration)
+            Task { [weak self, weak session, weak pending] in
+                guard let self, let session, let pending else { return }
+                let switched = self.inProcessMicrophone.switchCapture(microphoneUID: targetUID)
+                if switched {
                     self.microphoneQueue.sync {}
                     session.output.drain()
                     guard self.markMicrophoneConfigurationApplied(session, pending: pending) else {
@@ -866,10 +869,10 @@ final class ScreenCaptureSource: NSObject {
                     pending.timeoutTask = Task { [weak self, weak session, weak pending] in
                         try? await Task.sleep(for: .seconds(2))
                         guard let self, let session, let pending else { return }
-                        await self.timeoutMicrophoneSwitch(session, pending: pending, rollback: oldConfiguration)
+                        await self.timeoutMicrophoneSwitch(session, pending: pending, rollbackUID: previousUID)
                     }
-                } catch {
-                    await self.rollbackMicrophoneSwitch(session, pending: pending, configuration: oldConfiguration,
+                } else {
+                    await self.rollbackMicrophoneSwitch(session, pending: pending, rollbackUID: previousUID,
                         outcome: .failed(requestedUID: microphoneUID, message: "Microphone configuration update failed"))
                 }
             }
@@ -902,8 +905,8 @@ final class ScreenCaptureSource: NSObject {
             token.generation > lineage.generation
     }
 
-    private func timeoutMicrophoneSwitch(_ session: ActiveSession, pending: ActiveSession.PendingMicrophoneSwitch, rollback: SCStreamConfiguration) async {
-        await rollbackMicrophoneSwitch(session, pending: pending, configuration: rollback,
+    private func timeoutMicrophoneSwitch(_ session: ActiveSession, pending: ActiveSession.PendingMicrophoneSwitch, rollbackUID: String?) async {
+        await rollbackMicrophoneSwitch(session, pending: pending, rollbackUID: rollbackUID,
             outcome: .unavailable(requestedUID: pending.requestedUID, reason: .firstFrameTimeout))
     }
 
@@ -919,18 +922,17 @@ final class ScreenCaptureSource: NSObject {
 
     private func rollbackMicrophoneSwitch(
         _ session: ActiveSession, pending: ActiveSession.PendingMicrophoneSwitch,
-        configuration: SCStreamConfiguration, outcome: MicrophoneSwitchOutcome
+        rollbackUID: String?, outcome: MicrophoneSwitchOutcome
     ) async {
         guard beginMicrophoneRollback(session, pending: pending) else {
             finishMicrophoneSwitch(session, pending: pending,
                 outcome: .unavailable(requestedUID: pending.requestedUID, reason: .streamStopped))
             return
         }
-        do {
-            try await session.stream.updateConfiguration(configuration)
+        if inProcessMicrophone.switchCapture(microphoneUID: rollbackUID) {
             finishMicrophoneSwitch(session, pending: pending, outcome: isSessionActive(session)
                 ? outcome : .unavailable(requestedUID: pending.requestedUID, reason: .streamStopped))
-        } catch {
+        } else {
             markMicrophoneUncertain(session, pending: pending)
             finishMicrophoneSwitch(session, pending: pending, outcome: isSessionActive(session)
                 ? .configurationUncertain(requestedUID: pending.requestedUID)
@@ -1390,6 +1392,19 @@ final class ScreenCaptureSource: NSObject {
                     await stop(expected: session)
                     throw CaptureSourceError.streamStartCancelled
                 }
+                let streamIdentity = ObjectIdentifier(stream)
+                let micStarted = inProcessMicrophone.startCapture(
+                    microphoneUID: captureDeviceUID,
+                    onPacket: { [weak session] packet in
+                        session?.output.deliverMicrophonePacket(packet, streamIdentity: streamIdentity)
+                    },
+                    onDeviceDisconnected: { [weak session] in
+                        session?.output.enqueue(event: .microphoneDisconnected)
+                    }
+                )
+                if !micStarted {
+                    session.output.enqueue(event: .microphoneUnavailable)
+                }
                 startSelectedApplicationLiveness(for: session)
             }
         } catch {
@@ -1468,6 +1483,7 @@ final class ScreenCaptureSource: NSObject {
         guard let session = beginStop(for: stoppedStream) else {
             return
         }
+        inProcessMicrophone.deactivate()
         if let pending = session.pendingMicrophoneSwitch {
             finishMicrophoneSwitch(session, pending: pending, outcome: .unavailable(requestedUID: pending.requestedUID, reason: .streamStopped))
         }
@@ -1586,16 +1602,15 @@ final class ScreenCaptureSource: NSObject {
 
     private static func screenConfiguration(
         for intent: CaptureStreamIntent,
-        microphoneUID: String?,
+        microphoneUID _: String?,
         pixelFormat: OSType
     ) -> SCStreamConfiguration {
         let configuration = SCStreamConfiguration()
         configuration.capturesAudio = true
-        configuration.captureMicrophone = true
+        configuration.captureMicrophone = false
         configuration.sampleRate = Int(SampleBufferConverter.outputSampleRate)
         configuration.channelCount = 2
         configuration.excludesCurrentProcessAudio = true
-        configuration.microphoneCaptureDeviceID = microphoneUID
         configureScreenFrames(configuration, cadence: intent.cadence)
         configuration.pixelFormat = pixelFormat
         return configuration
@@ -1603,16 +1618,15 @@ final class ScreenCaptureSource: NSObject {
 
     private static func liveConfiguration(
         cadence: ScreenFrameCadence,
-        microphoneUID: String?,
+        microphoneUID _: String?,
         pixelFormat: OSType
     ) -> SCStreamConfiguration {
         let configuration = SCStreamConfiguration()
         configuration.capturesAudio = true
-        configuration.captureMicrophone = true
+        configuration.captureMicrophone = false
         configuration.sampleRate = Int(SampleBufferConverter.outputSampleRate)
         configuration.channelCount = 2
         configuration.excludesCurrentProcessAudio = true
-        configuration.microphoneCaptureDeviceID = microphoneUID
         configureScreenFrames(configuration, cadence: cadence)
         configuration.pixelFormat = pixelFormat
         return configuration
@@ -1620,15 +1634,14 @@ final class ScreenCaptureSource: NSObject {
 
     private static func startupConfiguration(
         pixelFormat: ScreenCaptureStartupPixelFormat,
-        microphoneUID: String?
+        microphoneUID _: String?
     ) -> SCStreamConfiguration {
         let configuration = SCStreamConfiguration()
         configuration.capturesAudio = true
-        configuration.captureMicrophone = true
+        configuration.captureMicrophone = false
         configuration.sampleRate = Int(SampleBufferConverter.outputSampleRate)
         configuration.channelCount = 2
         configuration.excludesCurrentProcessAudio = true
-        configuration.microphoneCaptureDeviceID = microphoneUID
         configureScreenFrames(configuration, cadence: .idle)
         configuration.pixelFormat = pixelFormat.coreVideoValue
         return configuration
@@ -1644,11 +1657,9 @@ final class ScreenCaptureSource: NSObject {
                     sampleHandlerQueue: systemAudioQueue
                 )
             case .microphone:
-                try session.stream.addStreamOutput(
-                    session.output,
-                    type: .microphone,
-                    sampleHandlerQueue: microphoneQueue
-                )
+                // Microphone audio is captured directly in-process via Core Audio AUHAL
+                // so replayd never claims the microphone and AirPods mute gestures work.
+                break
             case .screen:
                 try session.stream.addStreamOutput(
                     session.output,
@@ -1850,6 +1861,7 @@ final class ScreenCaptureSource: NSObject {
     }
 
     private func discardPendingSession(_ session: ActiveSession) async {
+        inProcessMicrophone.deactivate()
         sessionGate.deactivate(session.token)
         session.output.drain()
         removeOutputs(for: session, reportErrors: false)
@@ -1860,6 +1872,7 @@ final class ScreenCaptureSource: NSObject {
         guard let session = beginStop(expected: expectedSession) else {
             return
         }
+        inProcessMicrophone.deactivate()
         if let pending = session.pendingMicrophoneSwitch {
             finishMicrophoneSwitch(session, pending: pending, outcome: .unavailable(requestedUID: pending.requestedUID, reason: .streamStopped))
         }
@@ -1976,7 +1989,7 @@ final class ScreenCaptureSource: NSObject {
                 case .audio:
                     try session.stream.removeStreamOutput(session.output, type: .audio)
                 case .microphone:
-                    try session.stream.removeStreamOutput(session.output, type: .microphone)
+                    break
                 case .screen:
                     try session.stream.removeStreamOutput(session.output, type: .screen)
                 }
@@ -2199,6 +2212,28 @@ private final class ScreenCaptureStreamOutput: NSObject, SCStreamOutput {
         self.screenTargetActive = screenTargetActive
         self.videoPixelFormat = videoPixelFormat
         self.onEvent = onEvent
+    }
+
+    func deliverMicrophonePacket(
+        _ packet: OwnedAudioPacket,
+        streamIdentity: ObjectIdentifier
+    ) {
+        guard gate.accepts(token, streamIdentity: streamIdentity) else {
+            return
+        }
+        delivery.enqueue(streamIdentity: streamIdentity) { [weak self] in
+            guard let self else { return }
+            do {
+                if let block = try microphoneResampler.process(packet),
+                   delivery.isActive(streamIdentity: streamIdentity) {
+                    onAudio(block)
+                }
+            } catch {
+                if delivery.isActive(streamIdentity: streamIdentity) {
+                    onEvent(.conversionFailed(.microphone))
+                }
+            }
+        }
     }
 
     func stream(

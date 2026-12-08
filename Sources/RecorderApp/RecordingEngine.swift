@@ -45,6 +45,10 @@ protocol CaptureSourceProtocol: AnyObject {
         to microphoneUID: String?,
         lifecycle: MicrophoneSwitchLifecycleToken
     ) async -> MicrophoneSwitchOutcome
+    func setInputMuteSessionHandlers(
+        onActivated: (@Sendable () -> Void)?,
+        onHardwareMuteChange: (@Sendable (Bool) -> Void)?
+    )
     func start(
         selection: ResolvedCaptureSelection,
         microphoneUID: String?,
@@ -65,6 +69,11 @@ extension CaptureSourceProtocol {
     ) async -> MicrophoneSwitchOutcome {
         .unavailable(requestedUID: microphoneUID, reason: .unsupported)
     }
+
+    func setInputMuteSessionHandlers(
+        onActivated _: (@Sendable () -> Void)?,
+        onHardwareMuteChange _: (@Sendable (Bool) -> Void)?
+    ) {}
 }
 
 extension ScreenCaptureSource: CaptureSourceProtocol {
@@ -209,10 +218,7 @@ final class RecordingEngine: ObservableObject {
         self.metadataWriter = metadataWriter
         self.sessionDateProvider = sessionDateProvider
         self.silenceClock = silenceClock
-        self.inputMuteAudioSession = inputMuteAudioSession
-            ?? (captureSource is ScreenCaptureSource
-                ? InProcessInputMuteSession()
-                : NoOpInputMuteAudioSession())
+        self.inputMuteAudioSession = inputMuteAudioSession ?? NoOpInputMuteAudioSession()
         self.onRecordingStopped = onRecordingStopped
         if let coordinatorFactory {
             self.coordinatorFactory = coordinatorFactory
@@ -255,6 +261,10 @@ final class RecordingEngine: ObservableObject {
         onHardwareMuteChange: (@Sendable (Bool) -> Void)?
     ) {
         inputMuteAudioSession.setHandlers(
+            onActivated: onActivated,
+            onHardwareMuteChange: onHardwareMuteChange
+        )
+        captureSource.setInputMuteSessionHandlers(
             onActivated: onActivated,
             onHardwareMuteChange: onHardwareMuteChange
         )

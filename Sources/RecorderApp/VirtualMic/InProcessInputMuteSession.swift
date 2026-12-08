@@ -1,5 +1,6 @@
 import AudioToolbox
 import CoreAudio
+import CoreMedia
 import Foundation
 
 protocol InputMuteAudioSessionControlling: AnyObject, Sendable {
@@ -20,19 +21,64 @@ final class NoOpInputMuteAudioSession: InputMuteAudioSessionControlling, @unchec
     func deactivate() {}
 }
 
-/// Maintains a lightweight, input-only Core Audio `AUHAL` session on the active
-/// microphone so macOS routes AirPods / Bluetooth accessory mute gestures to
-/// `AVAudioApplication.shared` even when audio samples are captured through
-/// ScreenCaptureKit. Never touches output audio or opens the virtual mic.
+/// Captures microphone audio directly in-process via a lightweight, input-only
+/// Core Audio `AUHAL` unit so `com.apple.replayd` never opens the microphone
+/// and macOS routes AirPods / Bluetooth mute gestures cleanly to both the call
+/// app (e.g. Microsoft Teams) and `LocalMeetingRecorder`'s `AVAudioApplication`.
 final class InProcessInputMuteSession: InputMuteAudioSessionControlling, @unchecked Sendable {
+    private static let maximumRenderFrames = 4_096
+
+    private final class RenderContext {
+        let unit: AudioUnit
+        let sampleRate: Double
+        let channelCount: Int
+        let onPacket: (@Sendable (OwnedAudioPacket) -> Void)?
+        var channelBuffers: [[Float]]
+        let rawAudioBufferList: UnsafeMutableRawPointer
+        let audioBufferList: UnsafeMutablePointer<AudioBufferList>
+
+        init(
+            unit: AudioUnit,
+            sampleRate: Double,
+            channelCount: Int,
+            onPacket: (@Sendable (OwnedAudioPacket) -> Void)?
+        ) {
+            self.unit = unit
+            self.sampleRate = sampleRate
+            self.channelCount = channelCount
+            self.onPacket = onPacket
+            self.channelBuffers = (0..<channelCount).map { _ in
+                [Float](repeating: 0, count: InProcessInputMuteSession.maximumRenderFrames)
+            }
+            let headerBytes = MemoryLayout<AudioBufferList>.offset(of: \.mBuffers)!
+            let byteCount = max(
+                MemoryLayout<AudioBufferList>.size,
+                headerBytes + channelCount * MemoryLayout<AudioBuffer>.stride
+            )
+            self.rawAudioBufferList = UnsafeMutableRawPointer.allocate(
+                byteCount: byteCount,
+                alignment: MemoryLayout<AudioBufferList>.alignment
+            )
+            self.audioBufferList = rawAudioBufferList.bindMemory(to: AudioBufferList.self, capacity: 1)
+            self.audioBufferList.pointee.mNumberBuffers = UInt32(channelCount)
+        }
+
+        deinit {
+            rawAudioBufferList.deallocate()
+        }
+    }
+
     private let queue = DispatchQueue(label: "local.meeting.recorder.input-mute-session")
     private let deviceResolver: @Sendable (String?) -> AudioDeviceID?
     private var onActivated: (@Sendable () -> Void)?
     private var onHardwareMuteChange: (@Sendable (Bool) -> Void)?
+    private var onPacket: (@Sendable (OwnedAudioPacket) -> Void)?
+    private var onDeviceDisconnected: (@Sendable () -> Void)?
 
     private var requestedUID: String?
     private var isActive = false
     private var audioUnit: AudioUnit?
+    private var renderContext: RenderContext?
     private var activeDeviceID: AudioDeviceID?
     private var sampleRateListener: AudioObjectPropertyListenerBlock?
     private var aliveListener: AudioObjectPropertyListenerBlock?
@@ -72,27 +118,37 @@ final class InProcessInputMuteSession: InputMuteAudioSessionControlling, @unchec
     func activate(microphoneUID: String?) {
         queue.async { [weak self] in
             guard let self else { return }
-            self.requestedUID = microphoneUID
-            self.isActive = true
-            let resolvedID = self.deviceResolver(microphoneUID)
-            if let resolvedID, self.audioUnit != nil, self.activeDeviceID == resolvedID {
-                self.onActivated?()
-                return
-            }
-            self.tearDownLocked()
-            guard let resolvedID else { return }
-            if self.startUnitLocked(deviceID: resolvedID) {
-                self.installListenersLocked(deviceID: resolvedID)
-                self.onActivated?()
-            }
+            _ = self.activateLocked(microphoneUID: microphoneUID, restartIfSameDevice: false)
+        }
+    }
+
+    @discardableResult
+    func startCapture(
+        microphoneUID: String?,
+        onPacket: @escaping @Sendable (OwnedAudioPacket) -> Void,
+        onDeviceDisconnected: (@Sendable () -> Void)? = nil
+    ) -> Bool {
+        queue.sync {
+            self.onPacket = onPacket
+            self.onDeviceDisconnected = onDeviceDisconnected
+            return self.activateLocked(microphoneUID: microphoneUID, restartIfSameDevice: true)
+        }
+    }
+
+    @discardableResult
+    func switchCapture(microphoneUID: String?) -> Bool {
+        queue.sync {
+            guard self.isActive else { return false }
+            return self.activateLocked(microphoneUID: microphoneUID, restartIfSameDevice: false)
         }
     }
 
     func deactivate() {
-        queue.async { [weak self] in
-            guard let self else { return }
+        queue.sync {
             self.isActive = false
             self.requestedUID = nil
+            self.onPacket = nil
+            self.onDeviceDisconnected = nil
             self.tearDownLocked()
         }
     }
@@ -107,6 +163,24 @@ final class InProcessInputMuteSession: InputMuteAudioSessionControlling, @unchec
             return nil
         }
         return defaultID
+    }
+
+    private func activateLocked(microphoneUID: String?, restartIfSameDevice: Bool) -> Bool {
+        requestedUID = microphoneUID
+        isActive = true
+        let resolvedID = deviceResolver(microphoneUID)
+        if !restartIfSameDevice, let resolvedID, audioUnit != nil, activeDeviceID == resolvedID {
+            onActivated?()
+            return true
+        }
+        tearDownLocked()
+        guard let resolvedID else { return false }
+        if startUnitLocked(deviceID: resolvedID) {
+            installListenersLocked(deviceID: resolvedID)
+            onActivated?()
+            return true
+        }
+        return false
     }
 
     private func startUnitLocked(deviceID: AudioDeviceID) -> Bool {
@@ -170,27 +244,63 @@ final class InProcessInputMuteSession: InputMuteAudioSessionControlling, @unchec
 
         var deviceFormat = AudioStreamBasicDescription()
         var formatSize = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
-        if AudioUnitGetProperty(
+        guard AudioUnitGetProperty(
             unit,
             kAudioUnitProperty_StreamFormat,
             kAudioUnitScope_Input,
             1,
             &deviceFormat,
             &formatSize
-        ) == noErr, deviceFormat.mSampleRate > 0, deviceFormat.mChannelsPerFrame > 0 {
-            _ = AudioUnitSetProperty(
-                unit,
-                kAudioUnitProperty_StreamFormat,
-                kAudioUnitScope_Output,
-                1,
-                &deviceFormat,
-                formatSize
-            )
+        ) == noErr,
+        deviceFormat.mSampleRate.isFinite,
+        deviceFormat.mSampleRate > 0,
+        deviceFormat.mChannelsPerFrame > 0 else {
+            return fail()
         }
 
+        let channelCount = Int(min(max(deviceFormat.mChannelsPerFrame, 1), 2))
+        var clientFormat = AudioStreamBasicDescription(
+            mSampleRate: deviceFormat.mSampleRate,
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked | kAudioFormatFlagIsNonInterleaved,
+            mBytesPerPacket: UInt32(MemoryLayout<Float>.size),
+            mFramesPerPacket: 1,
+            mBytesPerFrame: UInt32(MemoryLayout<Float>.size),
+            mChannelsPerFrame: UInt32(channelCount),
+            mBitsPerChannel: 32,
+            mReserved: 0
+        )
+        guard AudioUnitSetProperty(
+            unit,
+            kAudioUnitProperty_StreamFormat,
+            kAudioUnitScope_Output,
+            1,
+            &clientFormat,
+            UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+        ) == noErr else {
+            return fail()
+        }
+
+        var maxFrames = UInt32(Self.maximumRenderFrames)
+        _ = AudioUnitSetProperty(
+            unit,
+            kAudioUnitProperty_MaximumFramesPerSlice,
+            kAudioUnitScope_Global,
+            0,
+            &maxFrames,
+            UInt32(MemoryLayout<UInt32>.size)
+        )
+
+        let context = RenderContext(
+            unit: unit,
+            sampleRate: deviceFormat.mSampleRate,
+            channelCount: channelCount,
+            onPacket: onPacket
+        )
+
         var callback = AURenderCallbackStruct(
-            inputProc: Self.silentInputCallback,
-            inputProcRefCon: nil
+            inputProc: Self.renderInputCallback,
+            inputProcRefCon: Unmanaged.passUnretained(context).toOpaque()
         )
         guard AudioUnitSetProperty(
             unit,
@@ -208,6 +318,7 @@ final class InProcessInputMuteSession: InputMuteAudioSessionControlling, @unchec
             return fail()
         }
 
+        renderContext = context
         audioUnit = unit
         activeDeviceID = deviceID
         return true
@@ -293,7 +404,9 @@ final class InProcessInputMuteSession: InputMuteAudioSessionControlling, @unchec
         )
         let status = AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, &alive)
         if status != noErr || alive == 0 {
+            let disconnected = onDeviceDisconnected
             tearDownLocked()
+            disconnected?()
         }
     }
 
@@ -334,10 +447,78 @@ final class InProcessInputMuteSession: InputMuteAudioSessionControlling, @unchec
             AudioComponentInstanceDispose(unit)
             audioUnit = nil
         }
+        renderContext = nil
         activeDeviceID = nil
     }
 
-    private static let silentInputCallback: AURenderCallback = { _, _, _, _, _, _ in
-        noErr
+    private static let renderInputCallback: AURenderCallback = {
+        refCon,
+        ioActionFlags,
+        inTimeStamp,
+        _,
+        inNumberFrames,
+        _ in
+        let context = Unmanaged<RenderContext>.fromOpaque(refCon).takeUnretainedValue()
+        guard let onPacket = context.onPacket else {
+            return noErr
+        }
+        let frameCount = Int(inNumberFrames)
+        guard frameCount > 0, frameCount <= InProcessInputMuteSession.maximumRenderFrames else {
+            return noErr
+        }
+        let byteCount = UInt32(frameCount * MemoryLayout<Float>.size)
+        let buffers = UnsafeMutableAudioBufferListPointer(context.audioBufferList)
+        var status: OSStatus = noErr
+
+        func renderChannel(_ index: Int) {
+            if index == context.channelCount {
+                status = AudioUnitRender(
+                    context.unit,
+                    ioActionFlags,
+                    inTimeStamp,
+                    1,
+                    inNumberFrames,
+                    context.audioBufferList
+                )
+                return
+            }
+            context.channelBuffers[index].withUnsafeMutableBytes { raw in
+                buffers[index] = AudioBuffer(
+                    mNumberChannels: 1,
+                    mDataByteSize: byteCount,
+                    mData: raw.baseAddress
+                )
+                renderChannel(index + 1)
+            }
+        }
+        renderChannel(0)
+        guard status == noErr else { return status }
+
+        let presentationTime: CMTime
+        if inTimeStamp.pointee.mFlags.contains(.hostTimeValid), inTimeStamp.pointee.mHostTime != 0 {
+            presentationTime = CMClockMakeHostTimeFromSystemUnits(inTimeStamp.pointee.mHostTime)
+        } else {
+            presentationTime = CMClockGetTime(CMClockGetHostTimeClock())
+        }
+        guard presentationTime.isValid, presentationTime.isNumeric else {
+            return noErr
+        }
+
+        var channels: [[Float]] = []
+        channels.reserveCapacity(context.channelCount)
+        for index in 0..<context.channelCount {
+            var slice = Array(context.channelBuffers[index][0..<frameCount])
+            for i in 0..<frameCount where !slice[i].isFinite {
+                slice[i] = 0
+            }
+            channels.append(slice)
+        }
+
+        let packet = OwnedAudioPacket(
+            pcm: OwnedPCMBuffer(sampleRate: context.sampleRate, channels: channels),
+            presentationTime: presentationTime
+        )
+        onPacket(packet)
+        return noErr
     }
 }

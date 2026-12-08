@@ -31,29 +31,6 @@ enum AudioDeviceManager {
         stringProperty(kAudioDevicePropertyModelUID, for: deviceID)
     }
 
-    static func deviceUID(for deviceID: AudioDeviceID) -> String? {
-        stringProperty(kAudioDevicePropertyDeviceUID, for: deviceID)
-    }
-
-    static func inputDeviceID(forUID uid: String) -> AudioDeviceID? {
-        guard !uid.isEmpty else { return nil }
-        return inputDevices().first(where: { $0.uid == uid })?.id
-    }
-
-    static func isInputMuted(deviceID: AudioDeviceID) -> Bool? {
-        var address = AudioObjectPropertyAddress(
-            mSelector: kAudioDevicePropertyMute,
-            mScope: kAudioObjectPropertyScopeInput,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        guard AudioObjectHasProperty(deviceID, &address) else { return nil }
-        var muted: UInt32 = 0
-        var size = UInt32(MemoryLayout<UInt32>.size)
-        let status = AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, &muted)
-        guard status == noErr, size == UInt32(MemoryLayout<UInt32>.size) else { return nil }
-        return muted != 0
-    }
-
     static func defaultInputDeviceID() -> AudioDeviceID? {
         defaultDeviceID(selector: kAudioHardwarePropertyDefaultInputDevice)
     }

@@ -3,14 +3,9 @@ import Foundation
 
 protocol InputMuteControlling: AnyObject {
     var isMuted: Bool { get }
-    func refreshMutedState() -> Bool
     func install(onChange: @escaping (Bool) -> Void) throws
     func setMuted(_ muted: Bool) throws
     func uninstall()
-}
-
-extension InputMuteControlling {
-    func refreshMutedState() -> Bool { isMuted }
 }
 
 protocol InputMuteApplication {
@@ -68,12 +63,6 @@ final class InputMuteController: InputMuteControlling {
         ) { [weak self] notification in
             self?.handleMuteStateChange(notification)
         }
-    }
-
-    func refreshMutedState() -> Bool {
-        let muted = application.isInputMuted
-        isMuted = muted
-        return muted
     }
 
     func setMuted(_ muted: Bool) throws {

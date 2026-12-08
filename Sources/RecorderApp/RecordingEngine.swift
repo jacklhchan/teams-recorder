@@ -45,10 +45,6 @@ protocol CaptureSourceProtocol: AnyObject {
         to microphoneUID: String?,
         lifecycle: MicrophoneSwitchLifecycleToken
     ) async -> MicrophoneSwitchOutcome
-    func setInputMuteSessionHandlers(
-        onActivated: (@Sendable () -> Void)?,
-        onHardwareMuteChange: (@Sendable (Bool) -> Void)?
-    )
     func start(
         selection: ResolvedCaptureSelection,
         microphoneUID: String?,
@@ -69,11 +65,6 @@ extension CaptureSourceProtocol {
     ) async -> MicrophoneSwitchOutcome {
         .unavailable(requestedUID: microphoneUID, reason: .unsupported)
     }
-
-    func setInputMuteSessionHandlers(
-        onActivated _: (@Sendable () -> Void)?,
-        onHardwareMuteChange _: (@Sendable (Bool) -> Void)?
-    ) {}
 }
 
 extension ScreenCaptureSource: CaptureSourceProtocol {
@@ -197,7 +188,6 @@ final class RecordingEngine: ObservableObject {
     private var screenToggleGeneration: UInt64 = 0
     private var hasHardScreenFailure = false
     private var hasCountedMuxFallback = false
-    private let inputMuteAudioSession: any InputMuteAudioSessionControlling
 
     init(
         captureSource: CaptureSourceProtocol = ScreenCaptureSource(),
@@ -211,14 +201,12 @@ final class RecordingEngine: ObservableObject {
         sessionDateProvider: @escaping () -> Date = Date.init,
         silenceClock: @escaping @Sendable () -> TimeInterval = { RecordingSilenceClock.now },
         virtualMicPublisher: VirtualMicPublishing = VirtualMicPublisher(),
-        inputMuteAudioSession: (any InputMuteAudioSessionControlling)? = nil,
         onRecordingStopped: @escaping (RecordingResult?) -> Void = { _ in }
     ) {
         self.captureSource = captureSource
         self.metadataWriter = metadataWriter
         self.sessionDateProvider = sessionDateProvider
         self.silenceClock = silenceClock
-        self.inputMuteAudioSession = inputMuteAudioSession ?? NoOpInputMuteAudioSession()
         self.onRecordingStopped = onRecordingStopped
         if let coordinatorFactory {
             self.coordinatorFactory = coordinatorFactory
@@ -255,20 +243,6 @@ final class RecordingEngine: ObservableObject {
     var currentRecordingEpoch: UInt64? { recordingEpoch }
 
     var supportsLiveMicrophoneSwitch: Bool { captureSource.supportsLiveMicrophoneSwitch }
-
-    func setInputMuteSessionHandlers(
-        onActivated: (@Sendable () -> Void)?,
-        onHardwareMuteChange: (@Sendable (Bool) -> Void)?
-    ) {
-        inputMuteAudioSession.setHandlers(
-            onActivated: onActivated,
-            onHardwareMuteChange: onHardwareMuteChange
-        )
-        captureSource.setInputMuteSessionHandlers(
-            onActivated: onActivated,
-            onHardwareMuteChange: onHardwareMuteChange
-        )
-    }
 
     func switchMicrophone(to microphoneUID: String?) async -> MicrophoneSwitchOutcome {
         guard isRecording,
@@ -311,14 +285,9 @@ final class RecordingEngine: ObservableObject {
             switch outcome {
             case .switched(_, let currentUID):
                 self.activeMicrophoneUID = currentUID
-                self.inputMuteAudioSession.activate(microphoneUID: currentUID)
                 return .switched(previousUID: previousUID, currentUID: currentUID)
-            case .unchanged(let currentUID):
-                self.activeMicrophoneUID = currentUID
-                self.inputMuteAudioSession.activate(microphoneUID: currentUID)
-            case .configurationUncertain:
-                self.activeMicrophoneUID = nil
-                self.inputMuteAudioSession.deactivate()
+            case .unchanged(let currentUID): self.activeMicrophoneUID = currentUID
+            case .configurationUncertain: self.activeMicrophoneUID = nil
             default: break
             }
             return outcome
@@ -460,7 +429,6 @@ final class RecordingEngine: ObservableObject {
                 )
             }
             isMonitoring = true
-            inputMuteAudioSession.activate(microphoneUID: request.microphoneUID)
             publishConnectionSnapshot()
             startMeterTimer()
         } catch {
@@ -469,7 +437,6 @@ final class RecordingEngine: ObservableObject {
             await captureSource.stop()
             callbackGate.deactivate(sessionID: sessionID)
             await callbackGate.waitForIdle(sessionID: sessionID)
-            inputMuteAudioSession.deactivate()
             virtualMicPublisherState = microphoneAudioPaths.stop()
             clearSourceSession(sessionID: sessionID)
             if shouldApplyFailure {
@@ -725,7 +692,6 @@ final class RecordingEngine: ObservableObject {
             epoch: activeEpoch
         )
         videoIngress.deactivate()
-        inputMuteAudioSession.deactivate()
         virtualMicPublisherState = microphoneAudioPaths.stop()
 
         guard recordingEpoch == activeEpoch else {
@@ -1245,7 +1211,6 @@ final class RecordingEngine: ObservableObject {
         guard isMicrophoneCaptureConnected else { return }
         isMicrophoneCaptureConnected = false
         microphoneAudioPaths.setConnected(.microphone, false)
-        inputMuteAudioSession.deactivate()
         virtualMicPublisherState = microphoneAudioPaths.stop()
         if isRecording { currentHealth.microphoneDisconnects += 1 }
     }
@@ -1282,7 +1247,6 @@ final class RecordingEngine: ObservableObject {
         await captureSource.stop()
         callbackGate.deactivate(sessionID: sourceSessionID)
         await callbackGate.waitForIdle(sessionID: sourceSessionID)
-        inputMuteAudioSession.deactivate()
         virtualMicPublisherState = microphoneAudioPaths.stop()
         clearSourceSession(sessionID: sourceSessionID)
     }
@@ -1303,7 +1267,6 @@ final class RecordingEngine: ObservableObject {
         sourceSessionID = nil
         activeSelection = nil
         activeMicrophoneUID = nil
-        inputMuteAudioSession.deactivate()
         virtualMicPublisherState = microphoneAudioPaths.stop()
         stopMeterTimer()
     }

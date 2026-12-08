@@ -196,6 +196,7 @@ struct RecorderSettingsView: View {
                     ))
                     .accessibilityIdentifier("teams-auto-live-transcript")
                     .background(RecorderSettingsAccessibilityMarker(identifier: "teams-auto-live-transcript"))
+                    LiveTranscriptLanguageSetting(captions: model.captions)
                     Toggle(isOn: Binding(get: { model.teamsPreRollEnabled }, set: model.setTeamsPreRollEnabled)) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("Include audio from before the countdown ends")
@@ -944,6 +945,24 @@ private struct VirtualMicStateView: View {
 extension AudioDevice {
     var channelText: String {
         "\(channelCount) channel\(channelCount == 1 ? "" : "s")"
+    }
+}
+
+private struct LiveTranscriptLanguageSetting: View {
+    @ObservedObject var captions: MeetingCaptions
+
+    var body: some View {
+        Picker("Live Transcript spoken language", selection: Binding(
+            get: { captions.selectedLanguage },
+            set: { captions.changeLanguage($0) }
+        )) {
+            ForEach(MeetingLanguage.allCases, id: \.self) { language in
+                Text(language.displayName).tag(language)
+            }
+        }
+        .fixedSize()
+        .accessibilityIdentifier("live-transcript-language")
+        .background(RecorderSettingsAccessibilityMarker(identifier: "live-transcript-language"))
     }
 }
 

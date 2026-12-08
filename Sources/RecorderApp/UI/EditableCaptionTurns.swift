@@ -80,6 +80,40 @@ struct EditableCaptionTurns {
         durable = visible + durable.filter { !shown.contains($0) }
     }
 
+    mutating func applyDelta(keepCommitted: Int, appended: [CaptionUtterance], generation: UUID, pending: [CaptionUtterance] = []) {
+        guard !retired.contains(generation) else { return }
+        if let prior = self.generation, prior != generation { freezeForRetry() }
+        self.generation = generation
+        self.pending = pending.map { scoped($0, generation: generation) }
+        let keep = max(0, min(keepCommitted, visible.count))
+        if keep == visible.count && appended.isEmpty { return }
+        let added = appended.map { scoped($0, generation: generation) }
+        if keep == visible.count {
+            if durable.count == visible.count {
+                for row in added {
+                    recognized[row.id] = row
+                    visible.append(row.id)
+                    durable.append(row.id)
+                }
+            } else {
+                for row in added {
+                    recognized[row.id] = row
+                    visible.append(row.id)
+                }
+                let shown = Set(visible)
+                durable = visible + durable.filter { !shown.contains($0) }
+            }
+            return
+        }
+        visible.removeSubrange(keep...)
+        for row in added {
+            recognized[row.id] = row
+            visible.append(row.id)
+        }
+        let shown = Set(visible)
+        durable = visible + durable.filter { !shown.contains($0) }
+    }
+
     mutating func freezeForRetry(partial: String = "") {
         guard let generation else { return }
         let tail: [CaptionUtterance]

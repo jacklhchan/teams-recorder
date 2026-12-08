@@ -1,6 +1,7 @@
 """Live dialogue from independent microphone/system tracks, signed 16-bit stereo at 16 kHz."""
 from array import array
 import argparse
+from bisect import bisect_left
 import json
 import os
 import queue
@@ -38,28 +39,78 @@ class Dialogue:
     def __init__(self, named_speakers=False):
         self.named_speakers = named_speakers
         self.turns = {}
+        self._keys = []
+        self._committed = []
+        self._committed_key_count = 0
+        self._dirty_keep = 0
+
+    def _format_row(self, key, text, number):
+        start, channel = key
+        row = {"id": f"{start}:{channel}", "speaker": SPEAKERS[channel], "text": text}
+        if self.named_speakers and channel == 0:
+            row["speakerId"] = "me"
+        elif number is not None:
+            row.update(speaker=f"對方 {number}", speakerId=f"remote-{number}")
+        return row
+
+    def _rollback_from(self, idx, key):
+        if idx < self._committed_key_count:
+            while self._committed and self._committed[-1][0] >= key:
+                self._committed.pop()
+            if len(self._committed) < self._dirty_keep:
+                self._dirty_keep = len(self._committed)
+            self._committed_key_count = idx
+
+    def _advance(self):
+        while self._committed_key_count < len(self._keys):
+            key = self._keys[self._committed_key_count]
+            text, final, number = self.turns[key]
+            if not final:
+                break
+            if text:
+                self._committed.append((key, self._format_row(key, text, number)))
+            self._committed_key_count += 1
+
+    def _pending_rows(self):
+        pending = []
+        for idx in range(self._committed_key_count, len(self._keys)):
+            key = self._keys[idx]
+            text, _, number = self.turns[key]
+            if text:
+                pending.append(self._format_row(key, text, number))
+        return pending
 
     def update(self, channel, event):
         key = event["start"], channel
         final = "commit" in event
         text = (event["commit"] if final else event["partial"]).strip()
+        existed = key in self.turns
         if final and not text:
-            self.turns.pop(key, None)
-        else:
-            self.turns[key] = text, final, event.get("speaker_number")
+            if not existed:
+                return
+            idx = bisect_left(self._keys, key)
+            self._rollback_from(idx, key)
+            del self.turns[key]
+            del self._keys[idx]
+            self._advance()
+            return
+        self.turns[key] = text, final, event.get("speaker_number")
+        idx = bisect_left(self._keys, key)
+        self._rollback_from(idx, key)
+        if not existed:
+            self._keys.insert(idx, key)
+        self._advance()
+
+    def delta(self):
+        keep = self._dirty_keep
+        appended = [row for _, row in self._committed[keep:]]
+        self._dirty_keep = len(self._committed)
+        return {"delta": True, "keepCommitted": keep,
+                "appendedCommitted": appended, "pendingRows": self._pending_rows()}
 
     def snapshot(self):
-        committed, pending = [], []
-        stable = True
-        for (start, channel), (text, final, number) in sorted(self.turns.items()):
-            stable = stable and final
-            if text:
-                row = {"id": f"{start}:{channel}", "speaker": SPEAKERS[channel], "text": text}
-                if self.named_speakers and channel == 0:
-                    row["speakerId"] = "me"
-                elif number is not None:
-                    row.update(speaker=f"對方 {number}", speakerId=f"remote-{number}")
-                (committed if stable else pending).append(row)
+        committed = [row for _, row in self._committed]
+        pending = self._pending_rows()
 
         def render(rows):
             return "\n".join(row["speaker"] + "：" + row["text"] for row in rows)
@@ -68,8 +119,25 @@ class Dialogue:
                 "committedRows": committed, "pendingRows": pending}
 
 
-def publisher(send, named_speakers=False):
+def publisher(send, named_speakers=False, incremental=False):
     dialogue = Dialogue(named_speakers)
+    if incremental:
+        last_committed = 0
+        last_pending = []
+
+        def publish(channel, **event):
+            nonlocal last_committed, last_pending
+            dialogue.update(channel, event)
+            update = dialogue.delta()
+            if (update["keepCommitted"] != last_committed
+                    or update["appendedCommitted"]
+                    or update["pendingRows"] != last_pending):
+                send(**update)
+                last_committed = update["keepCommitted"] + len(update["appendedCommitted"])
+                last_pending = update["pendingRows"]
+
+        return publish
+
     previous = dialogue.snapshot()
 
     def publish(channel, **event):
@@ -83,8 +151,8 @@ def publisher(send, named_speakers=False):
     return publish
 
 
-def local_stream(source, decode, send, preview_blocks=9, identify=None):
-    publish = publisher(send, identify is not None)
+def local_stream(source, decode, send, preview_blocks=9, identify=None, incremental=False):
+    publish = publisher(send, identify is not None, incremental=incremental)
     channels = [Segment(decode, lambda c=c, **event: publish(c, **event), preview_blocks,
                         identify=identify if c == 1 else None)
                 for c in range(2)]
@@ -134,7 +202,7 @@ def local_stream(source, decode, send, preview_blocks=9, identify=None):
         stopping.set()
 
 
-def run(engine, argument, source, send, language=DEFAULT_LANGUAGE, speaker_model=None):
+def run(engine, argument, source, send, language=DEFAULT_LANGUAGE, speaker_model=None, incremental=False):
     from qwen_live_captions import decode, model_server
     files = model_files(engine)
     if language not in LANGUAGES:
@@ -157,7 +225,7 @@ def run(engine, argument, source, send, language=DEFAULT_LANGUAGE, speaker_model
                 tracker = None
                 return None
         local_stream(source, lambda pcm, preview: decode(endpoint, pcm, preview, language), send,
-                     identify=identify if tracker else None)
+                     identify=identify if tracker else None, incremental=incremental)
     send(finished=True, engine=engine, language=language)
 
 
@@ -197,7 +265,8 @@ if __name__ == "__main__":
     signal.signal(signal.SIGTERM, stop)
     try:
         with os.fdopen(os.dup(sys.stdin.fileno()), "rb", buffering=0) as source:
-            run(options.engine, options.model_root, source, emit, options.language, options.speaker_model)
+            run(options.engine, options.model_root, source, emit, options.language, options.speaker_model,
+                incremental=True)
     except Exception as error:
         emit(error=str(error) or type(error).__name__)
         sys.exit(1)

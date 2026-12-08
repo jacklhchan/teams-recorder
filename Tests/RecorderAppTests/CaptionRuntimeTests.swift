@@ -118,6 +118,52 @@ final class CaptionRuntimeTests: XCTestCase {
         XCTAssertEqual(kill(child, 0), -1)
         XCTAssertTrue(unrelated.isRunning)
     }
+
+    @MainActor
+    func testIncrementalDeltaEventsConvertAndRollbackWithoutRebuildingPriorLines() throws {
+        let suite = "caption-delta-" + UUID().uuidString
+        let prefs = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { prefs.removePersistentDomain(forName: suite) }
+        let captions = MeetingCaptions(preferences: prefs)
+        let gen = UUID()
+
+        try captions.applyEventJSONForTesting(Data(#"""
+            {"delta":true,"keepCommitted":0,"appendedCommitted":[{"id":"10:0","speaker":"我","text":"开会"}],"pendingRows":[{"id":"20:1","speaker":"對方","text":"收到"}]}
+            """#.utf8), id: gen)
+        XCTAssertEqual(captions.turns.confirmedText, "我：開會")
+        XCTAssertEqual(captions.displayedConfirmed, "我：開會")
+        XCTAssertEqual(captions.displayedPartial, "對方：收到")
+
+        // Partial-only update keeps confirmed text unchanged and updates partial.
+        try captions.applyEventJSONForTesting(Data(#"""
+            {"delta":true,"keepCommitted":1,"appendedCommitted":[],"pendingRows":[{"id":"20:1","speaker":"對方","text":"收到了"}]}
+            """#.utf8), id: gen)
+        XCTAssertEqual(captions.turns.confirmedText, "我：開會")
+        XCTAssertEqual(captions.displayedPartial, "對方：收到了")
+
+        // Rollback + re-commit with an inserted earlier turn.
+        try captions.applyEventJSONForTesting(Data(#"""
+            {"delta":true,"keepCommitted":0,"appendedCommitted":[{"id":"5:1","speaker":"對方","text":"你好"},{"id":"10:0","speaker":"我","text":"开会"}],"pendingRows":[]}
+            """#.utf8), id: gen)
+        XCTAssertEqual(captions.turns.confirmedText, "對方：你好\n我：開會")
+        XCTAssertEqual(captions.displayedConfirmed, "對方：你好\n我：開會")
+        XCTAssertEqual(captions.displayedPartial, "")
+    }
+
+    @MainActor
+    func testChangeLanguagePersistsSelectionWhenIdle() throws {
+        let suite = "caption-change-lang-" + UUID().uuidString
+        let prefs = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { prefs.removePersistentDomain(forName: suite) }
+        let captions = MeetingCaptions(preferences: prefs)
+        XCTAssertEqual(captions.selectedLanguage, .cantonese)
+        captions.changeLanguage(.english)
+        XCTAssertEqual(captions.selectedLanguage, .english)
+        XCTAssertEqual(prefs.string(forKey: "liveTranscriptLanguage"), "en")
+        captions.changeLanguage(.cantonese)
+        XCTAssertEqual(captions.selectedLanguage, .cantonese)
+        XCTAssertEqual(prefs.string(forKey: "liveTranscriptLanguage"), "yue")
+    }
 }
 
 extension TranscriptReviewClientTests {

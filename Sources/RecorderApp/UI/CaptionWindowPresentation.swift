@@ -21,6 +21,8 @@ struct CaptionWindowPresentation: View {
     var reviewProviderTitle = "AI 文字校訂"
     var speakers: [CaptionSpeaker] = []
     var renameSpeaker: ((String, String) throws -> Void)?
+    var activeLanguage: MeetingLanguage? = nil
+    var changeLanguage: ((MeetingLanguage) -> Void)? = nil
     @State private var renamingSpeaker: CaptionSpeaker?
 
     private enum Focus: Hashable { case transcript, editButton(String), editor }
@@ -173,6 +175,29 @@ struct CaptionWindowPresentation: View {
             }
             .gesture(WindowDragGesture())
             Spacer(minLength: 0)
+            if let changeLanguage, let activeLanguage {
+                Menu {
+                    ForEach(MeetingLanguage.allCases, id: \.self) { language in
+                        Button {
+                            changeLanguage(language)
+                        } label: {
+                            if language == activeLanguage {
+                                Label(language.displayName, systemImage: "checkmark")
+                            } else {
+                                Text(language.displayName)
+                            }
+                        }
+                    }
+                } label: {
+                    Label(activeLanguage.displayName, systemImage: "globe").labelStyle(.iconOnly)
+                }
+                .fixedSize()
+                .help("切換即時字幕語言（目前：\(activeLanguage.displayName)）")
+                .accessibilityLabel("Spoken language")
+                .accessibilityValue(activeLanguage.displayName)
+                .accessibilityIdentifier("caption.language")
+                .disabled(editing != nil)
+            }
             if renameSpeaker != nil && !speakers.isEmpty {
                 Menu {
                     ForEach(speakers) { speaker in

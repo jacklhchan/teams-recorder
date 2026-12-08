@@ -151,3 +151,80 @@ class DialogueTests(unittest.TestCase):
         state.update(0, {"start": 10, "commit": "收到"})
         self.assertEqual(state.snapshot()["committedRows"][-1], original)
         self.assertEqual(state.snapshot()["pendingRows"], [])
+
+    def test_incremental_deltas_only_send_newly_committed_rows(self):
+        events = []
+        publish = dialogue.publisher(lambda **event: events.append(event), incremental=True)
+        publish(0, start=10, partial="你")
+        publish(0, start=10, partial="你好")
+        publish(0, start=10, commit="你好")
+        publish(1, start=20, partial="收")
+        publish(1, start=20, partial="收")  # duplicate no-op must not emit
+        publish(1, start=20, commit="收到")
+        self.assertEqual(events, [
+            {"delta": True, "keepCommitted": 0, "appendedCommitted": [],
+             "pendingRows": [{"id": "10:0", "speaker": "我", "text": "你"}]},
+            {"delta": True, "keepCommitted": 0, "appendedCommitted": [],
+             "pendingRows": [{"id": "10:0", "speaker": "我", "text": "你好"}]},
+            {"delta": True, "keepCommitted": 0,
+             "appendedCommitted": [{"id": "10:0", "speaker": "我", "text": "你好"}],
+             "pendingRows": []},
+            {"delta": True, "keepCommitted": 1, "appendedCommitted": [],
+             "pendingRows": [{"id": "20:1", "speaker": "對方", "text": "收"}]},
+            {"delta": True, "keepCommitted": 1,
+             "appendedCommitted": [{"id": "20:1", "speaker": "對方", "text": "收到"}],
+             "pendingRows": []},
+        ])
+
+    def test_incremental_delta_handles_out_of_order_rollback_and_empty_commit_deletion(self):
+        events = []
+        publish = dialogue.publisher(lambda **event: events.append(event), incremental=True)
+        publish(0, start=10, commit="開頭")
+        publish(1, start=30, commit="收到")
+        # Late earlier turn at start=20 rolls back committed prefix to keepCommitted=1.
+        publish(0, start=20, partial="等等")
+        self.assertEqual(events[-1], {
+            "delta": True, "keepCommitted": 1, "appendedCommitted": [],
+            "pendingRows": [
+                {"id": "20:0", "speaker": "我", "text": "等等"},
+                {"id": "30:1", "speaker": "對方", "text": "收到"},
+            ],
+        })
+        # Empty commit deletes 20:0 and re-commits 30:1 without re-sending 10:0.
+        publish(0, start=20, commit="   ")
+        self.assertEqual(events[-1], {
+            "delta": True, "keepCommitted": 1,
+            "appendedCommitted": [{"id": "30:1", "speaker": "對方", "text": "收到"}],
+            "pendingRows": [],
+        })
+        # Replay all deltas and verify exact match with final state.
+        committed = []
+        for event in events:
+            committed = committed[:event["keepCommitted"]] + event["appendedCommitted"]
+        self.assertEqual(committed, [
+            {"id": "10:0", "speaker": "我", "text": "開頭"},
+            {"id": "30:1", "speaker": "對方", "text": "收到"},
+        ])
+
+    def test_local_stream_incremental_replay_matches_full_snapshot(self):
+        from io import BytesIO
+        pcm = array("h")
+        for mic, remote, frames in [(0, -1000, 8000), (1000, -1000, 16000),
+                                    (1000, 0, 8000), (0, 0, 9600), (0, -500, 1600)]:
+            pcm.extend(array("h", [mic, remote]) * frames)
+        def decode(audio, preview):
+            values = set(array("h", audio)) - {0}
+            word = {1000: "答覆", -1000: "提問", -500: "再見"}[values.pop()]
+            preview(word[:1])
+            return word
+        full_events, delta_events = [], []
+        dialogue.local_stream(BytesIO(pcm.tobytes()), decode, lambda **e: full_events.append(e))
+        dialogue.local_stream(BytesIO(pcm.tobytes()), decode, lambda **e: delta_events.append(e), incremental=True)
+        committed = []
+        pending = []
+        for event in delta_events:
+            self.assertTrue(event["delta"])
+            committed = committed[:event["keepCommitted"]] + event["appendedCommitted"]
+            pending = event["pendingRows"]
+        self.assertEqual(committed, full_events[-1]["committedRows"])
+        self.assertEqual(pending, full_events[-1]["pendingRows"])

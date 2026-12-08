@@ -92,4 +92,37 @@ final class EditableCaptionTurnsTests: XCTestCase {
         XCTAssertFalse(turns.hasEdits)
         XCTAssertEqual(turns.confirmedText, "對方：收到")
     }
+
+    func testApplyDeltaAppendsRollsBackAndPreservesHumanEdits() throws {
+        var turns = EditableCaptionTurns()
+        let generation = UUID()
+        turns.applyDelta(keepCommitted: 0, appended: [first], generation: generation)
+        let id = try XCTUnwrap(turns.rows.first?.id)
+        XCTAssertTrue(turns.edit(id: id, text: "已收到"))
+
+        // Partial-only update keeps committed rows untouched.
+        let tail = CaptionUtterance(id: "30:0", text: "下一個", speaker: "我")
+        turns.applyDelta(keepCommitted: 1, appended: [], generation: generation, pending: [tail])
+        XCTAssertEqual(turns.confirmedText, "對方：已收到")
+        XCTAssertEqual(turns.effectivePartial(""), "我：下一個")
+
+        // Out-of-order rollback hides `first`, retains durable edit, then re-commits both.
+        turns.applyDelta(keepCommitted: 0, appended: [], generation: generation, pending: [earlier, first])
+        XCTAssertTrue(turns.rows.isEmpty)
+        XCTAssertEqual(turns.durableText, "對方：已收到")
+        XCTAssertEqual(turns.effectivePartial(""), "我：幾點？\n對方：已收到")
+
+        turns.applyDelta(keepCommitted: 0, appended: [earlier, .init(id: first.id, text: "收到了", speaker: "對方")],
+                         generation: generation)
+        XCTAssertEqual(turns.rows.last?.id, id)
+        XCTAssertEqual(turns.rawText(id: id), "收到了")
+        XCTAssertEqual(turns.confirmedText, "我：幾點？\n對方：已收到")
+        XCTAssertEqual(turns.protectedRows, [1])
+
+        // Fast-path O(1) append after rollback recovers cleanly with no duplicates.
+        turns.applyDelta(keepCommitted: 2, appended: [tail], generation: generation)
+        XCTAssertEqual(turns.rows.count, 3)
+        XCTAssertEqual(turns.confirmedText, "我：幾點？\n對方：已收到\n我：下一個")
+        XCTAssertEqual(turns.durableText, turns.confirmedText)
+    }
 }

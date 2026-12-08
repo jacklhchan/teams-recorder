@@ -4,6 +4,9 @@ import SwiftUI
 
 private struct CaptionEvent: Decodable {
     let error: String?
+    let delta: Bool?
+    let keepCommitted: Int?
+    let appendedCommitted: [CaptionUtterance]?
     let committedRows: [CaptionUtterance]?
     let pendingRows: [CaptionUtterance]?
     let ready: Bool?
@@ -298,6 +301,9 @@ final class MeetingCaptions: ObservableObject {
     private var sessionID = UUID()
     private var ready = false
     private var previousText = ""
+    private var previousDisplayedText = ""
+    private var convertedCommittedLines: [String] = []
+    private var displayedCommittedLines: [String] = []
 
     private var draftSession: RecordingPendingSession?
     private var checkpoint: Task<Void, Never>?
@@ -354,6 +360,9 @@ final class MeetingCaptions: ObservableObject {
         recognitionComplete = false
         missedSpeech = fromRecordingStart && !recorder.captionFeedCoveredLiveStart
         previousText = ""
+        previousDisplayedText = ""
+        convertedCommittedLines = []
+        displayedCommittedLines = []
         confirmedSource = nil
         confirmedText = ""
         partialText = ""
@@ -489,11 +498,30 @@ final class MeetingCaptions: ObservableObject {
 
     func retry() {
         guard canRetry, recorder?.isRecording == true else { return }
+        activeLanguage = selectedLanguage
+        restartWorkerPreservingTranscript()
+    }
+
+    func changeLanguage(_ language: MeetingLanguage) {
+        selectedLanguage = language
+        guard let recorder, recorder.isRecording, !recorder.isStopping, !finishingCaptions,
+              activeLanguage != language else { return }
+        activeLanguage = language
+        if reviewSessionEnabled && cloudAllowed && !reviewPaused {
+            _ = configureReview()
+        }
+        restartWorkerPreservingTranscript()
+    }
+
+    private func restartWorkerPreservingTranscript() {
         turns.freezeForRetry(partial: partialText)
         previousText = text
+        previousDisplayedText = LiveCaptionPresentation.display(previousText)
         confirmedText = previousText
+        convertedCommittedLines = []
+        displayedCommittedLines = []
         partialText = ""
-        displayedConfirmed = LiveCaptionPresentation.display(previousText)
+        displayedConfirmed = previousDisplayedText
         displayedPartial = ""
         confirmedSource = nil
         launch()
@@ -569,8 +597,27 @@ final class MeetingCaptions: ObservableObject {
         scheduleTimeout(id: id, seconds: 60, finishing: false)
     }
 
+    private static func toTraditional(_ value: String) -> String {
+        value.applyingTransform(StringTransform("Simplified-Traditional"), reverse: false) ?? value
+    }
+
+    private static func convertRow(_ row: CaptionUtterance) -> CaptionUtterance {
+        let converted = toTraditional(row.text)
+        return converted == row.text ? row : CaptionUtterance(id: row.id, text: converted, speaker: row.speaker, speakerId: row.speakerId)
+    }
+
     private func receive(_ event: CaptionEvent, id: UUID) {
         guard sessionID == id, process != nil else { return }
+        apply(event, id: id)
+    }
+
+    /// Internal entry point for deterministic unit testing of JSON caption events.
+    func applyEventJSONForTesting(_ data: Data, id: UUID) throws {
+        let event = try JSONDecoder().decode(CaptionEvent.self, from: data)
+        apply(event, id: id)
+    }
+
+    private func apply(_ event: CaptionEvent, id: UUID) {
         if let error = event.error { fail(error); return }
         if event.finished == true {
             status = text.isEmpty ? "Finished · No speech recognized" : "Finished · Live draft"
@@ -580,16 +627,44 @@ final class MeetingCaptions: ObservableObject {
             return
         }
         if event.ready == true { ready = true }
-        if let confirmed = event.confirmed {
+        if event.delta == true, let keep = event.keepCommitted, let appended = event.appendedCommitted {
+            hasStructuredRows = true
+            let convertedAppended = appended.map(Self.convertRow)
+            let convertedPending = (event.pendingRows ?? []).map(Self.convertRow)
+            turns.applyDelta(keepCommitted: keep, appended: convertedAppended, generation: id, pending: convertedPending)
+            let clampedKeep = max(0, min(keep, convertedCommittedLines.count))
+            let committedChanged = clampedKeep < convertedCommittedLines.count || !convertedAppended.isEmpty
+            if committedChanged {
+                if clampedKeep < convertedCommittedLines.count {
+                    convertedCommittedLines.removeSubrange(clampedKeep...)
+                    displayedCommittedLines.removeSubrange(clampedKeep...)
+                }
+                for row in convertedAppended {
+                    let line = row.line
+                    convertedCommittedLines.append(line)
+                    displayedCommittedLines.append(LiveCaptionPresentation.display(line))
+                }
+                let currentConfirmed = convertedCommittedLines.joined(separator: "\n")
+                confirmedText = [previousText, currentConfirmed].filter { !$0.isEmpty }.joined(separator: "\n")
+                let currentDisplayed = displayedCommittedLines.joined(separator: "\n")
+                displayedConfirmed = [previousDisplayedText, currentDisplayed].filter { !$0.isEmpty }.joined(separator: "\n")
+                glossary.observeOpening(confirmedText)
+                if reviewSessionEnabled {
+                    revision.reconcileLocally(confirmedForReview, protectedRows: turns.protectedRows, rowIDs: reviewRowIDs)
+                }
+            }
+            partialText = convertedPending.map(\.line).joined(separator: "\n")
+            displayedPartial = LiveCaptionPresentation.display(partialText)
+        } else if let confirmed = event.confirmed {
             if confirmed != confirmedSource {
                 confirmedSource = confirmed
-                let converted = confirmed.applyingTransform(StringTransform("Simplified-Traditional"), reverse: false) ?? confirmed
+                let converted = Self.toTraditional(confirmed)
                 confirmedText = [previousText, converted].filter { !$0.isEmpty }.joined(separator: "\n")
                 displayedConfirmed = LiveCaptionPresentation.display(confirmedText)
                 glossary.observeOpening(confirmedText)
             }
             let partial = event.partial ?? ""
-            partialText = partial.applyingTransform(StringTransform("Simplified-Traditional"), reverse: false) ?? partial
+            partialText = Self.toTraditional(partial)
             displayedPartial = LiveCaptionPresentation.display(partialText)
             if let rows = event.committedRows {
                 hasStructuredRows = true
@@ -747,7 +822,12 @@ struct MeetingCaptionControls: View {
                 .frame(maxWidth: 400, alignment: .leading)
                 .accessibilityIdentifier("recorder.record.caption-engine")
                 .disabled(busy)
-                Picker("Spoken language", selection: $captions.selectedLanguage) {
+            }
+            if !recorder.isStopping && !captions.finishingCaptions {
+                Picker("Spoken language", selection: Binding(
+                    get: { captions.isEnabled(on: recorder) ? captions.activeLanguage : captions.selectedLanguage },
+                    set: { captions.changeLanguage($0) }
+                )) {
                     ForEach(MeetingLanguage.allCases, id: \.self) { language in
                         Text(language.displayName).tag(language)
                     }
@@ -875,7 +955,9 @@ private struct MeetingCaptionWindow: View {
                                   collapse: { [weak captions] in captions?.setWindowExpanded(false) },
                                   dismiss: { [weak captions] in captions?.closeWindow() },
                                   reviewProviderTitle: captions.activeReviewSource.destination,
-                                  speakers: turns.speakers, renameSpeaker: speakerAction)
+                                  speakers: turns.speakers, renameSpeaker: speakerAction,
+                                  activeLanguage: captions.activeLanguage,
+                                  changeLanguage: captions.canEdit ? { [weak captions] language in captions?.changeLanguage(language) } : nil)
         }
         return ZStack {
             if captions.windowExpanded {

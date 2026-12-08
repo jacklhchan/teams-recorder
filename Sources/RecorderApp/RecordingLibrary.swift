@@ -9,6 +9,7 @@ enum RecordingSource: String, Codable, Equatable, Hashable, Sendable {
 enum RecordingTitleOrigin: String, Codable, Equatable, Hashable, Sendable {
     case unset
     case meetingIntelligence
+    case teamsMeeting
     case manual
 }
 

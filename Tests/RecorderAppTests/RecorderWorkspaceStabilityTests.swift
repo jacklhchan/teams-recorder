@@ -208,6 +208,7 @@ private final class StabilityCountdownPresenter:
 {
     func present(
         seconds _: Int,
+        startNow _: @escaping @MainActor () -> Void,
         cancel _: @escaping @MainActor () -> Void
     ) {}
 

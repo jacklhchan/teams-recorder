@@ -4,9 +4,25 @@ import XCTest
 
 @MainActor
 final class TeamsAutoMeetingPresentationTests: XCTestCase {
+    func testCountdownPanelOffersStartNow() throws {
+        let presenter = TeamsAutoMeetingCountdownPanelController()
+        var starts = 0
+        var skips = 0
+        presenter.present(seconds: 5, startNow: { starts += 1 }, cancel: { skips += 1 })
+        defer { presenter.dismiss() }
+        let panel = try XCTUnwrap(NSApplication.shared.windows.first {
+            $0.title == "Teams Window Auto Recording" && $0.isVisible
+        })
+        render(panel: panel)
+        try click(panel: panel, identifier: TeamsAutoMeetingCountdownAccessibility.startID)
+        presenter.windowWillClose(Notification(name: NSWindow.willCloseNotification))
+        XCTAssertEqual(starts, 1)
+        XCTAssertEqual(skips, 0)
+    }
+
     func testCountdownCollapsePersistsWithinEpisodeAndResetsForNext() throws {
         let presenter = TeamsAutoMeetingCountdownPanelController()
-        presenter.present(seconds: 5, cancel: {})
+        presenter.present(seconds: 5, startNow: {}, cancel: {})
         defer { presenter.dismiss() }
 
         let panel = try XCTUnwrap(
@@ -24,13 +40,13 @@ final class TeamsAutoMeetingPresentationTests: XCTestCase {
         XCTAssertTrue(contains(panel: panel, identifier: TeamsAutoMeetingCountdownAccessibility.runningID))
         XCTAssertFalse(contains(panel: panel, identifier: TeamsAutoMeetingCountdownAccessibility.secondsID))
 
-        presenter.present(seconds: 4, cancel: {})
+        presenter.present(seconds: 4, startNow: {}, cancel: {})
         render(panel: panel)
         XCTAssertTrue(contains(panel: panel, identifier: TeamsAutoMeetingCountdownAccessibility.runningID))
         XCTAssertFalse(contains(panel: panel, identifier: TeamsAutoMeetingCountdownAccessibility.secondsID))
 
         presenter.dismiss()
-        presenter.present(seconds: 3, cancel: {})
+        presenter.present(seconds: 3, startNow: {}, cancel: {})
         render(panel: panel)
         XCTAssertTrue(contains(panel: panel, identifier: TeamsAutoMeetingCountdownAccessibility.secondsID))
         XCTAssertTrue(contains(panel: panel, identifier: TeamsAutoMeetingCountdownAccessibility.cancelID))
@@ -39,7 +55,7 @@ final class TeamsAutoMeetingPresentationTests: XCTestCase {
 
     func testCountdownContentSizesUseNativeFrameConversion() throws {
         let presenter = TeamsAutoMeetingCountdownPanelController()
-        presenter.present(seconds: 5, cancel: {})
+        presenter.present(seconds: 5, startNow: {}, cancel: {})
         defer { presenter.dismiss() }
 
         let panel = try XCTUnwrap(
@@ -72,14 +88,14 @@ final class TeamsAutoMeetingPresentationTests: XCTestCase {
         XCTAssertEqual(presenter.panelFrame.maxX, initialTopRight.0)
         XCTAssertEqual(presenter.panelFrame.maxY, initialTopRight.1)
 
-        presenter.present(seconds: 4, cancel: {})
+        presenter.present(seconds: 4, startNow: {}, cancel: {})
         XCTAssertEqual(
             presenter.panelContentBounds.size,
             FloatingPanelLayout.collapsedSize
         )
 
         presenter.dismiss()
-        presenter.present(seconds: 3, cancel: {})
+        presenter.present(seconds: 3, startNow: {}, cancel: {})
         XCTAssertEqual(
             presenter.panelContentLayoutRect.size,
             .init(width: 360, height: 94)
@@ -92,7 +108,7 @@ final class TeamsAutoMeetingPresentationTests: XCTestCase {
 
     func testAutoMeetingFloatingPanelExposesNativeMinimizeButton() {
         let presenter = TeamsAutoMeetingCountdownPanelController()
-        presenter.present(seconds: 5, cancel: {})
+        presenter.present(seconds: 5, startNow: {}, cancel: {})
         defer { presenter.dismiss() }
 
         let panel = NSApp.windows.first {
@@ -254,12 +270,12 @@ final class TeamsAutoMeetingPresentationTests: XCTestCase {
         let episode = TeamsAutoMeetingPresentationEpisode()
         var callCount = 0
 
-        let shouldOrderInitialPresentation = episode.present {
+        let shouldOrderInitialPresentation = episode.present(startNow: {}) {
             callCount += 1
             episode.consumeCancel()
         }
         episode.consumeCancel()
-        let shouldOrderSameEpisodeTick = episode.present {
+        let shouldOrderSameEpisodeTick = episode.present(startNow: {}) {
             callCount += 1
         }
         episode.consumeCancel()
@@ -273,7 +289,7 @@ final class TeamsAutoMeetingPresentationTests: XCTestCase {
         let episode = TeamsAutoMeetingPresentationEpisode()
         var callCount = 0
 
-        XCTAssertTrue(episode.present {
+        XCTAssertTrue(episode.present(startNow: {}) {
             callCount += 1
         })
         episode.dismiss()
@@ -281,7 +297,7 @@ final class TeamsAutoMeetingPresentationTests: XCTestCase {
 
         XCTAssertEqual(callCount, 0)
 
-        let shouldOrderNewEpisode = episode.present {
+        let shouldOrderNewEpisode = episode.present(startNow: {}) {
             callCount += 1
         }
         episode.consumeCancel()
@@ -295,10 +311,10 @@ final class TeamsAutoMeetingPresentationTests: XCTestCase {
         let episode = TeamsAutoMeetingPresentationEpisode()
         var invokedAction = ""
 
-        XCTAssertTrue(episode.present {
+        XCTAssertTrue(episode.present(startNow: {}) {
             invokedAction = "initial"
         })
-        XCTAssertFalse(episode.present {
+        XCTAssertFalse(episode.present(startNow: {}) {
             invokedAction = "latest"
         })
         episode.consumeCancel()

@@ -3,6 +3,23 @@ import XCTest
 
 final class TeamsAutoMeetingCoordinatorTests: XCTestCase {
     @MainActor
+    func testStartNowOnlyConsumesAnActiveCountdownOnce() {
+        let coordinator = TeamsAutoMeetingCoordinator()
+        var commands: [TeamsAutoMeetingCommand] = []
+        coordinator.onCommand = { commands.append($0) }
+        coordinator.setEnabled(true)
+        coordinator.startCountdownNow()
+        XCTAssertTrue(commands.isEmpty)
+        coordinator.handleMeetingState(isInMeeting: true)
+        coordinator.startCountdownNow()
+        coordinator.startCountdownNow()
+        coordinator.cancelCountdown()
+        XCTAssertEqual(coordinator.state, .starting)
+        XCTAssertFalse(coordinator.hasPendingTimer)
+        XCTAssertEqual(commands, [.startRecording])
+    }
+
+    @MainActor
     func testConfirmedEndStopsAutomaticRecordingWithoutSecondDebounce() async {
         let ticker = ManualAutoMeetingTicker()
         let coordinator = TeamsAutoMeetingCoordinator(

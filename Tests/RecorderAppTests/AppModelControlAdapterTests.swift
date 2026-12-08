@@ -30,6 +30,55 @@ final class AppModelControlAdapterTests: XCTestCase {
         XCTAssertNil(response.error)
     }
 
+    func testTeamsAutoLiveTranscriptIsOptInAndPersists() {
+        let suite = UUID().uuidString
+        let prefs = UserDefaults(suiteName: suite)!
+        defer { prefs.removePersistentDomain(forName: suite) }
+        let model = AppModel(defaults: prefs, performStartupWork: false)
+        XCTAssertFalse(model.teamsAutoLiveTranscriptEnabled)
+        model.setTeamsAutoLiveTranscriptEnabled(true)
+        let restored = AppModel(defaults: prefs, performStartupWork: false)
+        XCTAssertTrue(restored.teamsAutoLiveTranscriptEnabled)
+        XCTAssertFalse(restored.captions.reviewRequested)
+        restored.setTeamsAutoLiveTranscriptEnabled(false)
+        XCTAssertFalse(AppModel(defaults: prefs, performStartupWork: false).teamsAutoLiveTranscriptEnabled)
+    }
+
+    func testTeamsSubjectRejectsGenericNavigationAndParticipantWindows() {
+        let subject = TeamsMeetingWindowResolver.meetingSubject
+        XCTAssertEqual(subject("(3) Design – Phase 2 | Contoso | Microsoft Teams"), "Design – Phase 2")
+        XCTAssertEqual(subject("Meeting | 預算檢討 | Microsoft Teams"), "預算檢討")
+        XCTAssertEqual(subject("Phase 2 - Microsoft Teams"), "Phase 2")
+        for title in ["Teams meeting", "", "會議 | Microsoft Teams", "Chat | Alice | Microsoft Teams", "Call with Alice", "Alice | Chat | Microsoft Teams", "Meeting join", "Notification"] {
+            XCTAssertNil(subject(title), title)
+        }
+    }
+
+    func testMeetingTitleIsPreservedDuringFinalizationAndManualClearingWins() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = RecordingPendingStore(root: root)
+        try store.prepareRoot()
+        let folder = root.appendingPathComponent("Session")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let session = try store.openSession(for: folder.lastPathComponent)
+        try store.setTeamsMeetingTitleIfUnset("Synthetic Planning", in: session)
+        let finalMedia = RecordingSessionMetadata(mediaKind: .audio, source: .teamsAutomatic)
+        try store.saveRecordingMetadata(finalMedia, in: session)
+        var metadata = try store.retentionMetadata(in: session)
+        XCTAssertEqual(metadata.title, "Synthetic Planning")
+        XCTAssertEqual(metadata.titleOrigin, .teamsMeeting)
+        for manual in ["My own title", nil] {
+            metadata.applyTitleEdit(.manual(manual))
+            try store.saveRecordingMetadata(metadata, in: session)
+            try store.setTeamsMeetingTitleIfUnset("Different meeting", in: session)
+            try store.saveRecordingMetadata(finalMedia, in: session)
+            metadata = try store.retentionMetadata(in: session)
+            XCTAssertEqual(metadata.title, manual)
+            XCTAssertEqual(metadata.titleOrigin, .manual)
+        }
+    }
+
     func testStopDuringActiveAutomaticRecordingSuppressesCurrentMeeting() async throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(
             "AppModelControlAdapterTests-\(UUID().uuidString)",
@@ -66,6 +115,7 @@ final class AppModelControlAdapterTests: XCTestCase {
         )
         model.systemAudioPermission = .granted
         model.microphonePermission = .granted
+        model.setTeamsAutoLiveTranscriptEnabled(true)
         let adapter = AppModelControlAdapter(model: model)
 
         _ = await adapter.handle(.init(
@@ -88,6 +138,13 @@ final class AppModelControlAdapterTests: XCTestCase {
                 && model.recordingOwnership == .teamsAutomatic
                 && !model.isCaptureLifecycleWorking
         }
+
+        XCTAssertTrue(model.captions.isEnabled(on: engine))
+        XCTAssertFalse(model.captions.reviewSessionEnabled)
+        let admitted = try XCTUnwrap(engine.copyAdmittedPendingSession())
+        let captureMetadata = try RecordingPendingStore(root: paths.pendingRecordingsDirectory).retentionMetadata(in: admitted)
+        XCTAssertEqual(captureMetadata.title, "Weekly sync")
+        XCTAssertEqual(captureMetadata.titleOrigin, .teamsMeeting)
 
         let response = await adapter.handle(.init(requestID: "auto-stop", command: .stop))
         await waitUntil { !engine.isRecording && !model.isCaptureLifecycleWorking }
@@ -127,9 +184,11 @@ final class AppModelControlAdapterTests: XCTestCase {
         model.microphonePermission = .granted
         let adapter = AppModelControlAdapter(model: model)
 
+        model.setTeamsAutoLiveTranscriptEnabled(true)
         let first = await adapter.handle(.init(requestID: "start-1", command: .start))
         XCTAssertTrue(first.ok)
         await waitUntil { engine.isRecording }
+        XCTAssertFalse(model.captions.isEnabled(on: engine))
         XCTAssertEqual(engine.copyAdmittedPendingSession()?.displayURL.deletingLastPathComponent().standardizedFileURL,
                        paths.pendingRecordingsDirectory.standardizedFileURL)
         let second = await adapter.handle(.init(requestID: "start-2", command: .start))

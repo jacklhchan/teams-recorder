@@ -166,6 +166,15 @@ final class TeamsAutoMeetingCoordinator {
         }
     }
 
+    func startCountdownNow() {
+        guard case .startCountdown = state, isEnabled, isInMeeting else { return }
+        invalidateTimer()
+        let expectedGeneration = generation
+        state = .starting
+        guard generation == expectedGeneration, isEnabled, isInMeeting, state == .starting else { return }
+        onCommand?(.startRecording)
+    }
+
     func cancelCountdown() {
         guard case .startCountdown = state else { return }
         invalidateTimer()
@@ -283,12 +292,7 @@ final class TeamsAutoMeetingCoordinator {
                     self.timerTask = nil
                     switch kind {
                     case .start:
-                        self.state = .starting
-                        guard self.generation == expectedGeneration,
-                              self.isEnabled,
-                              self.isInMeeting,
-                              self.state == .starting else { return }
-                        self.onCommand?(.startRecording)
+                        self.startCountdownNow()
                     case .stop:
                         if self.suppressesStopCommandUntilEndDebounce {
                             self.suppressesStopCommandUntilEndDebounce = false

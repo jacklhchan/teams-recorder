@@ -185,12 +185,48 @@ struct RecorderSettingsView: View {
                         )
                         TeamsAutoMeetingStateView(
                             presentation: autoMeetingPresentation,
+                            startNow: model.startTeamsCountdownNow,
                             cancel: model.cancelTeamsAutoMeetingCountdown,
                             rearm: { _ = model.rearmTeamsAutoMeeting() }
                         )
                     }
                     Divider()
+                    Toggle("Start local Live Transcript with each automatic recording", isOn: Binding(
+                        get: { model.teamsAutoLiveTranscriptEnabled }, set: model.setTeamsAutoLiveTranscriptEnabled
+                    ))
+                    .accessibilityIdentifier("teams-auto-live-transcript")
+                    .background(RecorderSettingsAccessibilityMarker(identifier: "teams-auto-live-transcript"))
+                    Toggle(isOn: Binding(get: { model.teamsPreRollEnabled }, set: model.setTeamsPreRollEnabled)) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Include audio from before the countdown ends")
+                            Text("Once Teams is detected, keep up to 12 seconds of the selected audio sources in memory. Skipping discards this audio.")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                    .accessibilityIdentifier("teams-audio-pre-roll")
+                    .background(RecorderSettingsAccessibilityMarker(identifier: "teams-audio-pre-roll"))
+                    Divider()
                     PostMeetingSettingsControls(model: model)
+                }
+            }
+
+            SettingsGroup("Silence reminder") {
+                VStack(alignment: .leading, spacing: 10) {
+                    Toggle("Remind me when both audio sources are silent", isOn: $model.silenceReminderEnabled)
+                        .accessibilityIdentifier("recording-silence-reminder")
+                        .background(RecorderSettingsAccessibilityMarker(identifier: "recording-silence-reminder"))
+                    if model.silenceReminderEnabled {
+                        Picker("Remind after", selection: $model.silenceReminderMinutes) {
+                            Text("5 minutes").tag(5)
+                            Text("10 minutes").tag(10)
+                        }
+                        .accessibilityIdentifier("recording-silence-minutes")
+                        .background(RecorderSettingsAccessibilityMarker(identifier: "recording-silence-minutes"))
+                        .fixedSize()
+                        Toggle("Stop recording if I don’t respond within 60 seconds", isOn: $model.silenceAutoStopEnabled)
+                            .accessibilityIdentifier("recording-silence-auto-stop")
+                            .background(RecorderSettingsAccessibilityMarker(identifier: "recording-silence-auto-stop"))
+                    }
                 }
             }
         }
@@ -812,6 +848,7 @@ private struct TeamsAutoMeetingDetailView: View {
 
 private struct TeamsAutoMeetingStateView: View {
     let presentation: TeamsAutoMeetingPresentation
+    let startNow: () -> Void
     let cancel: () -> Void
     let rearm: () -> Void
 
@@ -827,6 +864,8 @@ private struct TeamsAutoMeetingStateView: View {
                     )
                 )
             if presentation.showsCancel {
+                Button("Start Now", action: startNow)
+                    .accessibilityIdentifier("teams-auto-recording-start-now")
                 Button(action: cancel) { Image(systemName: "xmark") }
                     .buttonStyle(.bordered)
                     .help("Cancel automatic recording")

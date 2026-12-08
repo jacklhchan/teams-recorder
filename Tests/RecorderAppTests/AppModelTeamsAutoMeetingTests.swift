@@ -4,6 +4,142 @@ import XCTest
 
 @MainActor
 final class AppModelTeamsAutoMeetingTests: XCTestCase {
+    func testLateSupersededWindowScanPreservesNewMeetingTitleAndOpening() async throws {
+        let fixture = makeRecordingFixture()
+        let app = CaptureApplication(processID: 42, bundleIdentifier: "com.microsoft.teams2", name: "Teams")
+        try await fixture.engine.startMonitoring(selection: .application(app), microphoneUID: fixture.model.selectedMicDevice?.uid)
+        fixture.model.setTeamsPreRollEnabled(true)
+        fixture.model.setTeamsAutoMeetingEnabled(true)
+        await detectTeamsMeeting(in: fixture)
+        for source in [AudioSourceKind.system, .microphone] {
+            fixture.source.emitAudio(try .stereo(source: source, startFrame: 0, left: [0.7], right: [0.7]))
+        }
+
+        let barrier = AutoMeetingPauseInstallationBarrier()
+        fixture.source.teamsRefreshPauseInstallationBarrier = barrier
+        fixture.source.pauseTeamsRefresh = true
+        let oldScan = Task { await fixture.model.refreshTeamsScreenCaptureNow() }
+        await barrier.waitForArrival()
+        fixture.source.resumeTeamsRefresh()
+        fixture.source.teamsWindows = [localTeamsWindow(id: 72, title: "Synthetic Second Meeting")]
+        await fixture.model.refreshTeamsScreenCaptureNow()
+        for source in [AudioSourceKind.system, .microphone] {
+            fixture.source.emitAudio(try .stereo(source: source, startFrame: 10, left: [0.2, 0.3], right: [0.2, 0.3]))
+        }
+        await barrier.release()
+        await oldScan.value
+        fixture.model.startTeamsCountdownNow()
+        await waitUntil { fixture.engine.isRecording && !fixture.model.isCaptureLifecycleWorking }
+        XCTAssertEqual(fixture.engine.openingAudioDuration, 2.0 / 48_000)
+        let session = try XCTUnwrap(fixture.engine.copyAdmittedPendingSession())
+        let metadata = try RecordingPendingStore(root: fixture.pendingRoot).retentionMetadata(in: session)
+        XCTAssertEqual(metadata.title, "Synthetic Second Meeting")
+        _ = fixture.model.stopRecordingFromControl()
+        await waitUntil { !fixture.engine.isRecording && !fixture.model.isCaptureLifecycleWorking }
+    }
+
+    func testOpeningAudioTransfersPreviewMonitorToReplacementWindow() async throws {
+        for interrupted in [false, true] {
+            let fixture = makeRecordingFixture()
+            fixture.model.setTeamsPreRollEnabled(true)
+            fixture.model.setTeamsAutoMeetingEnabled(true)
+            await detectTeamsMeeting(in: fixture)
+            for kind in [AudioSourceKind.system, .microphone] {
+                fixture.source.emitAudio(try .stereo(source: kind, startFrame: 0, left: [0.7], right: [0.7]))
+            }
+            if interrupted {
+                fixture.source.pauseStop = true
+                fixture.source.teamsWindows = []
+                await fixture.model.refreshTeamsScreenCaptureNow()
+                await waitUntil { fixture.source.hasPausedStop }
+            }
+            fixture.source.teamsWindows = [localTeamsWindow(id: 72, title: "Synthetic Second Meeting")]
+            let previousScans = fixture.source.teamsRefreshCount
+            let replacement = Task { await fixture.model.refreshTeamsScreenCaptureNow() }
+            await waitUntil { fixture.source.teamsRefreshCount > previousScans }
+            fixture.source.resumeStop()
+            await replacement.value
+            for kind in [AudioSourceKind.system, .microphone] {
+                fixture.source.emitAudio(try .stereo(source: kind, startFrame: 1, left: [0.2, 0.3], right: [0.2, 0.3]))
+            }
+            fixture.model.startTeamsCountdownNow()
+            await waitUntil { fixture.engine.isRecording && !fixture.model.isCaptureLifecycleWorking }
+            XCTAssertEqual(fixture.source.stopCount, interrupted ? 1 : 0)
+            XCTAssertEqual(fixture.source.startCount, interrupted ? 2 : 1)
+            XCTAssertEqual(fixture.engine.openingAudioDuration, 2.0 / 48_000)
+            _ = fixture.model.stopRecordingFromControl()
+            await waitUntil { !fixture.engine.isRecording && !fixture.model.isCaptureLifecycleWorking }
+        }
+    }
+
+    func testOpeningAudioSurvivesStartNowAndCountdownButClearsWhenWindowDisappears() async throws {
+        for scenario in ["startNow", "countdown", "windowDisappears", "disable", "skip"] {
+            let fixture = makeRecordingFixture()
+            XCTAssertFalse(fixture.model.teamsPreRollEnabled)
+            fixture.model.setTeamsPreRollEnabled(true)
+            XCTAssertTrue(fixture.defaults.bool(forKey: "teamsPreRollEnabled"))
+            fixture.model.setTeamsAutoMeetingEnabled(true)
+            await detectTeamsMeeting(in: fixture)
+            XCTAssertTrue(fixture.engine.isMonitoring)
+            for source in [AudioSourceKind.system, .microphone] {
+                fixture.source.emitAudio(try .stereo(source: source, startFrame: 64,
+                                                    left: [0.3, 0.2], right: [0.3, 0.2]))
+            }
+            XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: fixture.pendingRoot.path).isEmpty)
+            if scenario == "skip" {
+                fixture.model.cancelTeamsAutoMeetingCountdown()
+                XCTAssertEqual(fixture.model.teamsAutoMeetingState, .suppressedUntilMeetingEnd)
+                XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: fixture.pendingRoot.path).isEmpty)
+                _ = fixture.model.rearmTeamsAutoMeeting()
+            } else if scenario == "windowDisappears" {
+                fixture.source.teamsWindows = []
+                await fixture.model.refreshTeamsScreenCaptureNow()
+            } else if scenario == "disable" {
+                fixture.model.setTeamsPreRollEnabled(false)
+            }
+            if scenario == "countdown" { await fire(fixture.ticker, count: 5) }
+            else { fixture.model.startTeamsCountdownNow() }
+            await waitUntil { fixture.engine.isRecording && !fixture.model.isCaptureLifecycleWorking }
+            XCTAssertEqual(fixture.engine.openingAudioDuration, ["startNow", "countdown"].contains(scenario) ? 2.0 / 48_000 : 0, scenario)
+            _ = fixture.model.stopRecordingFromControl()
+            await waitUntil { !fixture.engine.isRecording && !fixture.model.isCaptureLifecycleWorking }
+        }
+    }
+
+    func testOpeningAudioCancelStopsOnlyMonitorStartedForPreview() async throws {
+        for existing in [false, true] {
+            let fixture = makeRecordingFixture()
+            let app = CaptureApplication(processID: 42, bundleIdentifier: "com.microsoft.teams2", name: "Teams")
+            if existing {
+                try await fixture.engine.startMonitoring(selection: .application(app), microphoneUID: fixture.model.selectedMicDevice?.uid)
+            }
+            fixture.model.setTeamsPreRollEnabled(true)
+            fixture.model.setTeamsAutoMeetingEnabled(true)
+            await detectTeamsMeeting(in: fixture)
+            XCTAssertTrue(fixture.engine.isMonitoring)
+            fixture.model.cancelTeamsAutoMeetingCountdown()
+            if !existing { await waitUntil { !fixture.engine.isMonitoring } }
+            XCTAssertEqual(fixture.engine.isMonitoring, existing)
+            XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: fixture.pendingRoot.path).isEmpty)
+            await fixture.engine.stopMonitoring()
+        }
+    }
+
+    func testStartNowUsesAutomaticAdmissionAndCreatesOnlyOneRecording() async {
+        let fixture = makeRecordingFixture()
+        fixture.model.setTeamsAutoMeetingEnabled(true)
+        await detectTeamsMeeting(in: fixture)
+        fixture.model.startTeamsCountdownNow()
+        fixture.model.startTeamsCountdownNow()
+        await waitUntil { fixture.engine.isRecording && !fixture.model.isCaptureLifecycleWorking }
+        XCTAssertEqual(fixture.model.recordingOwnership, .teamsAutomatic)
+        XCTAssertEqual(fixture.model.teamsAutoMeetingState, .automaticRecording)
+        XCTAssertEqual(fixture.source.startCount, 1)
+        XCTAssertEqual(fixture.permissionRequestCount.value, 0)
+        fixture.model.startOrStop()
+        await waitUntil { !fixture.engine.isRecording && !fixture.model.isCaptureLifecycleWorking }
+    }
+
     func testRearmNowForSuppressedActiveMeetingReusesCoordinatorCountdown() async {
         let fixture = makeRecordingFixture()
         fixture.model.setTeamsAutoMeetingEnabled(true)

@@ -366,28 +366,30 @@ FFprobe, or development-only synthetic provider runtime helper.
 
 ## Teams Auto Recording
 
-Teams Auto Recording uses the Microsoft Teams desktop Third-party app API to
-observe authoritative meeting state:
+Under **Settings → Recording → Teams**, enable **Teams Window Auto Mode (Beta)**.
+Select Microsoft Teams or All System Audio and grant the requested macOS audio permissions.
+Recorder checks the desktop app’s windows and local audio activity. When it detects
+a meeting, **Start Now** skips the five-second countdown. Closing or cancelling the
+countdown skips that meeting. Manually stopping an automatic recording also skips
+the remainder of that meeting. Recorder watches for the next one.
 
-1. Enable `Settings > Privacy > Third-party app API` in Teams and complete the
-   `Local Meeting Recorder` pairing request.
-2. Grant macOS Screen & System Audio Recording and microphone permission before
-   enabling automatic recording.
-3. Enable `Teams Auto Recording` in the recorder.
-4. Joining a meeting shows a silent, cancellable five-second countdown.
-   `Cancel` suppresses automatic recording only for the current meeting, until
-   that meeting ends.
-5. Leaving stops only a recording that was started automatically, and only
-   after Teams reports that the meeting has ended continuously for ten seconds.
-   Rejoining during that debounce keeps the recording running.
-6. A Teams API disconnect never stops an active recording.
-7. Screen capture starts off and remains a manual control. It can be enabled
-   during an active recording.
-8. `Teams Mute Sync` is independent of Teams Auto Recording and may remain
-   disabled.
-9. Manual recordings are never auto-stopped. Manually stopping an
-   automatically started recording suppresses automatic restart for the rest of
-   the same meeting.
+Two settings apply to future automatic recordings:
+
+- **Start local Live Transcript with each automatic recording** uses the selected
+  local speech engine and spoken language.
+- **Include audio from before the countdown ends** keeps up to 12 seconds of
+  audio in memory once a meeting candidate is detected. Saved recordings can
+  include the available opening audio. Skipping the meeting discards that buffer.
+
+When available, a Teams meeting subject supplies the initial library title.
+You can rename the recording in the library. Screen capture can be enabled
+manually during a recording.
+
+Recorder keeps recording through an uncertain meeting exit. Under
+**Settings → Recording → Silence reminder**, you can request a reminder after
+5 or 10 minutes of silence on both sources. The reminder lets you keep recording
+or stop. To end recording after an unanswered 60-second warning, enable the
+separate automatic-stop option.
 
 ## Mic Mute
 

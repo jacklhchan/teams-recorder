@@ -412,7 +412,7 @@ struct MeetingIntelligencePublisher: MeetingIntelligencePublishing, @unchecked S
         case .meetingIntelligence:
             return capturedTitleOrigin == .meetingIntelligence
                 && normalizedTitle(current.title) == normalizedTitle(capturedTitle)
-        case .manual:
+        case .teamsMeeting, .manual:
             return false
         }
     }

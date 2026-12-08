@@ -750,7 +750,7 @@ private final class CountdownPresenterSpy: TeamsAutoMeetingCountdownPresenting {
 
     private(set) var cancel: (@MainActor () -> Void)?
 
-    func present(seconds _: Int, cancel: @escaping @MainActor () -> Void) {
+    func present(seconds _: Int, startNow _: @escaping @MainActor () -> Void, cancel: @escaping @MainActor () -> Void) {
         self.cancel = cancel
         presentCount += 1
     }

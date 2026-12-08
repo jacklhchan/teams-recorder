@@ -109,6 +109,7 @@ enum TeamsWindowRefreshOutcome: Equatable, Sendable {
 @MainActor
 final class RecordingEngine: ObservableObject {
     @Published private(set) var isRecording = false
+    private(set) var openingAudioDuration: TimeInterval = 0
     @Published private(set) var isMonitoring = false
     @Published private(set) var startedAt: Date?
     @Published private(set) var outputFolder: URL?
@@ -139,6 +140,7 @@ final class RecordingEngine: ObservableObject {
     private let coordinatorFactory: RecordingMediaCoordinatorFactory
     private let metadataWriter: RecordingMetadataWriter
     private let sessionDateProvider: () -> Date
+    let silenceClock: @Sendable () -> TimeInterval
     var onUnexpectedStopRequested: ((CaptureEvent) -> Void)?
     private let onRecordingStopped: (RecordingResult?) -> Void
     private let callbackGate = RecordingCallbackGate()
@@ -152,6 +154,8 @@ final class RecordingEngine: ObservableObject {
     private var nextRecordingEpoch: UInt64 = 0
     private var microphoneSwitchGeneration: UInt64 = 0
     private var microphoneSwitchTransition: MicrophoneSwitchTransition?
+    private var openingMonitorLease: UUID?
+    private var openingMonitorStop: Task<Void, Never>?
     private var activeSelection: ResolvedCaptureSelection?
     private var activeMicrophoneUID: String?
     @Published private(set) var isStopping = false {
@@ -195,12 +199,14 @@ final class RecordingEngine: ObservableObject {
         },
         mixerBlockFrames: Int = 960,
         sessionDateProvider: @escaping () -> Date = Date.init,
+        silenceClock: @escaping @Sendable () -> TimeInterval = { RecordingSilenceClock.now },
         virtualMicPublisher: VirtualMicPublishing = VirtualMicPublisher(),
         onRecordingStopped: @escaping (RecordingResult?) -> Void = { _ in }
     ) {
         self.captureSource = captureSource
         self.metadataWriter = metadataWriter
         self.sessionDateProvider = sessionDateProvider
+        self.silenceClock = silenceClock
         self.onRecordingStopped = onRecordingStopped
         if let coordinatorFactory {
             self.coordinatorFactory = coordinatorFactory
@@ -220,7 +226,7 @@ final class RecordingEngine: ObservableObject {
                 )
             }
         }
-        microphoneAudioPaths = MicrophoneAudioPaths(publisher: virtualMicPublisher, blockFrames: mixerBlockFrames)
+        microphoneAudioPaths = MicrophoneAudioPaths(publisher: virtualMicPublisher, blockFrames: mixerBlockFrames, silenceClock: silenceClock)
     }
 
     var continuitySnapshot: RecordingContinuitySnapshot {
@@ -249,6 +255,7 @@ final class RecordingEngine: ObservableObject {
             return .unavailable(requestedUID: microphoneUID, reason: .unsupported)
         }
 
+        microphoneAudioPaths.resetSilenceInterval()
         microphoneSwitchGeneration &+= 1
         let token = MicrophoneSwitchLifecycleToken(
             sourceSessionID: sourceSessionID,
@@ -301,8 +308,19 @@ final class RecordingEngine: ObservableObject {
 
     func startMonitoring(
         selection: ResolvedCaptureSelection,
-        microphoneUID: String?
+        microphoneUID: String?,
+        forTeamsOpening: Bool = false
     ) async throws {
+        // A normal monitor or recording takes ownership if a speculative monitor
+        // is starting, or waits for its asynchronous stop before starting again.
+        if !forTeamsOpening { openingMonitorLease = nil }
+        if let openingMonitorStop {
+            await openingMonitorStop.value
+            if !forTeamsOpening { openingMonitorLease = nil }
+        }
+        if forTeamsOpening, !isMonitoring, monitoringTransition == nil {
+            openingMonitorLease = UUID()
+        }
         let request = MonitoringRequest(
             selection: selection,
             microphoneUID: microphoneUID
@@ -322,7 +340,7 @@ final class RecordingEngine: ObservableObject {
                 do {
                     try await transition.task.value
                     clearMonitoringTransition(id: transition.id)
-                    if isSameRequest { return }
+                    if isSameRequest, isMonitoring { return }
                 } catch {
                     clearMonitoringTransition(id: transition.id)
                     if isSameRequest { throw error }
@@ -431,6 +449,35 @@ final class RecordingEngine: ObservableObject {
         }
     }
 
+    func armTeamsOpeningAudio(selection: ResolvedCaptureSelection, microphoneUID: String?, includeCaptions: Bool = false) {
+        guard isMonitoring, !isRecording, !isStopping, monitoringTransition == nil,
+              activeSelection == selection, activeMicrophoneUID == microphoneUID,
+              isSystemCaptureConnected, isMicrophoneCaptureConnected else {
+            discardTeamsOpeningAudio()
+            return
+        }
+        microphoneAudioPaths.armOpeningAudio(includeCaptions: includeCaptions)
+    }
+
+    func takeOpeningCaptionAudio() -> CaptionAudioBlock? { microphoneAudioPaths.takeOpeningCaptionAudio() }
+
+    var needsTeamsOpeningMonitorStartup: Bool { !isMonitoring || openingMonitorStop != nil }
+
+    func discardTeamsOpeningAudio(keepingMonitor: Bool = false) {
+        microphoneAudioPaths.discardOpeningAudio()
+        guard !keepingMonitor, let lease = openingMonitorLease, openingMonitorStop == nil else { return }
+        let startup = monitoringTransition?.task
+        openingMonitorStop = Task { @MainActor [weak self] in
+            _ = try? await startup?.value
+            guard let self else { return }
+            if self.openingMonitorLease == lease, !self.isRecording {
+                self.openingMonitorLease = nil
+                await self.stopMonitoring()
+            }
+            self.openingMonitorStop = nil
+        }
+    }
+
     func stopMonitoring() async {
         guard !isRecording else { return }
         await stopActiveSourceSession()
@@ -502,6 +549,7 @@ final class RecordingEngine: ObservableObject {
         microphoneUID: String?,
         baseFolder: URL,
         folderPrefix: String = "meeting",
+        includeOpeningAudio: @escaping () -> Bool = { false },
         onAdmission: ((RecordingPendingSession) throws -> Void)? = nil
     ) async throws -> URL {
         if isRecording {
@@ -518,7 +566,7 @@ final class RecordingEngine: ObservableObject {
                 selection: selection,
                 microphoneUID: microphoneUID,
                 baseFolder: baseFolder,
-                folderPrefix: folderPrefix, onAdmission: onAdmission
+                folderPrefix: folderPrefix, includeOpeningAudio: includeOpeningAudio, onAdmission: onAdmission
             )
         }
         recordingStartTransition = RecordingStartTransition(
@@ -530,6 +578,7 @@ final class RecordingEngine: ObservableObject {
             clearRecordingStartTransition(id: transitionID)
             return folder
         } catch {
+            discardTeamsOpeningAudio()
             clearRecordingStartTransition(id: transitionID)
             throw error
         }
@@ -539,7 +588,7 @@ final class RecordingEngine: ObservableObject {
         selection: ResolvedCaptureSelection,
         microphoneUID: String?,
         baseFolder: URL,
-        folderPrefix: String, onAdmission: ((RecordingPendingSession) throws -> Void)?
+        folderPrefix: String, includeOpeningAudio: () -> Bool, onAdmission: ((RecordingPendingSession) throws -> Void)?
     ) async throws -> URL {
         if isRecording {
             return outputFolder ?? baseFolder
@@ -599,16 +648,18 @@ final class RecordingEngine: ObservableObject {
         }
 
         recordingEpoch = epoch
-        microphoneAudioPaths.beginRecording(epoch, coordinator: mediaCoordinator,
-                                            systemConnected: isSystemCaptureConnected,
-                                            microphoneConnected: isMicrophoneCaptureConnected)
-        callbackGate.setRecordingEpoch(recordingEpoch, for: sourceSessionID)
-        currentHealth = RecordingHealthReport(startedAt: Date())
+        openingAudioDuration = microphoneAudioPaths.beginRecording(
+            epoch, coordinator: mediaCoordinator, includeOpening: includeOpeningAudio(),
+            systemConnected: isSystemCaptureConnected, microphoneConnected: isMicrophoneCaptureConnected
+        ) { callbackGate.setRecordingEpoch(epoch, for: sourceSessionID) }
+        let recordingStart = Date().addingTimeInterval(-openingAudioDuration)
+        currentHealth = RecordingHealthReport(startedAt: recordingStart)
         clippingEventCount = 0
         currentRecordingURL = outputs.finalMP4
         outputFolder = folder
-        startedAt = Date()
+        startedAt = recordingStart
         isRecording = true
+        _ = microphoneAudioPaths.takeOpeningCaptionAudio()
         isStopping = false
         screenCaptureRequested = false
         screenTarget = nil
@@ -985,6 +1036,17 @@ final class RecordingEngine: ObservableObject {
         }
     }
 
+    func setSilenceObservationEnabled(_ enabled: Bool) {
+        microphoneAudioPaths.setSilenceObservationEnabled(enabled)
+    }
+
+    func silenceEpisode(at now: TimeInterval) -> RecordingSilenceEpisode? {
+        guard isRecording, !isStopping, microphoneSwitchTransition == nil, !micMuted, isSystemCaptureConnected,
+              isMicrophoneCaptureConnected, let recordingEpoch,
+              let since = microphoneAudioPaths.quietSince(epoch: recordingEpoch, at: now) else { return nil }
+        return .init(epoch: recordingEpoch, quietSince: since)
+    }
+
     func updateMicMuteDisplay(_ muted: Bool) {
         micMuted = muted
     }
@@ -997,7 +1059,7 @@ final class RecordingEngine: ObservableObject {
             latestMicLevel = snapshot
             virtualMicPublisherState = microphoneAudioPaths.currentPublisherState()
         }
-        guard let epoch = ticket.recordingEpoch, epoch == recordingEpoch else { return }
+        guard let epoch = update.recordingEpoch, epoch == recordingEpoch else { return }
         updateHealth(with: snapshot, source: source, microphoneMuted: update.muted)
         currentHealth.lateFrames += update.lateFrames
         currentHealth.timelineDiscontinuities = max(currentHealth.timelineDiscontinuities, update.discontinuities)
@@ -1171,10 +1233,11 @@ final class RecordingEngine: ObservableObject {
         }
     }
 
+    private(set) var captionFeedCoveredLiveStart = false
     var subtitleAudio: ((CaptionAudioBlock) -> Void)? {
         didSet {
             captionGeneration &+= 1
-            microphoneAudioPaths.setCaptions(enabled: subtitleAudio != nil, generation: captionGeneration)
+            captionFeedCoveredLiveStart = microphoneAudioPaths.setCaptions(enabled: subtitleAudio != nil, generation: captionGeneration)
         }
     }
     var finalizeSubtitles: (() async -> Void)?
@@ -1356,6 +1419,7 @@ final class RecordingEngine: ObservableObject {
 }
 
 private struct AudioCaptureUpdate {
+    var recordingEpoch: UInt64?
     var level: LevelSnapshot?
     var muted = false
     var captions: [CaptionAudioBlock] = []
@@ -1378,9 +1442,37 @@ private final class MicrophoneAudioPaths: @unchecked Sendable {
     private var boundaryDiscontinuities = 0
     private var captionsEnabled = false
     private var captionGeneration: UInt64 = 0
+    private var openingBuffer: TeamsOpeningAudioBuffer?
+    private var openingArmedAt: UInt64 = 0
+    private var openingCaptionBuffer: TeamsOpeningAudioBuffer?
+    private var admittedCaptionAudio: CaptionAudioBlock?
+    private var lastOpeningUptime: UInt64?
+    private var continuedTicketsSince: UInt64?
     private var emittedCaptions: [CaptionAudioBlock] = []
+    private var silenceEvidence: RecordingSilenceEvidence?
 
-    init(publisher: VirtualMicPublishing, blockFrames: Int) {
+    func setSilenceObservationEnabled(_ enabled: Bool) {
+        lock.withLock { silenceEvidence = enabled ? RecordingSilenceEvidence() : nil }
+    }
+
+    func resetSilenceInterval() {
+        lock.withLock {
+            if silenceEvidence != nil { silenceEvidence = RecordingSilenceEvidence() }
+        }
+    }
+
+    func quietSince(epoch: UInt64, at now: TimeInterval) -> TimeInterval? {
+        lock.withLock {
+            guard recordingEpoch == epoch, !isMuted,
+                  mixer.isSystemSourceConnected, mixer.isMicrophoneSourceConnected else { return nil }
+            return silenceEvidence?.quietSince(at: now)
+        }
+    }
+
+    private let silenceClock: @Sendable () -> TimeInterval
+
+    init(publisher: VirtualMicPublishing, blockFrames: Int, silenceClock: @escaping @Sendable () -> TimeInterval) {
+        self.silenceClock = silenceClock
         self.publisher = publisher
         self.blockFrames = blockFrames
         mixer = try! TimestampedAudioMixer(sampleRate: 48_000, blockFrames: blockFrames)
@@ -1396,6 +1488,7 @@ private final class MicrophoneAudioPaths: @unchecked Sendable {
 
     func setMuted(_ muted: Bool) -> VirtualMicPublisherState {
         lock.withLock {
+            if isMuted != muted, silenceEvidence != nil { silenceEvidence = RecordingSilenceEvidence() }
             isMuted = muted
             publisher.setMuted(muted)
             return publisher.state
@@ -1404,20 +1497,82 @@ private final class MicrophoneAudioPaths: @unchecked Sendable {
 
     func currentPublisherState() -> VirtualMicPublisherState { lock.withLock { publisher.state } }
 
-    func beginRecording(_ epoch: UInt64, coordinator: RecordingMediaCoordinating?,
-                        systemConnected: Bool, microphoneConnected: Bool) {
+    func takeOpeningCaptionAudio() -> CaptionAudioBlock? {
         lock.withLock {
+            defer { admittedCaptionAudio = nil }
+            return admittedCaptionAudio
+        }
+    }
+
+    func armOpeningAudio(includeCaptions: Bool) {
+        lock.withLock {
+            guard recordingEpoch == nil, publisherSession != nil else { return }
+            if openingBuffer != nil {
+                if includeCaptions != (openingCaptionBuffer != nil) {
+                    openingCaptionBuffer = includeCaptions ? TeamsOpeningAudioBuffer() : nil
+                    configureCaptions()
+                }
+                return
+            }
+            resetMixer()
+            mixer.subtitleAudio = nil
+            openingArmedAt = DispatchTime.now().uptimeNanoseconds
+            openingBuffer = TeamsOpeningAudioBuffer()
+            openingCaptionBuffer = includeCaptions ? TeamsOpeningAudioBuffer() : nil
+            configureCaptions()
+        }
+    }
+
+    func discardOpeningAudio() {
+        lock.withLock { if openingBuffer != nil { resetMixer() } }
+    }
+
+    func beginRecording(_ epoch: UInt64, coordinator: RecordingMediaCoordinating?, includeOpening: Bool,
+                        systemConnected: Bool, microphoneConnected: Bool,
+                        activateCallbacks: () -> Void) -> TimeInterval {
+        lock.withLock {
+            var prefix: MixedAudioBlock?
+            var captionPrefix: CaptionAudioBlock?
+            let cutoff = includeOpening && openingBuffer != nil ? openingArmedAt : nil
+            if includeOpening, let openingBuffer, let end = latestInputEnd, let lastOpeningUptime {
+                mixer.isMicrophoneMuted = isMuted
+                let tail = mixer.flushThrough(frame: end)
+                bufferOpening(tail)
+                let age = DispatchTime.now().uptimeNanoseconds - lastOpeningUptime
+                let remaining = TeamsOpeningAudioBuffer.maximumFrames - Int(min(age, 12_000_000_000) * 48_000 / 1_000_000_000)
+                prefix = openingBuffer.snapshot(maximumFrames: remaining)
+                if let prefix, let channels = openingCaptionBuffer?.snapshot(maximumFrames: remaining),
+                   channels.startFrame == prefix.startFrame, channels.left.count == prefix.left.count {
+                    captionPrefix = .init(microphone: channels.left, system: channels.right)
+                }
+            }
             resetMixer()
             self.coordinator = coordinator
             recordingEpoch = epoch
+            continuedTicketsSince = cutoff
+            admittedCaptionAudio = captionPrefix
             mixer.setSystemSourceConnected(systemConnected)
             mixer.setMicrophoneSourceConnected(microphoneConnected)
+            if let prefix {
+                previousOutputEnd = prefix.startFrame + Int64(prefix.left.count)
+                mixer.resumeAtFrame(prefix.startFrame + Int64(prefix.left.count))
+                coordinator?.enqueueAudio(prefix)
+            }
+            activateCallbacks()
+            return Double(prefix?.left.count ?? 0) / 48_000
         }
     }
 
     func resetRecording() { lock.withLock { resetMixer() } }
 
     private func resetMixer() {
+        openingBuffer = nil
+        openingCaptionBuffer = nil
+        admittedCaptionAudio = nil
+        emittedCaptions.removeAll()
+        lastOpeningUptime = nil
+        continuedTicketsSince = nil
+        silenceEvidence = nil
         recordingEpoch = nil
         coordinator = nil
         latestInputEnd = nil
@@ -1427,21 +1582,25 @@ private final class MicrophoneAudioPaths: @unchecked Sendable {
         configureCaptions()
     }
 
-    func setCaptions(enabled: Bool, generation: UInt64) {
+    func setCaptions(enabled: Bool, generation: UInt64) -> Bool {
         lock.withLock {
             captionsEnabled = enabled
             captionGeneration = generation
             configureCaptions()
+            return enabled && recordingEpoch != nil && latestInputEnd == nil
         }
     }
 
     private func configureCaptions() {
-        mixer.captionStartFrame = latestInputEnd
-        mixer.subtitleAudio = captionsEnabled ? { [weak self] in self?.emittedCaptions.append($0) } : nil
+        mixer.captionStartFrame = openingBuffer == nil ? latestInputEnd : nil
+        let needsChannels = openingBuffer == nil ? captionsEnabled : openingCaptionBuffer != nil
+        mixer.subtitleAudio = needsChannels ? { [weak self] in self?.emittedCaptions.append($0) } : nil
     }
 
     func setConnected(_ source: AudioSourceKind, _ connected: Bool) {
         lock.withLock {
+            if !connected, openingBuffer != nil { resetMixer() }
+            if silenceEvidence != nil { silenceEvidence = RecordingSilenceEvidence() }
             switch source {
             case .system: mixer.setSystemSourceConnected(connected)
             case .microphone: mixer.setMicrophoneSourceConnected(connected)
@@ -1453,14 +1612,28 @@ private final class MicrophoneAudioPaths: @unchecked Sendable {
     // with mute, start and stop boundaries, including writing in timeline order.
     func process(_ block: AudioFrameBlock, ticket: RecordingCallbackTicket, report: (AudioCaptureUpdate) -> Void) {
         lock.withLock {
-            let recording = recordingEpoch != nil && recordingEpoch == ticket.recordingEpoch
+            // Monitoring callbacks already waiting on this lock transfer exactly once at admission.
+            let transferred = ticket.recordingEpoch == nil && publisherSession == ticket.sourceSessionID
+                && continuedTicketsSince.map { ticket.uptime >= $0 } == true
+            let recording = recordingEpoch != nil && (recordingEpoch == ticket.recordingEpoch || transferred)
             guard publisherSession == ticket.sourceSessionID || recording else { report(.init()); return }
             let snapshot = Self.levelSnapshot(for: block)
             if publisherSession == ticket.sourceSessionID, block.source == .microphone {
                 publisher.publishMicrophone(left: block.left, right: block.right)
             }
             var update = AudioCaptureUpdate(level: snapshot, muted: isMuted, captionGeneration: captionGeneration)
+            if !recording, openingBuffer != nil, ticket.uptime >= openingArmedAt {
+                latestInputEnd = max(latestInputEnd ?? block.startFrame, block.startFrame + Int64(block.frameCount))
+                lastOpeningUptime = max(lastOpeningUptime ?? ticket.uptime, ticket.uptime)
+                mixer.isMicrophoneMuted = isMuted
+                let mixed = mixer.push(block)
+                bufferOpening(mixed)
+            }
             if recording {
+                update.recordingEpoch = recordingEpoch
+                if silenceEvidence != nil, !isMuted, mixer.isSystemSourceConnected, mixer.isMicrophoneSourceConnected {
+                    silenceEvidence?.observe(block, at: silenceClock())
+                }
                 latestInputEnd = max(latestInputEnd ?? block.startFrame, block.startFrame + Int64(block.frameCount))
                 mixer.isMicrophoneMuted = isMuted
                 let oldLateFrames = mixer.lateFrameCount
@@ -1469,6 +1642,16 @@ private final class MicrophoneAudioPaths: @unchecked Sendable {
             }
             report(update)
         }
+    }
+
+    private func bufferOpening(_ blocks: [MixedAudioBlock]) {
+        for block in blocks { openingBuffer?.append(block) }
+        if let openingCaptionBuffer {
+            for (mixed, channels) in zip(blocks, emittedCaptions) {
+                openingCaptionBuffer.append(.init(startFrame: mixed.startFrame, left: channels.microphone, right: channels.system))
+            }
+        }
+        emittedCaptions.removeAll(keepingCapacity: true)
     }
 
     func finishRecording() -> AudioCaptureUpdate {
@@ -1480,6 +1663,7 @@ private final class MicrophoneAudioPaths: @unchecked Sendable {
                 let blocks = mixer.flushThrough(frame: frame)
                 write(blocks, into: &update, oldLateFrames: oldLateFrames)
             }
+            admittedCaptionAudio = nil
             recordingEpoch = nil
             coordinator = nil
             return update
@@ -1500,6 +1684,7 @@ private final class MicrophoneAudioPaths: @unchecked Sendable {
 
     func stop() -> VirtualMicPublisherState {
         lock.withLock {
+            if openingBuffer != nil { resetMixer() }
             publisherSession = nil
             publisher.stop()
             return publisher.state
@@ -1548,6 +1733,7 @@ private struct ReconnectRequest: Equatable {
 }
 
 private struct RecordingCallbackTicket {
+    let uptime = DispatchTime.now().uptimeNanoseconds
     let sourceSessionID: UUID
     let recordingEpoch: UInt64?
 }

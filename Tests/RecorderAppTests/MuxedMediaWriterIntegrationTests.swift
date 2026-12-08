@@ -6,6 +6,23 @@ import XCTest
 
 final class MuxedMediaWriterIntegrationTests: XCTestCase {
     // Real AVFoundation regression: measure this test process, not other running apps.
+    func testRealWriterAcceptsFullOpeningPrefixAndLiveAudio() async throws {
+        let fixture = try makeFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.folder) }
+        let writer = try MuxedMediaWriter(url: fixture.url, profile: fixture.profile)
+        let count = TeamsOpeningAudioBuffer.maximumFrames
+        var prefix = audioBlock(start: 0, frames: count, value: 0.1).block
+        prefix.isOpeningAudio = true
+        try await appendVideo(writer, color: 0, at: .zero)
+        try writer.appendAudio(.init(block: prefix, presentationTime: .zero))
+        try writer.appendAudio(audioBlock(start: Int64(count), frames: 4_800, value: 0.2))
+        try await appendVideo(writer, color: 0, at: time(Int64(count)))
+        try await writer.finish(at: time(Int64(count + 4_800)))
+        let inspection = try await inspect(fixture.url)
+        XCTAssertLessThan(try XCTUnwrap(inspection.audio.first).seconds, 0.1)
+        XCTAssertEqual(inspection.audioEnd.seconds, 12.1, accuracy: 0.03)
+    }
+
     func testRealWriterDoesNotSpinBetweenAudioBatches() async throws {
         let fixture = try makeFixture()
         defer { try? FileManager.default.removeItem(at: fixture.folder) }
@@ -436,6 +453,7 @@ final class MuxedMediaWriterIntegrationTests: XCTestCase {
         let video: [(pts: CMTime, colorClass: ColorClass)]
         let seekVideo: [(pts: CMTime, colorClass: ColorClass)]
         let audio: [CMTime]
+        let audioEnd: CMTime
         let dimensions: CGSize
         let avEndDifference: Double
     }
@@ -476,6 +494,7 @@ final class MuxedMediaWriterIntegrationTests: XCTestCase {
             video: allVideo,
             seekVideo: videoSamples,
             audio: allAudio,
+            audioEnd: audioEnd,
             dimensions: CGSize(width: Int(CMVideoFormatDescriptionGetDimensions(vd).width), height: Int(CMVideoFormatDescriptionGetDimensions(vd).height)),
             avEndDifference: avEndDifference
         )

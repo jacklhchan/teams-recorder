@@ -89,6 +89,10 @@ final class AppModel: ObservableObject {
     @Published var isRunningTestRecording = false
     @Published private(set) var inputMuteControlAvailable = false
     @Published private(set) var virtualMicInstallationState: VirtualMicInstallationState = .absent
+    @Published private(set) var teamsAutoLiveTranscriptEnabled: Bool
+    private var recognizedTeamsMeetingSubject: String?
+    @Published private(set) var teamsPreRollEnabled: Bool
+    private var openingWindow: TeamsWindowIdentity?
     @Published private(set) var teamsAutoMeetingEnabled: Bool
     @Published private(set) var teamsAutoMeetingState: TeamsAutoMeetingState
     @Published private(set) var teamsLocalMeetingDetectionState:
@@ -101,6 +105,32 @@ final class AppModel: ObservableObject {
     @Published private(set) var recordingPreflightState: RecordingPreflightState = .idle
     @Published private(set) var activeRecordingReadinessWarnings: [RecordingReadinessIssue] = []
     @Published private(set) var liveRecordingWarnings: [RecordingLiveHealthWarning] = []
+    @Published var silenceReminderEnabled: Bool {
+        didSet {
+            guard oldValue != silenceReminderEnabled else { return }
+            defaults.set(silenceReminderEnabled, forKey: "silenceReminderEnabled")
+            resetSilenceMonitoring()
+        }
+    }
+    @Published var silenceReminderMinutes: Int {
+        didSet {
+            guard oldValue != silenceReminderMinutes else { return }
+            silenceReminderMinutes = silenceReminderMinutes == 10 ? 10 : 5
+            defaults.set(silenceReminderMinutes, forKey: "silenceReminderMinutes")
+            resetSilenceMonitoring()
+        }
+    }
+    @Published var silenceAutoStopEnabled: Bool {
+        didSet {
+            guard oldValue != silenceAutoStopEnabled else { return }
+            defaults.set(silenceAutoStopEnabled, forKey: "silenceAutoStopEnabled")
+            resetSilenceMonitoring()
+        }
+    }
+    @Published private(set) var silenceReminder: RecordingSilenceReminder?
+    private var silenceMonitor = RecordingSilenceMonitor()
+    var isSilenceReminderVisible: ((RecordingSilenceReminder) -> Bool)?
+
     @Published private(set) var isTeamsScreenCaptureRequested = false
     @Published private(set) var teamsManualWindowIdentity: TeamsWindowIdentity?
     @Published private(set) var teamsScreenCaptureCandidates: [TeamsWindowDescriptor] = []
@@ -283,6 +313,8 @@ final class AppModel: ObservableObject {
     private var testRecordingStopTask: Task<Void, Never>?
     private var teamsScreenRefreshTask: Task<Void, Never>?
     private var teamsScreenRefreshGeneration: UInt64 = 0
+    // UI refreshes can overlap the timer within the same monitoring generation.
+    private var teamsScanRevision: UInt64 = 0
     private var teamsScreenCaptureIntentGeneration: UInt64 = 0
     private var teamsLocalMeetingDetector = TeamsLocalMeetingDetector()
     private var workspacePublicationFence: WorkspacePublicationFence = .initial
@@ -483,6 +515,9 @@ final class AppModel: ObservableObject {
         self.inputDevices = inputDevices
         self.defaultInputDeviceID = defaultInputDeviceID
         self.defaults = defaults
+        silenceReminderEnabled = defaults.bool(forKey: "silenceReminderEnabled")
+        silenceReminderMinutes = defaults.integer(forKey: "silenceReminderMinutes") == 10 ? 10 : 5
+        silenceAutoStopEnabled = defaults.bool(forKey: "silenceAutoStopEnabled")
         teamsPostMeetingEnabled = defaults.bool(forKey: "teamsPostMeetingEnabled")
         housekeepingInstructions = defaults.string(forKey: "teamsHousekeepingInstructions")
             ?? "整理會議重點、已作決定、待辦事項、負責人、限期及未解決問題。未有提及的資料請留空。"
@@ -498,7 +533,7 @@ final class AppModel: ObservableObject {
             repository: activeProviderRepository, privacy: activePrivacyModePolicy
         )
         transcriptReviewService = activeReviewService
-        captions = MeetingCaptions(preferences: defaults, prepareReview: { source, language in
+        captions = MeetingCaptions(runtimeRoot: appPaths.appSupportDirectory.appendingPathComponent("Live Speech 1"), preferences: defaults, prepareReview: { source, language in
             if source == .codex {
                 return try CodexCaptionReviewer.makeReviewer(privacy: activePrivacyModePolicy, language: language)
             }
@@ -636,6 +671,8 @@ final class AppModel: ObservableObject {
             }
         }
         self.appPaths = appPaths
+        teamsAutoLiveTranscriptEnabled = defaults.bool(forKey: "teamsAutoLiveTranscriptEnabled")
+        teamsPreRollEnabled = defaults.bool(forKey: "teamsPreRollEnabled")
         teamsAutoMeetingEnabled = defaults.bool(
             forKey: Self.teamsAutoMeetingEnabledKey
         )
@@ -762,6 +799,10 @@ final class AppModel: ObservableObject {
         }
         autoCoordinator.onStateChange = { [weak self] state in
             self?.teamsAutoMeetingState = state
+            switch state {
+            case .startCountdown, .starting: break
+            default: self?.clearTeamsOpeningAudio()
+            }
         }
         autoCoordinator.onCommand = { [weak self] command in
             guard let self else { return }
@@ -1046,6 +1087,7 @@ final class AppModel: ObservableObject {
     }
 
     func shutdown() {
+        clearTeamsOpeningAudio()
         guard !isShutDown else { return }
         isShutDown = true
         postMeetingTask?.cancel()
@@ -1082,6 +1124,7 @@ final class AppModel: ObservableObject {
             selectedMicDevice = devices.first { $0.id == defaultID }
         }
         if previousSelectedMicrophoneUID != selectedMicDevice?.uid {
+            clearTeamsOpeningAudio()
             invalidateRecordingPreflight()
         }
     }
@@ -1202,6 +1245,7 @@ final class AppModel: ObservableObject {
         guard sourceControlsEnabled else { return }
         microphoneSwitchMessage = nil
         invalidateRecordingPreflight()
+        clearTeamsOpeningAudio()
         selectedMicDevice = device
         selectedMicrophoneUID = device?.uid
         capturePersistence.saveMicrophoneUID(selectedMicrophoneUID)
@@ -1382,27 +1426,40 @@ final class AppModel: ObservableObject {
     }
 
     func refreshTeamsScreenCaptureNow() async {
-        guard let detectionApp = teamsDetectionApplication else { return }
-        let generation = teamsScreenRefreshGeneration
+        teamsScanRevision &+= 1
+        let scan = teamsScanRevision
+        guard let detectionApp = teamsDetectionApplication else {
+            clearTeamsOpeningAudio()
+            return
+        }
         let outcome = await recorder.refreshTeamsWindows(
             selectedTeamsProcessID: detectionApp.processID,
             mode: .localDetection,
             includeAudioActivity: teamsAutoMeetingEnabled,
             manualOverride: teamsManualWindowIdentity
         )
-        guard generation == teamsScreenRefreshGeneration else { return }
+        guard scan == teamsScanRevision else { return }
         if teamsAutoMeetingEnabled {
             let suppressed = teamsAutoMeetingState == .suppressedUntilMeetingEnd && !recorder.isRecording
             let update = teamsLocalMeetingDetector.observeScan(outcome, isRecording: recorder.isRecording,
                                                                isSuppressed: suppressed)
+            // A Teams window title belongs to a meeting only after local confirmation.
+            if case .detected(.high) = update.state,
+               case let .resolved(.ready(match), _, audio) = outcome,
+               audio == .duplex || TeamsMeetingWindowResolver.hasExplicitCallTitle(match.window.title) {
+                recognizedTeamsMeetingSubject = TeamsMeetingWindowResolver.meetingSubject(match.window.title)
+            } else {
+                recognizedTeamsMeetingSubject = nil
+            }
             if suppressed, update.meetingTransition == false {
                 // The previous meeting's window (including a manual selection) may still exist offscreen.
                 teamsManualWindowIdentity = nil
                 recorder.resetTeamsWindowResolution()
             }
             applyLocalMeetingUpdate(update)
+            await updateTeamsOpeningAudio(outcome, detection: update.state, scan: scan)
         }
-        guard generation == teamsScreenRefreshGeneration else { return }
+        guard scan == teamsScanRevision else { return }
         reconcileTeamsManualWindowIdentity()
         refreshTeamsScreenCandidateProjection()
     }
@@ -1450,6 +1507,8 @@ final class AppModel: ObservableObject {
     }
 
     private func handleTeamsScreenSourceChange() {
+        recognizedTeamsMeetingSubject = nil
+        clearTeamsOpeningAudio()
         invalidateTeamsScreenRefresh()
         invalidateTeamsScreenCaptureIntent()
         isTeamsScreenCaptureRequested = false
@@ -1528,6 +1587,7 @@ final class AppModel: ObservableObject {
     ) {
         if isTerminated,
            teamsDetectionApplication?.processID == processID {
+            clearTeamsOpeningAudio()
             invalidateTeamsScreenRefresh()
             teamsLocalMeetingDetectionState = teamsLocalMeetingDetector.reset().state
             teamsAutoMeetingCoordinator.handleConfirmedMeetingEnd()
@@ -1536,6 +1596,7 @@ final class AppModel: ObservableObject {
     }
 
     private func invalidateTeamsScreenRefresh() {
+        teamsScanRevision &+= 1
         teamsScreenRefreshGeneration &+= 1
         teamsScreenRefreshTask?.cancel()
         teamsScreenRefreshTask = nil
@@ -1806,6 +1867,7 @@ final class AppModel: ObservableObject {
         recordingHealthGeneration &+= 1
         let generation = recordingHealthGeneration
         let tick = recordingHealthTick
+        resetSilenceMonitoring()
         updateLiveRecordingWarnings(epoch: epoch, now: Date())
 
         recordingHealthTask = Task { @MainActor [weak self, tick] in
@@ -1821,6 +1883,7 @@ final class AppModel: ObservableObject {
                     return
                 }
                 self.updateLiveRecordingWarnings(epoch: epoch, now: Date())
+                self.updateSilenceReminder()
             }
         }
     }
@@ -1861,6 +1924,50 @@ final class AppModel: ObservableObject {
         )
     }
 
+    private func resetSilenceMonitoring() {
+        silenceMonitor = RecordingSilenceMonitor()
+        if silenceReminder != nil { silenceReminder = nil }
+        recorder.setSilenceObservationEnabled(silenceReminderEnabled && recorder.isRecording && !recorder.isStopping)
+    }
+
+    private func currentSilenceEpisode(at now: TimeInterval) -> RecordingSilenceEpisode? {
+        guard silenceReminderEnabled, !localMicMuted, !nativeInputMicMuted, !isRunningTestRecording else { return nil }
+        return recorder.silenceEpisode(at: now)
+    }
+
+    private func updateSilenceReminder() {
+        guard silenceReminderEnabled else { return }
+        let now = recorder.silenceClock()
+        let episode = currentSilenceEpisode(at: now)
+        if let reminder = silenceReminder, reminder.episode == episode {
+            silenceMonitor.observePresentation(reminder.episode,
+                                               visible: isSilenceReminderVisible?(reminder) == true, at: now)
+        }
+        let action = silenceMonitor.update(episode, now: now, threshold: Double(silenceReminderMinutes * 60),
+                                          autoStop: silenceAutoStopEnabled)
+        switch action {
+        case .idle:
+            if silenceReminder != nil { silenceReminder = nil }
+        case let .remind(episode, seconds):
+            let reminder = RecordingSilenceReminder(episode: episode, minutes: silenceReminderMinutes, secondsLeft: seconds)
+            if silenceReminder != reminder { silenceReminder = reminder }
+        case let .stop(episode):
+            stopFromSilenceReminder(episode)
+        }
+    }
+
+    func continueFromSilenceReminder(_ episode: RecordingSilenceEpisode) {
+        guard silenceReminder?.episode == episode else { return }
+        silenceMonitor.keepRecording(episode)
+        silenceReminder = nil
+    }
+
+    func stopFromSilenceReminder(_ episode: RecordingSilenceEpisode) {
+        guard silenceReminder?.episode == episode,
+              currentSilenceEpisode(at: recorder.silenceClock()) == episode else { return }
+        stopCaptureLifecycle(playAfterStop: false)
+    }
+
     private func stopRecordingHealthMonitoring(generation: UInt64? = nil) {
         if let generation,
            generation != recordingHealthGeneration {
@@ -1871,6 +1978,9 @@ final class AppModel: ObservableObject {
         recordingHealthTask = nil
         recordingLiveHealthTracker = RecordingLiveHealthTracker()
         liveRecordingWarnings = []
+        recorder.setSilenceObservationEnabled(false)
+        silenceMonitor = RecordingSilenceMonitor()
+        if silenceReminder != nil { silenceReminder = nil }
     }
 
     private func invalidateRecordingPreflight() {
@@ -2026,6 +2136,11 @@ final class AppModel: ObservableObject {
                 selection: resolvedCaptureSelection,
                 microphoneUID: selectedMicDevice?.uid,
                 baseFolder: recordingFolder,
+                includeOpeningAudio: { [weak self] in
+                    guard let self else { return false }
+                    return self.teamsPreRollEnabled && self.teamsAutoMeetingState == .starting
+                        && self.acceptedRecordingAttempt(matching: attempt)?.ownership == .teamsAutomatic
+                },
                 onAdmission: captureAdmission(id: publicationID, destination: destinationIdentity, fence: fence,
                                               source: attempt.ownership == .teamsAutomatic ? .teamsAutomatic : .manual)
             )
@@ -2602,10 +2717,71 @@ final class AppModel: ObservableObject {
         }
     }
 
+    func setTeamsAutoLiveTranscriptEnabled(_ enabled: Bool) {
+        teamsAutoLiveTranscriptEnabled = enabled
+        defaults.set(enabled, forKey: "teamsAutoLiveTranscriptEnabled")
+    }
+
+    func setTeamsPreRollEnabled(_ enabled: Bool) {
+        teamsPreRollEnabled = enabled
+        defaults.set(enabled, forKey: "teamsPreRollEnabled")
+        if !enabled { clearTeamsOpeningAudio() }
+    }
+
+    private func clearTeamsOpeningAudio() {
+        openingWindow = nil
+        recorder.discardTeamsOpeningAudio()
+    }
+
+    private var canBufferTeamsOpening: Bool {
+        guard teamsPreRollEnabled, teamsAutoMeetingEnabled, !isShutDown, !recorder.isRecording,
+              !isRunningTestRecording, recordingDestinationIdentity != nil, allowsTeamsAutomaticCapture, captureReadiness == .ready else { return false }
+        switch teamsAutoMeetingState {
+        case .waitingForMeeting, .startCountdown, .starting: return true
+        default: return false
+        }
+    }
+
+    private func updateTeamsOpeningAudio(_ outcome: TeamsWindowRefreshOutcome, detection: TeamsLocalMeetingDetectionState,
+                                         scan: UInt64) async {
+        guard scan == teamsScanRevision else { return }
+        guard canBufferTeamsOpening, case let .resolved(.ready(match), _, activity) = outcome,
+              activity == .duplex || TeamsMeetingWindowResolver.hasExplicitCallTitle(match.window.title) else {
+            clearTeamsOpeningAudio()
+            return
+        }
+        switch detection {
+        case .confirming, .detected: break
+        default: clearTeamsOpeningAudio(); return
+        }
+        let identity = match.window.identity
+        if openingWindow != identity {
+            // The accepted window changed within the same Teams capture source.
+            // Its samples must be replaced, but the active monitor can serve the new window.
+            recorder.discardTeamsOpeningAudio(keepingMonitor: true)
+        }
+        openingWindow = identity
+        let selection = resolvedCaptureSelection
+        let mic = selectedMicDevice?.uid
+        if recorder.needsTeamsOpeningMonitorStartup {
+            // A previously cancelled preview can still be stopping on the capture queue.
+            do { try await recorder.startMonitoring(selection: selection, microphoneUID: mic, forTeamsOpening: true) }
+            catch { return }
+        }
+        guard scan == teamsScanRevision, openingWindow == identity, canBufferTeamsOpening,
+              selection == resolvedCaptureSelection, mic == selectedMicDevice?.uid else {
+            if openingWindow == nil { recorder.discardTeamsOpeningAudio() }
+            return
+        }
+        recorder.armTeamsOpeningAudio(selection: selection, microphoneUID: mic,
+                                      includeCaptions: teamsAutoLiveTranscriptEnabled || captions.requested)
+    }
+
     func setTeamsAutoMeetingEnabled(_ enabled: Bool) {
         guard teamsAutoMeetingEnabled != enabled else { return }
 
         teamsAutoMeetingEnabled = enabled
+        recognizedTeamsMeetingSubject = nil
         defaults.set(enabled, forKey: Self.teamsAutoMeetingEnabledKey)
         teamsAutoMeetingCoordinator.setEnabled(enabled)
         if !enabled {
@@ -2616,6 +2792,10 @@ final class AppModel: ObservableObject {
         Task { @MainActor [weak self] in
             await self?.refreshTeamsScreenCaptureNow()
         }
+    }
+
+    func startTeamsCountdownNow() {
+        teamsAutoMeetingCoordinator.startCountdownNow()
     }
 
     func cancelTeamsAutoMeetingCountdown() {
@@ -2828,6 +3008,11 @@ final class AppModel: ObservableObject {
                 workspaceFence: fence, source: source, health: RecordingHealthReport(), metadataWarning: nil,
                 sourceIdentity: session.identity, sourceRootIdentity: session.rootIdentity
             ))
+            if source == .teamsAutomatic, pendingRecordingAttempt?.ownership == .teamsAutomatic,
+               let subject = recognizedTeamsMeetingSubject {
+                // A missing optional title must not abandon an admitted audio capture.
+                try? pendingRecordingStore.setTeamsMeetingTitleIfUnset(subject, in: session)
+            }
             activeRecordingPublicationContext = .init(id: id, destinationIdentity: destination,
                                                      workspaceFence: fence, retainedSession: session)
         }
@@ -3163,7 +3348,8 @@ final class AppModel: ObservableObject {
             .sink { [weak self] isRecording in
                 guard let self else { return }
                 if isRecording {
-                    self.captions.beginIfRequested(on: self.recorder)
+                    self.captions.beginIfRequested(on: self.recorder, automaticTeamsCaptions:
+                        self.teamsAutoLiveTranscriptEnabled && self.pendingRecordingAttempt?.ownership == .teamsAutomatic)
                     return
                 }
                 self.captions.endRecording()

@@ -2886,6 +2886,7 @@ final class RecorderWorkspaceRenderTests: XCTestCase {
             systemPermission: .granted,
             microphonePermission: .granted
         )
+        fixture.model.silenceReminderEnabled = true
         fixture.model.captureSelection = .init(
             mode: .selectedApplication,
             selectedBundleIdentifier: "com.example.capture"
@@ -2910,7 +2911,12 @@ final class RecorderWorkspaceRenderTests: XCTestCase {
                 "recorder.settings.capture-application-picker",
                 "recorder.settings.capture-refresh",
                 "teams-auto-recording-toggle",
-                "teams-auto-recording-status"
+                "teams-auto-recording-status",
+                "teams-auto-live-transcript",
+                "teams-audio-pre-roll",
+                "recording-silence-reminder",
+                "recording-silence-minutes",
+                "recording-silence-auto-stop"
             ]),
             ("transcription", [
                 "recorder.settings.transcription-profile-status"

@@ -100,6 +100,7 @@ final class MuxedMediaWriter: MuxedMediaWriting, @unchecked Sendable {
     private let finishTimeout: TimeInterval
     private let timeoutScheduler: MuxedMediaWriterTimeoutScheduling
     private var pendingAudio: [PendingAudio] = []
+    private var openingAudioEnd = CMTime.zero
     private var lastAudioPTS: CMTime?
     private var lastVideoPTS: CMTime?
     private var terminalError: MuxedMediaWriterError?
@@ -158,7 +159,14 @@ final class MuxedMediaWriter: MuxedMediaWriting, @unchecked Sendable {
                 throw MuxedMediaWriterError.nonMonotonicAudioPTS(previous: lastAudioPTS, received: block.presentationTime)
             }
             let pending = PendingAudio(sampleBuffer: sample, start: block.presentationTime, end: block.presentationTime + sample.duration)
-            let span = pending.end - (pendingAudio.first?.start ?? pending.start)
+            // Exactly one bounded prefix can arrive in a burst at admission. Subsequent
+            // captured audio keeps the ordinary five-second backpressure limit.
+            if lastAudioPTS == nil, block.block.isOpeningAudio,
+               block.presentationTime == .zero,
+               block.block.left.count <= TeamsOpeningAudioBuffer.maximumFrames {
+                openingAudioEnd = pending.end
+            }
+            let span = pending.end - CMTimeMaximum(openingAudioEnd, pendingAudio.first?.start ?? pending.start)
             guard CMTimeCompare(span, Self.maximumAudioFIFO) <= 0 else {
                 let error = MuxedMediaWriterError.audioFIFOOverflow(limit: Self.maximumAudioFIFO, queuedDuration: span)
                 latch(error)

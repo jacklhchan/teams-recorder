@@ -1,4 +1,5 @@
 import AVFoundation
+import Combine
 import CoreMedia
 import CoreVideo
 import XCTest
@@ -6,6 +7,130 @@ import XCTest
 
 @MainActor
 final class RecordingEngineStateTests: XCTestCase {
+    func testOpeningAudioRequiresUncancelledAutomaticAdmission() async throws {
+        for (admitted, cancelled) in [(true, false), (false, false), (true, true)] {
+            let (engine, media, source) = coordinatorEngine()
+            let root = temporaryFolder()
+            defer { try? FileManager.default.removeItem(at: root) }
+            try await engine.startMonitoring(selection: .allSystemAudio, microphoneUID: "A")
+            engine.armTeamsOpeningAudio(selection: .allSystemAudio, microphoneUID: "A")
+            source.emit(try block(.system, frame: 100, samples: [0.4, 0.4, 0.4, 0.4]))
+            source.emit(try block(.microphone, frame: 100, samples: [0.1, 0.1, 0.1, 0.1]))
+            if cancelled { engine.discardTeamsOpeningAudio() }
+            XCTAssertTrue(media.audioBlocks.isEmpty)
+            _ = try await engine.start(selection: .allSystemAudio, microphoneUID: "A", baseFolder: root,
+                                       includeOpeningAudio: { admitted })
+            source.emit(try block(.system, frame: 104, samples: [0.2, 0.2, 0.2, 0.2]))
+            source.emit(try block(.microphone, frame: 104, samples: [0.0, 0.0, 0.0, 0.0]))
+            _ = await engine.stop()
+            XCTAssertEqual(engine.openingAudioDuration, admitted && !cancelled ? 4.0 / 48_000 : 0)
+            XCTAssertEqual(media.audioBlocks.map(\.startFrame), admitted && !cancelled ? [100, 104] : [104])
+        }
+    }
+
+    func testOpeningAudioReplaysExactMutedChannelsOnceDuringAdmission() async throws {
+        let (engine, coordinator, source) = coordinatorEngine()
+        let folder = temporaryFolder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        try await engine.startMonitoring(selection: .allSystemAudio, microphoneUID: "A")
+        engine.armTeamsOpeningAudio(selection: .allSystemAudio, microphoneUID: "A", includeCaptions: true)
+        engine.toggleMicMute()
+        for kind in [AudioSourceKind.system, .microphone] {
+            source.emit(try block(kind, frame: 200, samples: [0.1, 0.2, 0.3, 0.4]))
+        }
+        engine.toggleMicMute()
+        for kind in [AudioSourceKind.system, .microphone] {
+            source.emit(try block(kind, frame: 204, samples: [0.4, 0.3, 0.2, 0.1]))
+        }
+        var taken: CaptionAudioBlock?
+        let subscription = engine.$isRecording.dropFirst().sink { recording in
+            if recording { taken = engine.takeOpeningCaptionAudio() }
+        }
+        _ = try await engine.start(selection: .allSystemAudio, microphoneUID: "A", baseFolder: folder,
+                                   includeOpeningAudio: { true })
+        XCTAssertEqual(taken?.microphone, [0, 0, 0, 0, 0.4, 0.3, 0.2, 0.1])
+        XCTAssertEqual(taken?.system, [0.1, 0.2, 0.3, 0.4, 0.4, 0.3, 0.2, 0.1])
+        XCTAssertEqual(taken?.microphone.count, coordinator.audioBlocks.first?.left.count)
+        XCTAssertNil(engine.takeOpeningCaptionAudio())
+        _ = await engine.stop()
+        subscription.cancel()
+    }
+
+    func testOpeningAudioKeepsOnlyContiguousNewestFrames() {
+        let history = TeamsOpeningAudioBuffer(capacity: 5)
+        func block(_ start: Int64, _ values: [Float]) -> MixedAudioBlock {
+            .init(startFrame: start, left: values, right: values.map { -$0 })
+        }
+        history.append(block(10, [1, 2, 3]))
+        history.append(block(13, [4, 5, 6, 7]))
+        XCTAssertEqual(history.snapshot()?.startFrame, 12)
+        XCTAssertEqual(history.snapshot()?.left, [3, 4, 5, 6, 7])
+        XCTAssertEqual(history.snapshot()?.right, [-3, -4, -5, -6, -7])
+        history.append(block(24, [8]))
+        XCTAssertEqual(history.snapshot()?.left, [8])
+        history.append(block(25, [1, 2, 3, 4, 5, 6]))
+        XCTAssertEqual(history.snapshot()?.left, [2, 3, 4, 5, 6])
+    }
+
+    func testAutomaticCaptionWorkerReadsOpeningPCMBeforeLiveAudioAndOnlyThenMarksComplete() async throws {
+        for (openingAvailable, earlyLiveAudio) in [(true, false), (false, false), (true, true)] {
+            let root = temporaryFolder()
+            defer { try? FileManager.default.removeItem(at: root) }
+            let runtime = try createCaptionRuntime(in: root)
+            let worker = runtime.appendingPathComponent("python/bin/python3.12")
+            let received = root.appendingPathComponent("received.pcm")
+            try """
+            #!/bin/sh
+            cat >'\(received.path)'
+            echo '{"confirmed":"合成字幕","partial":""}'
+            echo '{"finished":true}'
+            """.write(to: worker, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: worker.path)
+            let captions = MeetingCaptions(runtimeRoot: runtime, helperScript: worker,
+                                          preferences: UserDefaults(suiteName: UUID().uuidString)!)
+            defer { captions.closeWindow() }
+            let (engine, _, source) = coordinatorEngine()
+            try await engine.startMonitoring(selection: .allSystemAudio, microphoneUID: "A")
+            engine.armTeamsOpeningAudio(selection: .allSystemAudio, microphoneUID: "A", includeCaptions: openingAvailable)
+            let prefixSystem = Array(repeating: Float(0.5), count: 12)
+            let prefixMic = Array(repeating: Float(0.25), count: 12)
+            source.emit(try block(.system, frame: 100, samples: prefixSystem))
+            source.emit(try block(.microphone, frame: 100, samples: prefixMic))
+            let earlySystem = try block(.system, frame: 112, samples: prefixSystem)
+            let earlyMic = try block(.microphone, frame: 112, samples: prefixMic)
+            let subscription = engine.$isRecording.sink { recording in
+                guard recording else { return }
+                if earlyLiveAudio {
+                    source.emit(earlySystem)
+                    source.emit(earlyMic)
+                }
+                captions.beginIfRequested(on: engine, automaticTeamsCaptions: true)
+            }
+            defer { subscription.cancel() }
+            let folder = try await engine.start(selection: .allSystemAudio, microphoneUID: "A", baseFolder: root,
+                                                includeOpeningAudio: { true })
+            XCTAssertGreaterThan(engine.openingAudioDuration, 0)
+            XCTAssertNil(engine.takeOpeningCaptionAudio())
+            let liveSystem = Array(repeating: Float(0.125), count: 12)
+            let liveMic = Array(repeating: Float(0.375), count: 12)
+            let frame: Int64 = earlyLiveAudio ? 124 : 112
+            source.emit(try block(.system, frame: frame, samples: liveSystem))
+            source.emit(try block(.microphone, frame: frame, samples: liveMic))
+            await settle()
+            _ = await engine.stop()
+            var encoder = CaptionPCMEncoder()
+            var expected = Data()
+            if openingAvailable { expected += encoder.encode(.init(microphone: prefixMic, system: prefixSystem)) }
+            expected += encoder.encode(.init(microphone: liveMic, system: liveSystem))
+            XCTAssertEqual(try Data(contentsOf: received), expected)
+            XCTAssertEqual(TeamsPostMeetingTranscriptSource.resolve(in: folder), openingAvailable && !earlyLiveAudio ? .completedLive : .missing)
+            let draft = try TranscriptDocumentStore.read(in: folder)
+            XCTAssertEqual(draft.contains("錄音開首"), !openingAvailable)
+            XCTAssertEqual(draft.contains("辨識曾中斷"), earlyLiveAudio)
+            XCTAssertFalse(captions.reviewSessionEnabled)
+        }
+    }
+
     func testCaptionFinalizationSavesLateTextBeforeStopReturnsAndIsScopedToOneRecording() async throws {
         let runtimeFolder = temporaryFolder()
         defer { try? FileManager.default.removeItem(at: runtimeFolder) }
@@ -317,19 +442,38 @@ final class RecordingEngineStateTests: XCTestCase {
         captions.selectedEngine = env["RECORDER_CAPTION_TEST_ENGINE"].flatMap(LiveTranscriptEngine.init(rawValue:)) ?? .qwenHK17
         let root = temporaryFolder()
         defer { try? FileManager.default.removeItem(at: root) }
-        let folder = try await engine.start(selection: .allSystemAudio, microphoneUID: "A", baseFolder: root)
+        let preRoll = env["RECORDER_CAPTION_TEST_OPENING_ONLY"] == "1"
+        var openingFrames: Int64 = 0
+        let silence = Array(repeating: Float.zero, count: 960)
+        if preRoll {
+            try await engine.startMonitoring(selection: .allSystemAudio, microphoneUID: "A")
+            engine.armTeamsOpeningAudio(selection: .allSystemAudio, microphoneUID: "A", includeCaptions: true)
+            // The entire spoken phrase is before admission. Only silence follows Start.
+            for index in stride(from: 0, to: samples.count, by: 320) {
+                let mic = (index..<index + 320).flatMap { i in
+                    Array(repeating: samples.indices.contains(i) ? samples[i] : 0, count: 3)
+                }
+                source.emit(try block(.microphone, frame: openingFrames, samples: mic))
+                source.emit(try block(.system, frame: openingFrames, samples: silence))
+                openingFrames += 960
+            }
+            await settle()
+        }
         let fromStart = env["RECORDER_CAPTION_TEST_FROM_START"] == "1"
         if env["RECORDER_CAPTION_TEST_REVIEW"] == "1" {
             captions.setPrivacyMode(false)
             captions.reviewRequested = true
         }
-        if fromStart {
-            captions.requested = true
-            captions.beginIfRequested(on: engine)
+        if fromStart { captions.requested = true }
+        let observation = engine.$isRecording.dropFirst().sink { recording in
+            if fromStart && recording { captions.beginIfRequested(on: engine) }
         }
-        let silence = Array(repeating: Float.zero, count: 960)
-        source.emit(try block(.system, frame: 0, samples: silence))
-        source.emit(try block(.microphone, frame: 0, samples: silence))
+        defer { observation.cancel() }
+        let folder = try await engine.start(selection: .allSystemAudio, microphoneUID: "A", baseFolder: root,
+                                            includeOpeningAudio: { preRoll })
+        if preRoll { XCTAssertGreaterThan(engine.openingAudioDuration, 1.0) }
+        source.emit(try block(.system, frame: openingFrames, samples: silence))
+        source.emit(try block(.microphone, frame: openingFrames, samples: silence))
         await settle()
         if !fromStart {
             XCTAssertNil(engine.subtitleAudio)
@@ -339,7 +483,8 @@ final class RecordingEngineStateTests: XCTestCase {
         // Feed a different phrase into each input. Both travel through the real caption
         // mixer, encoder, engine process, floating window model and recording store.
         let remoteStart = samples.count + 8_000
-        let frames = remote.isEmpty ? samples.count : remoteStart + remote.count
+        let liveMic = preRoll ? [] : samples
+        let frames = remote.isEmpty ? liveMic.count : remoteStart + remote.count
         var shown = ""
         var startByRole = [String: Date]()
         var delayByRole = [String: Double]()
@@ -351,8 +496,8 @@ final class RecordingEngineStateTests: XCTestCase {
             }
             if index == 0 { startByRole["我"] = Date() }
             if !remote.isEmpty && index <= remoteStart && remoteStart < index + 320 { startByRole["對方"] = Date() }
-            source.emit(try block(.microphone, frame: Int64(index * 3 + 960), samples: channel(samples)))
-            source.emit(try block(.system, frame: Int64(index * 3 + 960), samples: channel(remote, offset: remoteStart)))
+            source.emit(try block(.microphone, frame: openingFrames + Int64(index * 3 + 960), samples: channel(liveMic)))
+            source.emit(try block(.system, frame: openingFrames + Int64(index * 3 + 960), samples: channel(remote, offset: remoteStart)))
             try await Task.sleep(for: .milliseconds(20))
             shown = captions.displayedConfirmed + "\n" + captions.displayedPartial
             for (role, start) in startByRole where delayByRole[role] == nil {
@@ -1631,6 +1776,37 @@ final class RecordingEngineStateTests: XCTestCase {
         await settle()
 
         XCTAssertEqual(engine.virtualMicPublisherState, .stopped)
+    }
+
+    func testSilenceReminderReadsRawConnectedPCMAndImmediateMuteGate() async throws {
+        let (engine, _, source) = coordinatorEngine()
+        let root = temporaryFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        _ = try await engine.start(selection: .allSystemAudio, microphoneUID: "A", baseFolder: root)
+        let system = try block(.system, frame: 0, samples: [0, 0, 0, 0])
+        let mic = try block(.microphone, frame: 0, samples: [0, 0, 0, 0])
+        source.emit(system)
+        source.emit(mic)
+        XCTAssertNil(engine.silenceEpisode(at: RecordingSilenceClock.now))
+        engine.setSilenceObservationEnabled(true)
+        source.emit(system)
+        XCTAssertNil(engine.silenceEpisode(at: RecordingSilenceClock.now))
+        source.emit(mic)
+        let old = try XCTUnwrap(engine.silenceEpisode(at: RecordingSilenceClock.now))
+        engine.applyInputMuteToAudioPaths(true)
+        XCTAssertNil(engine.silenceEpisode(at: RecordingSilenceClock.now))
+        source.emit(system)
+        source.emit(mic)
+        engine.applyInputMuteToAudioPaths(false)
+        XCTAssertNil(engine.silenceEpisode(at: RecordingSilenceClock.now))
+        source.emit(system)
+        source.emit(mic)
+        XCTAssertNotEqual(engine.silenceEpisode(at: RecordingSilenceClock.now), old)
+        source.emit(event: .applicationDisconnected("Teams"))
+        await settle()
+        XCTAssertNil(engine.silenceEpisode(at: RecordingSilenceClock.now))
+        _ = await engine.stop()
+        XCTAssertNil(engine.silenceEpisode(at: RecordingSilenceClock.now))
     }
 
     func testImmediateMuteGateSilencesRecordingBeforeDisplayNotification() async throws {

@@ -43,6 +43,9 @@ struct TimestampedAudioMixer {
         )
     }
 
+    /// A separately mixed opening prefix already owns all frames before this boundary.
+    mutating func resumeAtFrame(_ frame: Int64) { nextOutputFrame = frame }
+
     mutating func setSystemSourceConnected(_ isConnected: Bool) {
         guard isSystemSourceConnected != isConnected else {
             return

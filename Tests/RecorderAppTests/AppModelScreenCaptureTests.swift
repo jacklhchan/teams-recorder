@@ -1121,6 +1121,55 @@ final class AppModelScreenCaptureTests: XCTestCase {
         XCTAssertTrue(fixture.model.activeRecordingReadinessWarnings.isEmpty)
     }
 
+    func testSilenceReminderOptInUsesNormalStopOnlyAfterVisibleGrace() async throws {
+        let clock = SilenceTestClock()
+        let ticker = RecordingHealthTestTicker()
+        let fixture = makeFixture(provider: .normal, healthTicker: ticker, silenceClock: { clock.now() })
+        let model = fixture.model
+        XCTAssertFalse(model.silenceReminderEnabled)
+        XCTAssertFalse(model.silenceAutoStopEnabled)
+        XCTAssertEqual(model.silenceReminderMinutes, 5)
+        model.silenceReminderEnabled = true
+        model.silenceAutoStopEnabled = true
+        XCTAssertTrue(fixture.defaults.bool(forKey: "silenceReminderEnabled"))
+        XCTAssertTrue(fixture.defaults.bool(forKey: "silenceAutoStopEnabled"))
+        model.startOrStop()
+        await waitUntil { fixture.engine.isRecording && !model.isCaptureLifecycleWorking }
+        await ticker.waitUntilWaiting(for: 1)
+        func feed(_ t: Int) throws {
+            clock.set(t)
+            for source in [AudioSourceKind.system, .microphone] {
+                fixture.source.emit(try .stereo(source: source, startFrame: Int64(t * 4),
+                                                left: [0, 0, 0, 0], right: [0, 0, 0, 0]))
+            }
+        }
+        for t in 0...300 { try feed(t) }
+        await ticker.fire()
+        await ticker.waitUntilWaiting(for: 2)
+        let first = try XCTUnwrap(model.silenceReminder)
+        XCTAssertEqual(first.secondsLeft, 60)
+
+        // No panel acknowledged visibility. The recording must continue.
+        for t in 301...365 { try feed(t) }
+        await ticker.fire()
+        await ticker.waitUntilWaiting(for: 3)
+        XCTAssertTrue(fixture.engine.isRecording)
+        XCTAssertEqual(model.silenceReminder?.secondsLeft, 60)
+
+        model.isSilenceReminderVisible = { _ in true }
+        for t in 366...425 {
+            try feed(t)
+            await ticker.fire()
+            await ticker.waitUntilWaiting(for: t - 362)
+        }
+        XCTAssertEqual(model.silenceReminder?.secondsLeft, 1)
+        try feed(426)
+        await ticker.fire()
+        await waitUntil { !fixture.engine.isRecording && !model.isCaptureLifecycleWorking }
+        XCTAssertNil(model.silenceReminder)
+        XCTAssertEqual(fixture.source.stopCount, 1)
+    }
+
     func testStoppingRecordingClearsLiveWarningsBeforeLateHealthTickCanWrite() async throws {
         let healthTicker = RecordingHealthTestTicker()
         let fixture = makeFixture(
@@ -1691,6 +1740,7 @@ final class AppModelScreenCaptureTests: XCTestCase {
         destinationState: RecordingDestinationState = .ready,
         emitSignalOnStart: Bool = false,
         healthTicker: RecordingHealthTestTicker? = nil,
+        silenceClock: @escaping @Sendable () -> TimeInterval = { RecordingSilenceClock.now },
         automaticallyConfirmPreflightWarnings: Bool = true,
         disconnectCleanupScheduler: @escaping (
             @escaping @MainActor @Sendable () async -> Void
@@ -1720,7 +1770,7 @@ final class AppModelScreenCaptureTests: XCTestCase {
         let engine = RecordingEngine(
             captureSource: source,
             writerFactory: { _ in StorageTestWriter() },
-            mixerBlockFrames: 4
+            mixerBlockFrames: 4, silenceClock: silenceClock
         )
         let suiteName = "AppModelScreenCaptureTests.\(UUID().uuidString)"
         defaultsSuiteNames.append(suiteName)
@@ -2059,6 +2109,13 @@ private actor StorageTestTicker {
             continuations.removeFirst().resume()
         }
     }
+}
+
+private final class SilenceTestClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var time: TimeInterval = 0
+    func now() -> TimeInterval { lock.withLock { time } }
+    func set(_ value: Int) { lock.withLock { time = Double(value) } }
 }
 
 private actor RecordingHealthTestTicker {

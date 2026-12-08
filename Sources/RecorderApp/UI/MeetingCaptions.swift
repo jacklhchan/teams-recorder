@@ -303,11 +303,13 @@ final class MeetingCaptions: ObservableObject {
     private var checkpoint: Task<Void, Never>?
     private var drainWaiter: CheckedContinuation<Void, Never>?
     private var recognitionComplete = false
+    private var missedOpeningDuration: TimeInterval = 0
     private var coveredRecordingStart = false
     private var missedSpeech = false
 
-    func beginIfRequested(on recorder: RecordingEngine) {
-        guard requested else { return }
+    func beginIfRequested(on recorder: RecordingEngine, automaticTeamsCaptions: Bool = false) {
+        guard requested || automaticTeamsCaptions else { return }
+        if !requested { reviewRequested = false }
         begin(on: recorder, fromRecordingStart: true)
         requested = false
     }
@@ -323,7 +325,16 @@ final class MeetingCaptions: ObservableObject {
 
     private func begin(on recorder: RecordingEngine, fromRecordingStart: Bool) {
         guard self.recorder == nil, recorder.finalizeSubtitles == nil else { return }
-        coveredRecordingStart = fromRecordingStart
+        // Capture callbacks are delivered on the main actor. Attach before worker startup
+        // so blocks arriving during launch queue behind the synchronous opening replay.
+        recorder.subtitleAudio = { [weak self] block in
+            guard let self else { return }
+            if case .dropped = self.feed?.yield(block) {
+                self.fail("Local captions fell behind the recording.")
+            }
+        }
+        missedOpeningDuration = fromRecordingStart ? recorder.openingAudioDuration : 0
+        coveredRecordingStart = fromRecordingStart && recorder.captionFeedCoveredLiveStart
         documentID = UUID()
         reviewCheckpoint = CaptionReviewCheckpoint()
         reviewSequence = 0
@@ -341,7 +352,7 @@ final class MeetingCaptions: ObservableObject {
         draftSession = recorder.copyAdmittedPendingSession()
         recorder.finalizeSubtitles = { [weak self] in await self?.finishAndSave() }
         recognitionComplete = false
-        missedSpeech = false
+        missedSpeech = fromRecordingStart && !recorder.captionFeedCoveredLiveStart
         previousText = ""
         confirmedSource = nil
         confirmedText = ""
@@ -370,11 +381,10 @@ final class MeetingCaptions: ObservableObject {
             }
         }
         launch()
-        recorder.subtitleAudio = { [weak self] block in
-            guard let self else { return }
-            if case .dropped = self.feed?.yield(block) {
-                self.fail("Local captions fell behind the recording.")
-            }
+        // Use the same ordered worker stream for the retained opening and subsequent live blocks.
+        if fromRecordingStart, missedOpeningDuration > 0, let opening = recorder.takeOpeningCaptionAudio(),
+           let feed, case .enqueued = feed.yield(opening) {
+            missedOpeningDuration = 0
         }
         setWindowExpanded(false, animated: false)
         showWindow()
@@ -403,9 +413,14 @@ final class MeetingCaptions: ObservableObject {
             await withCheckedContinuation { drainWaiter = $0 }
         }
         let interrupted = !recognitionComplete || missedSpeech
+        let openingNote = missedOpeningDuration > 0
+            ? String(format: "[錄音開首約 %.1f 秒未有即時字幕。]", max(0.1, missedOpeningDuration))
+            : ""
+        func withOpeningNote(_ body: String) -> String { openingNote.isEmpty ? body : openingNote + "\n" + body }
         var draft = text
         if interrupted { draft += (draft.isEmpty ? "" : "\n\n") + "[辨識曾中斷，請對照原錄音。]" }
         if draft.isEmpty { draft = "[未有辨識到語音。]" }
+        draft = withOpeningNote(draft)
         if reviewSessionEnabled && cloudAllowed { await revision.finish(confirmedForReview, protectedRows: turns.protectedRows, rowIDs: reviewRowIDs) }
         if reviewSessionEnabled { revision.reconcileLocally(confirmedForReview, protectedRows: turns.protectedRows, rowIDs: reviewRowIDs) }
         let acceptedBody = reviewBody(confirmed: revision.reviewedText)
@@ -417,16 +432,16 @@ final class MeetingCaptions: ObservableObject {
         var editableText: String?
         var editedCopySaved = true
         if lastEditedCheckpoint != nil || turns.hasSpeakerGroups, let session = draftSession {
-            var final = workingText
+            var final = withOpeningNote(workingText)
             if interrupted { final += "\n\n[辨識曾中斷，請對照原錄音。]" }
             editableText = final + "\n"
             do { try storeEdited(final + "\n", session: session) } catch { editedCopySaved = false }
         }
         if reviewSessionEnabled, !acceptedBody.isEmpty {
-            editableText = acceptedBody + (interrupted ? "\n\n[辨識曾中斷，請對照原錄音。]" : "") + "\n"
+            editableText = withOpeningNote(acceptedBody) + (interrupted ? "\n\n[辨識曾中斷，請對照原錄音。]" : "") + "\n"
         }
-        let saved = await persist(draft + "\n", seedEditableTranscript: !text.isEmpty, reviewDraft: finalReview, editableText: editableText) && editedCopySaved
-        if saved, coveredRecordingStart, !interrupted, !text.isEmpty, let session = draftSession {
+        let saved = await persist(draft + "\n", seedEditableTranscript: !text.isEmpty, reviewDraft: finalReview.isEmpty ? "" : withOpeningNote(finalReview), editableText: editableText) && editedCopySaved
+        if saved, coveredRecordingStart, missedOpeningDuration == 0, !interrupted, !text.isEmpty, let session = draftSession {
             try? TeamsPostMeetingTranscriptSource.markCompletedLive(editableText: editableText ?? (draft + "\n"), in: session)
         }
         draftSession = nil

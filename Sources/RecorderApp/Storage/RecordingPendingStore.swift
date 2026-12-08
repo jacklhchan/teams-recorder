@@ -264,6 +264,17 @@ struct RecordingPendingStore: Sendable {
         try replaceMetadata(metadata, expected: observation, in: session, hooks: .init())
     }
 
+    func setTeamsMeetingTitleIfUnset(_ subject: String, in session: RecordingPendingSession) throws {
+        try validateRetainedSession(session)
+        let loaded = try loadMetadata(in: session)
+        var metadata = loaded.metadata
+        try metadata.validateForPersistence()
+        guard metadata.titleOrigin == .unset, metadata.title == nil else { return }
+        metadata.title = subject
+        metadata.titleOrigin = .teamsMeeting
+        try replaceMetadata(metadata, expected: loaded.observation, in: session, hooks: .init())
+    }
+
     func saveRecordingMetadata(
         _ metadata: RecordingSessionMetadata,
         in session: RecordingPendingSession,
@@ -272,6 +283,12 @@ struct RecordingPendingStore: Sendable {
         try validateRetainedSession(session)
         let loaded = try loadMetadata(in: session)
         try loaded.metadata.validateForPersistence()
+        var metadata = metadata
+        // Media finalization supplies duration/screen metadata without making a title edit.
+        if metadata.titleOrigin == .unset, metadata.title == nil, loaded.metadata.titleOrigin != .unset {
+            metadata.title = loaded.metadata.title
+            metadata.titleOrigin = loaded.metadata.titleOrigin
+        }
         try replaceMetadata(metadata, expected: loaded.observation, in: session, hooks: hooks)
     }
 

@@ -129,6 +129,25 @@ struct TeamsMeetingWindowResolver {
         isNavigationTitle(title) || isMeetingJoinTitle(title)
     }
 
+    /// Only called for a confirmed meeting. Navigation/participant call labels are not subjects.
+    static func meetingSubject(_ title: String) -> String? {
+        let clean = title.replacingOccurrences(of: #"^\s*\([0-9]+\)\s*"#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: #"\s+[-–—]\s+(?:Microsoft Teams|Teams)\s*$"#, with: "", options: [.regularExpression, .caseInsensitive])
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty, clean.rangeOfCharacter(from: .controlCharacters) == nil,
+              !isUtilityOrPrejoinTitle(clean) else { return nil }
+        var parts = clean.components(separatedBy: CharacterSet(charactersIn: "|｜"))
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        if let app = parts.last?.lowercased(), ["teams", "microsoft teams"].contains(app) { parts.removeLast() }
+        let generic = ["meeting", "teams meeting", "microsoft teams meeting", "會議", "会议", "teams 會議", "teams 会议"]
+        if let first = parts.first, generic.contains(first.lowercased()) { parts.removeFirst() }
+        guard let subject = parts.first, !subject.isEmpty, subject.count <= 200,
+              !isUtilityOrPrejoinTitle(subject), !hasExplicitCallTitle(subject),
+              !["call", "group call", "meeting now", "meet now", "microsoft teams", "立即開會", "立即开会"].contains(subject.lowercased())
+        else { return nil }
+        return subject
+    }
+
     static func hasExplicitCallTitle(_ title: String) -> Bool {
         guard let first = segments(title).first else { return false }
         return ["meeting", "microsoft teams meeting", "會議", "会议", "teams 會議", "teams 会议"].contains(first)

@@ -12,6 +12,7 @@ final class AppRuntime {
     let model: AppModel
     private let recordingController: RecordingControllerCoordinator
     private let countdownPanel: any TeamsAutoMeetingCountdownPresenting
+    private let silencePanel = RecordingSilenceReminderPanel()
     private let playbackWindow: any PlaybackWindowPresenting
     private var windowObservations: Set<AnyCancellable> = []
     private var isShutdown = false
@@ -56,6 +57,8 @@ final class AppRuntime {
         isShutdown = true
         windowObservations.removeAll()
         countdownPanel.dismiss()
+        silencePanel.dismiss()
+        model.isSilenceReminderVisible = nil
         playbackWindow.dismiss()
         model.localRecorderControlPolicy.onChange = nil
         stopControlServerIfNeeded()
@@ -73,10 +76,25 @@ final class AppRuntime {
             .sink { [weak self] seconds in
                 guard let self else { return }
                 if let seconds {
-                    countdownPanel.present(seconds: seconds, cancel: model.cancelTeamsAutoMeetingCountdown)
+                    countdownPanel.present(seconds: seconds, startNow: model.startTeamsCountdownNow,
+                                           cancel: model.cancelTeamsAutoMeetingCountdown)
                 } else {
                     countdownPanel.dismiss()
                 }
+            }
+            .store(in: &windowObservations)
+
+        model.isSilenceReminderVisible = { [weak self] reminder in
+            guard let self else { return false }
+            return silencePanel.present(reminder, keep: model.continueFromSilenceReminder,
+                                        stop: model.stopFromSilenceReminder)
+        }
+        model.$silenceReminder
+            .removeDuplicates()
+            .sink { [weak self] reminder in
+                guard let self else { return }
+                guard let reminder else { silencePanel.dismiss(); return }
+                _ = model.isSilenceReminderVisible?(reminder)
             }
             .store(in: &windowObservations)
 

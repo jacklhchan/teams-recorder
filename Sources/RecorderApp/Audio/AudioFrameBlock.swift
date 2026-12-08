@@ -64,6 +64,8 @@ struct MixedAudioBlock: Equatable {
     let left: [Float]
     let right: [Float]
 
+    var isOpeningAudio = false
+
     static func silence(startFrame: Int64, frameCount: Int) -> MixedAudioBlock {
         MixedAudioBlock(
             startFrame: startFrame,

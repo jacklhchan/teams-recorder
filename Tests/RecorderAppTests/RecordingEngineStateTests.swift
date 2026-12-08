@@ -2354,7 +2354,7 @@ final class RecordingEngineStateTests: XCTestCase {
             selection: .allSystemAudio,
             microphoneUID: "mic-a"
         )
-        await waitUntil { source.startCount == 1 }
+        await waitUntil { source.hasPausedStart }
         async let second: Void = engine.startMonitoring(
             selection: .allSystemAudio,
             microphoneUID: "mic-a"
@@ -2383,14 +2383,14 @@ final class RecordingEngineStateTests: XCTestCase {
             selection: .allSystemAudio,
             microphoneUID: "mic-a"
         )
-        await waitUntil { source.startCount == 1 }
+        await waitUntil { source.hasPausedStart }
         async let second: Void = engine.startMonitoring(
             selection: .application(teams),
             microphoneUID: "mic-b"
         )
         await settle()
         source.resumeNextStart()
-        await waitUntil { source.startCount == 2 }
+        await waitUntil { source.hasPausedStart }
         source.resumeNextStart()
         try await first
         try await second
@@ -2416,13 +2416,13 @@ final class RecordingEngineStateTests: XCTestCase {
             selection: .allSystemAudio,
             microphoneUID: "mic-a"
         )
-        await waitUntil { source.startCount == 1 }
+        await waitUntil { source.hasPausedStart }
         async let second: Void = engine.startMonitoring(
             selection: .application(teams),
             microphoneUID: "mic-b"
         )
         source.resumeNextStart()
-        await waitUntil { source.startCount == 2 }
+        await waitUntil { source.hasPausedStart }
         source.resumeNextStart()
 
         do {
@@ -2453,7 +2453,7 @@ final class RecordingEngineStateTests: XCTestCase {
             microphoneUID: nil,
             baseFolder: baseFolder
         )
-        await waitUntil { source.startCount == 1 }
+        await waitUntil { source.hasPausedStart }
         async let second = engine.start(
             selection: .allSystemAudio,
             microphoneUID: nil,
@@ -2823,7 +2823,9 @@ private final class FakeCaptureSource: CaptureSourceProtocol, @unchecked Sendabl
     var windows: [TeamsWindowSnapshot] = []
     var teamsWindowRefreshError: Error?
     var videoTargetErrors: [Int: Error] = [:]
-    private var startContinuations: [CheckedContinuation<Void, Never>] = []
+    // Tests release this barrier from the main actor after the waiter has registered.
+    @MainActor var hasPausedStart: Bool { !startContinuations.isEmpty }
+    @MainActor private var startContinuations: [CheckedContinuation<Void, Never>] = []
     @MainActor private var reconnectContinuations: [CheckedContinuation<Void, Never>] = []
     private var stopContinuation: CheckedContinuation<Void, Never>?
     private var videoTargetContinuations: [CheckedContinuation<CaptureFilterRevision, Error>] = []
@@ -2889,7 +2891,7 @@ private final class FakeCaptureSource: CaptureSourceProtocol, @unchecked Sendabl
         reconnectedSelection = selection
     }
 
-    func start(
+    @MainActor func start(
         selection: ResolvedCaptureSelection,
         microphoneUID: String?,
         onAudio: @escaping (AudioFrameBlock) -> Void,
@@ -2974,12 +2976,12 @@ private final class FakeCaptureSource: CaptureSourceProtocol, @unchecked Sendabl
         continuation?.resume()
     }
 
-    func resumeNextStart() {
+    @MainActor func resumeNextStart() {
         guard !startContinuations.isEmpty else { return }
         startContinuations.removeFirst().resume()
     }
 
-    func resumeAllStarts() {
+    @MainActor func resumeAllStarts() {
         pauseStarts = false
         let continuations = startContinuations
         startContinuations.removeAll()

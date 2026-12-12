@@ -51,10 +51,12 @@ private struct CaptionChangeButton: View {
     private var reduceMotion: Bool { reduceMotionOverride ?? systemReduceMotion }
     @State private var hovering = false
     @State private var open = false
+    @State private var discardAfterClose = false
     @State private var error: String?
 
     var body: some View {
         Button {
+            guard !discardAfterClose else { return }
             pauseFollowing()
             error = nil
             open = true
@@ -96,11 +98,10 @@ private struct CaptionChangeButton: View {
                     .buttonStyle(.borderedProminent)
                     .captionActionIdentifier("caption.word.edit")
                     Button {
-                        do {
-                            try withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) { try discard() }
-                            open = false
-                        }
-                        catch { self.error = error.localizedDescription }
+                        // Restoring the original removes this button from the row.
+                        // Close its popover before changing that row.
+                        discardAfterClose = true
+                        open = false
                     } label: { Label("撤回", systemImage: "xmark") }
                     .buttonStyle(.bordered)
                     .help("捨棄這項 AI 修改，還原原文")
@@ -112,6 +113,18 @@ private struct CaptionChangeButton: View {
                 }
             }
             .padding(12)
+            .onDisappear {
+                guard discardAfterClose else { return }
+                Task { @MainActor in
+                    discardAfterClose = false
+                    do {
+                        try withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) { try discard() }
+                    } catch {
+                        self.error = error.localizedDescription
+                        open = true
+                    }
+                }
+            }
         }
     }
 

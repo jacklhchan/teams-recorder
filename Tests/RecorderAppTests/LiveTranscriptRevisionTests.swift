@@ -34,7 +34,10 @@ final class LiveTranscriptRevisionTests: XCTestCase {
         }
         sut.begin(enabled: true)
         sut.offer("[00:03] 對方：多謝")
-        try? await Task.sleep(for: .milliseconds(80))
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while sut.reviewedText != "[00:03] 對方：多謝。", ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
         XCTAssertEqual(sut.reviewedText, "[00:03] 對方：多謝。")
         await sut.finish("[00:01] 我：早晨\n[00:03] 對方：多謝")
         XCTAssertEqual(sut.reviewedText, "[00:01] 我：早晨。\n[00:03] 對方：多謝。")

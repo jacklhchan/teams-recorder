@@ -22,7 +22,7 @@ final class PostMeetingReviewRenderTests: XCTestCase {
         XCTAssertTrue(editor.isSelectable)
         XCTAssertEqual(editor.string, initial)
         XCTAssertTrue(confirmed.isEmpty)
-        try pressAccessibilityButton("recorder.teams.post-meeting.reload", in: view)
+        try pressActionMarker("recorder.teams.post-meeting.reload.marker", in: view)
         for _ in 0..<50 {
             if (descendantView("recorder.teams.post-meeting.preview", in: view) as? NSTextView)?.string == replacement {
                 break
@@ -32,7 +32,7 @@ final class PostMeetingReviewRenderTests: XCTestCase {
         }
         let reloadedEditor = try XCTUnwrap(descendantView("recorder.teams.post-meeting.preview", in: view) as? NSTextView)
         XCTAssertEqual(reloadedEditor.string, replacement)
-        try pressAccessibilityButton("recorder.teams.post-meeting.confirm", in: view)
+        try pressActionMarker("recorder.teams.post-meeting.confirm.marker", in: view)
         for _ in 0..<25 where confirmed.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
         XCTAssertEqual(confirmed, [replacement])
     }
@@ -93,23 +93,9 @@ final class PostMeetingReviewRenderTests: XCTestCase {
         return view.subviews.lazy.compactMap { self.descendantView(identifier, in: $0) }.first
     }
 
-    private func pressAccessibilityButton(_ identifier: String, in root: NSView) throws {
-        let childrenSelector = NSSelectorFromString("accessibilityChildren")
-        let pressSelector = NSSelectorFromString("accessibilityPerformPress")
-        func find(_ object: NSObject) -> NSObject? {
-            if let element = object as? any NSAccessibilityElementProtocol,
-               element.accessibilityIdentifier?() == identifier,
-               object.responds(to: pressSelector) {
-                return object
-            }
-            guard object.responds(to: childrenSelector) else { return nil }
-            let children = object.value(forKey: "accessibilityChildren") as? [NSObject] ?? []
-            return children.lazy.compactMap(find).first
-        }
-        let target = try XCTUnwrap(find(root), "Missing accessible button: \(identifier)")
-        typealias Press = @convention(c) (AnyObject, Selector) -> Bool
-        let performPress = unsafeBitCast(target.method(for: pressSelector), to: Press.self)
-        XCTAssertTrue(performPress(target, pressSelector), "Could not activate: \(identifier)")
+    private func pressActionMarker(_ identifier: String, in view: NSView) throws {
+        let button = try XCTUnwrap(descendantView(identifier, in: view) as? RecorderSettingsAccessibilityMarkerView)
+        XCTAssertTrue(button.accessibilityPerformPress(), "Could not activate: \(identifier)")
     }
 
     private func press(_ id: String, in view: NSView, window: NSWindow) async throws {

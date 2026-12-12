@@ -10,6 +10,13 @@ spec.loader.exec_module(dialogue)
 
 
 class DialogueTests(unittest.TestCase):
+    def test_progress_during_silence_confirms_consumption_without_generating_words(self):
+        from io import BytesIO
+        events = []
+        dialogue.local_stream(BytesIO(bytes(16000 * 4 * 5)), lambda *_: self.fail("silent audio"),
+                              lambda **event: events.append(event), incremental=True, report_progress=True)
+        self.assertEqual(events, [{"processedFrames": 32000}, {"processedFrames": 64000}])
+
     def assertSnapshot(self, event, expected):
         self.assertEqual({key: event[key] for key in ("confirmed", "partial")}, expected)
         for field, row_field in (("confirmed", "committedRows"), ("partial", "pendingRows")):

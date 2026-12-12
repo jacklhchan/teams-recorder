@@ -47,12 +47,12 @@ final class CaptionWordEditorWindowTests: XCTestCase {
         defer { window.close() }
         window.resizeCard(expanded: true, animated: false)
         window.makeKeyAndOrderFront(nil)
-        try await press("caption.speaker.t1")
+        try await pressCaptionButton("caption.speaker.t1")
         let field = try await fieldEditor(in: window)
         let editor = try XCTUnwrap(field)
         editor.selectAll(nil)
         editor.insertText("Alice", replacementRange: editor.selectedRange())
-        try await press("caption.speaker.save")
+        try await pressCaptionButton("caption.speaker.save")
         XCTAssertEqual(submitted, ["remote-1", "Alice"])
     }
 
@@ -64,8 +64,8 @@ final class CaptionWordEditorWindowTests: XCTestCase {
         window.resizeCard(expanded: true, animated: false)
         window.makeKeyAndOrderFront(nil)
 
-        try await press("caption.word.\(data.line.id).0")
-        try await press("caption.word.edit")
+        try await pressCaptionButton("caption.word.\(data.line.id).0")
+        try await pressCaptionButton("caption.word.edit")
         guard let editor = try await fieldEditor(in: window) else {
             return XCTFail("The word editor did not receive keyboard focus")
         }
@@ -73,13 +73,13 @@ final class CaptionWordEditorWindowTests: XCTestCase {
         editor.insertText("FortiGate", replacementRange: editor.selectedRange())
         data.visible = false
         try await Task.sleep(for: .milliseconds(100))
-        try await press("caption.word.save")
+        try await pressCaptionButton("caption.word.save")
         XCTAssertNil(data.submitted)
         XCTAssertEqual(editor.string, "FortiGate")
         XCTAssertNotNil(window.attachedSheet)
         data.visible = true
         try await Task.sleep(for: .milliseconds(100))
-        try await press("caption.word.save")
+        try await pressCaptionButton("caption.word.save")
         XCTAssertEqual(data.submitted, "FortiGate")
     }
 
@@ -93,9 +93,9 @@ final class CaptionWordEditorWindowTests: XCTestCase {
         window.makeKeyAndOrderFront(nil)
 
         XCTAssertEqual(data.line.parts[0].text, "Forti")
-        try await press("caption.word.\(data.line.id).0")
+        try await pressCaptionButton("caption.word.\(data.line.id).0")
         XCTAssertEqual(data.line.parts[0].text, "Forti")
-        try await press("caption.word.discard")
+        try await pressCaptionButton("caption.word.discard")
         XCTAssertEqual(data.line.parts[0].text, "forty")
         XCTAssertNil(window.attachedSheet)
     }
@@ -109,7 +109,11 @@ final class CaptionWordEditorWindowTests: XCTestCase {
         return nil
     }
 
-    private func press(_ id: String) async throws {
+}
+
+@MainActor
+extension XCTestCase {
+    func pressCaptionButton(_ id: String) async throws {
         let deadline = ContinuousClock.now.advanced(by: .seconds(3))
         repeat {
             for window in NSApp.windows where window.isVisible {

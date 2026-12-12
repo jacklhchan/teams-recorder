@@ -12,7 +12,7 @@ import sys
 
 # Python -I omits the script directory. Only add the recorder's bundled helpers.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from qwen_live_captions import BLOCK, DEFAULT_LANGUAGE, ENGINES, LANGUAGES, Segment, model_files
+from qwen_live_captions import BLOCK, RATE, DEFAULT_LANGUAGE, ENGINES, LANGUAGES, Segment, model_files
 
 SPEAKERS = ("我", "對方")
 
@@ -151,7 +151,7 @@ def publisher(send, named_speakers=False, incremental=False):
     return publish
 
 
-def local_stream(source, decode, send, preview_blocks=9, identify=None, incremental=False):
+def local_stream(source, decode, send, preview_blocks=9, identify=None, incremental=False, report_progress=False):
     publish = publisher(send, identify is not None, incremental=incremental)
     channels = [Segment(decode, lambda c=c, **event: publish(c, **event), preview_blocks,
                         identify=identify if c == 1 else None)
@@ -182,6 +182,7 @@ def local_stream(source, decode, send, preview_blocks=9, identify=None, incremen
 
     threading.Thread(target=intake, name="caption-pcm-intake", daemon=True).start()
     position = 0
+    next_progress = 2 * RATE
     try:
         while True:
             item = pending.get()
@@ -196,6 +197,10 @@ def local_stream(source, decode, send, preview_blocks=9, identify=None, incremen
             channels[0].feed(mic, position, preview=preview)
             channels[1].feed(system, position, preview=preview)
             position += len(mic) // 2
+            # Acknowledge processing after both channels, including silent blocks.
+            if report_progress and position >= next_progress:
+                send(processedFrames=position)
+                next_progress += 2 * RATE
         for channel in channels:
             channel.finish()
     finally:
@@ -225,7 +230,7 @@ def run(engine, argument, source, send, language=DEFAULT_LANGUAGE, speaker_model
                 tracker = None
                 return None
         local_stream(source, lambda pcm, preview: decode(endpoint, pcm, preview, language), send,
-                     identify=identify if tracker else None, incremental=incremental)
+                     identify=identify if tracker else None, incremental=incremental, report_progress=incremental)
     send(finished=True, engine=engine, language=language)
 
 

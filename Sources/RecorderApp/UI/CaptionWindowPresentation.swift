@@ -11,7 +11,7 @@ struct CaptionWindowPresentation: View {
     let effectiveText: String
     let reviewed: String?
     let reviewStatus: String
-    var retry: (() -> Void)?
+    var controls: CaptionTransportControls?
     var reviewLines: [CaptionReviewLine] = []
     var resolveWord: ((UUID, Int, CaptionWordDecision) throws -> Void)?
     var reviewedProvisional: String?
@@ -62,6 +62,9 @@ struct CaptionWindowPresentation: View {
                 .padding(.horizontal, 16)
                 .padding(.bottom, 10)
                 .accessibilityIdentifier("caption.version")
+            }
+            if let controls {
+                controls.padding(.horizontal, 14).padding(.bottom, 8)
             }
             Divider()
             ScrollViewReader { proxy in
@@ -115,7 +118,6 @@ struct CaptionWindowPresentation: View {
                     .accessibilityIdentifier("caption.follow")
                     .help(following ? "暫停自動捲動，繼續接收字幕" : "捲到最新字幕並繼續跟隨")
                     Spacer()
-                    if !isReviewed, let retry { Button("重試", action: retry) }
                     Button {
                         NSPasteboard.general.clearContents()
                         NSPasteboard.general.setString(copyText, forType: .string)
@@ -168,8 +170,8 @@ struct CaptionWindowPresentation: View {
                     .font(.headline)
                     .fixedSize(horizontal: false, vertical: true)
                 let engine = isReviewed ? reviewProviderTitle : modelTitle
-                let state = isReviewed ? reviewStatus : status
-                Text([engine, state].filter { !$0.isEmpty }.joined(separator: " · "))
+                let state = controls?.inputWarning?.message ?? (isReviewed ? reviewStatus : status)
+                Text([controls?.inputWarning == nil ? engine : "", state].filter { !$0.isEmpty }.joined(separator: " · "))
                     .font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }

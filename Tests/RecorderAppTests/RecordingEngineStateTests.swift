@@ -72,6 +72,140 @@ final class RecordingEngineStateTests: XCTestCase {
         XCTAssertEqual(history.snapshot()?.left, [2, 3, 4, 5, 6])
     }
 
+    #if DEBUG
+    func testCaptionControlsKeepRecordingAndDraftAcrossInterruptions() async throws {
+        let root = temporaryFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let runtime = try createCaptionRuntime(in: root)
+        let worker = runtime.appendingPathComponent("python/bin/python3.12")
+        try """
+        #!/bin/sh
+        echo x >>'\(root.path)/starts'
+        n=$(wc -l <'\(root.path)/starts' | tr -d ' ')
+        echo '{"ready":true}'
+        echo "{\\"confirmed\\":\\"part$n\\"}"
+        if [ "$n" -le 2 ]; then echo '{"finished":true}'; exit; fi
+        cat >/dev/null
+        echo '{"finished":true}'
+        """.write(to: worker, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: worker.path)
+        let captions = MeetingCaptions(runtimeRoot: runtime, helperScript: worker,
+                                       preferences: UserDefaults(suiteName: UUID().uuidString)!,
+                                       revision: LiveTranscriptRevision { _ in [] })
+        defer { captions.shutdown() }
+        let (engine, media, source) = coordinatorEngine()
+        let folder = try await engine.start(selection: .allSystemAudio, microphoneUID: "A", baseFolder: root)
+        let epoch = engine.currentRecordingEpoch
+        captions.setPrivacyMode(false)
+        captions.requested = true
+        captions.reviewRequested = true
+        captions.beginIfRequested(on: engine)
+        XCTAssertTrue(captions.reviewSessionEnabled)
+        func expect(_ predicate: () -> Bool, line: UInt = #line) async throws {
+            let deadline = ContinuousClock.now + .seconds(5)
+            while !predicate() && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+            XCTAssertTrue(predicate(), captions.status, line: line)
+        }
+        try await expect { captions.canRetry && captions.text.hasSuffix("part2") }
+        try await pressCaptionButton("caption.retry")
+        try await expect { captions.text.hasSuffix("part3") }
+        try await pressCaptionButton("caption.pause")
+        XCTAssertNil(engine.subtitleAudio)
+        captions.changeLanguage(.english)
+        XCTAssertEqual(captions.transport, .paused)
+        captions.setWindowExpanded(true, animated: false)
+        try await pressCaptionButton("caption.resume")
+        try await expect { captions.text.hasSuffix("part4") }
+        try await pressCaptionButton("caption.restart")
+        try await expect { captions.text.hasSuffix("part5") }
+        try await pressCaptionButton("caption.stop")
+        XCTAssertNil(engine.subtitleAudio)
+        XCTAssertEqual(captions.transport, .stopped)
+        XCTAssertEqual(engine.currentRecordingEpoch, epoch)
+        XCTAssertEqual(source.startCount, 1)
+        XCTAssertEqual(media.finishCount, 0)
+        XCTAssertTrue(engine.isRecording)
+        captions.resumeCaptions()
+        try await expect { captions.text.hasSuffix("part6") }
+        _ = await engine.stop()
+        XCTAssertEqual(captions.transport, .inactive)
+        XCTAssertEqual(media.finishCount, 1)
+        let saved = try String(contentsOf: folder.appendingPathComponent(TranscriptDocumentStore.liveDraftName), encoding: .utf8)
+        XCTAssertTrue(saved.contains("part1\npart2\npart3\npart4\npart5\npart6"))
+        XCTAssertTrue(saved.contains("辨識曾中斷"))
+        XCTAssertEqual(TeamsPostMeetingTranscriptSource.resolve(in: folder), .missing)
+    }
+    #endif
+
+    func testStopDuringCaptionRecoveryCancelsRestartAndFinalizesPartialDraft() async throws {
+        let root = temporaryFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let runtime = try createCaptionRuntime(in: root)
+        let worker = runtime.appendingPathComponent("python/bin/python3.12")
+        let starts = root.appendingPathComponent("starts")
+        try """
+        #!/bin/sh
+        echo x >>'\(starts.path)'
+        echo '{"ready":true}'
+        echo '{"confirmed":"saved before exit"}'
+        exit 1
+        """.write(to: worker, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: worker.path)
+        let captions = MeetingCaptions(runtimeRoot: runtime, helperScript: worker,
+                                       preferences: UserDefaults(suiteName: UUID().uuidString)!)
+        defer { captions.shutdown() }
+        let (engine, _, _) = coordinatorEngine()
+        let folder = try await engine.start(selection: .allSystemAudio, microphoneUID: "A", baseFolder: root)
+        captions.enableDuringRecording(on: engine)
+        let until = ContinuousClock.now + .seconds(3)
+        while captions.transport != .recovering && ContinuousClock.now < until {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(captions.transport, .recovering)
+        captions.stopCaptions()
+        try await Task.sleep(for: .milliseconds(1200))
+        XCTAssertEqual(captions.transport, .stopped)
+        XCTAssertEqual(try String(contentsOf: starts, encoding: .utf8), "x\n")
+        XCTAssertTrue(engine.isRecording)
+        _ = await engine.stop()
+        let saved = try TranscriptDocumentStore.read(in: folder)
+        XCTAssertTrue(saved.contains("saved before exit"))
+        XCTAssertTrue(saved.contains("辨識曾中斷"))
+    }
+
+    func testCaptionInputDistinguishesZerosFromMissingAudioAndRecoversOnEitherSource() {
+        var progress = CaptionWorkerProgress()
+        progress.started(at: 0)
+        XCTAssertNil(progress.inputWarning(at: 9))
+        XCTAssertEqual(progress.inputWarning(at: 10), .noPackets)
+        for second in 11...31 {
+            progress.input(at: Double(second), hasSignal: false)
+            progress.advanced(at: Double(second))
+        }
+        XCTAssertEqual(progress.inputWarning(at: 31), .bothSilent)
+        XCTAssertFalse(progress.isStalled(at: 31))
+        progress.input(at: 32, hasSignal: true)
+        XCTAssertNil(progress.inputWarning(at: 32))
+        XCTAssertEqual(progress.inputWarning(at: 43), .noPackets)
+        progress.input(at: 44, hasSignal: false)
+        XCTAssertNil(progress.inputWarning(at: 44))
+    }
+
+    func testWorkerProgressRequiresFreshInputAndAllowsQuietAudio() {
+        var progress = CaptionWorkerProgress()
+        for second in 0...70 {
+            let now = Double(second)
+            progress.input(at: now, hasSignal: false)
+            if second.isMultiple(of: 2) { progress.advanced(at: now) }
+            XCTAssertFalse(progress.isStalled(at: now))
+        }
+        XCTAssertFalse(progress.isStalled(at: 200))
+        progress.input(at: 201, hasSignal: true)
+        XCTAssertFalse(progress.isStalled(at: 201))
+        for second in 202...232 { progress.input(at: Double(second), hasSignal: true) }
+        XCTAssertTrue(progress.isStalled(at: 232))
+    }
+
     func testAutomaticCaptionWorkerReadsOpeningPCMBeforeLiveAudioAndOnlyThenMarksComplete() async throws {
         for (openingAvailable, earlyLiveAudio) in [(true, false), (false, false), (true, true)] {
             let root = temporaryFolder()

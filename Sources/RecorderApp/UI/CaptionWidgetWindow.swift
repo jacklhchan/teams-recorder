@@ -64,6 +64,7 @@ struct CompactCaptionCard: View {
     let confirmed: String
     let partial: String
     let status: String
+    var controls: CaptionTransportControls?
     var speakerLabels: [String] = []
     let expand: () -> Void
 
@@ -80,18 +81,31 @@ struct CompactCaptionCard: View {
 
     var body: some View {
         let latest = Self.latestLine(confirmed: confirmed, partial: partial, speakerLabels: speakerLabels)
-        Button(action: expand) {
+        VStack(spacing: 0) {
+            expandButton(latest)
+            if let controls {
+                Divider()
+                controls.padding(.horizontal, 12).padding(.vertical, 6)
+            }
+        }
+    }
+
+    private func expandButton(_ latest: (speaker: String, text: String)) -> some View {
+        let warning = controls?.inputWarning
+        let fallback = latest.text.isEmpty ? (status.isEmpty ? "等候語音…" : status) : latest.text
+        let message = warning?.message ?? (controls?.state == .failed ? status : fallback)
+        return Button(action: expand) {
             HStack(alignment: .center, spacing: 11) {
-                Image(systemName: "waveform")
+                Image(systemName: warning == nil ? "waveform" : "exclamationmark.triangle.fill")
                     .font(.system(size: 17, weight: .semibold))
-                    .foregroundStyle(Color.accentColor)
+                    .foregroundStyle(warning == nil ? Color.accentColor : Color.orange)
                     .frame(width: 32, height: 32)
                     .background(Color.accentColor.opacity(0.13), in: RoundedRectangle(cornerRadius: 9))
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 5) {
                     HStack(spacing: 6) {
                         Text("即時字幕").font(.subheadline.weight(.semibold))
-                        if !latest.speaker.isEmpty {
+                        if warning == nil && !latest.speaker.isEmpty {
                             Text(latest.speaker).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
                         }
                         Spacer(minLength: 0)
@@ -103,7 +117,7 @@ struct CompactCaptionCard: View {
                             .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: hovering)
                             .accessibilityHidden(true)
                     }
-                    Text(latest.text.isEmpty ? (status.isEmpty ? "等候語音…" : status) : latest.text)
+                    Text(message)
                         .font(.system(size: 15))
                         .foregroundStyle(latest.text.isEmpty ? .secondary : .primary)
                         .lineLimit(2)
@@ -119,7 +133,7 @@ struct CompactCaptionCard: View {
         .onHover { hovering = $0 }
         .simultaneousGesture(WindowDragGesture())
         .accessibilityLabel("展開即時字幕")
-        .accessibilityValue([latest.speaker, latest.text.isEmpty ? status : latest.text].joined(separator: " "))
+        .accessibilityValue(message)
         .accessibilityIdentifier("caption.expand")
         .help("按一下展開逐字稿；拖動可移動字幕卡")
     }

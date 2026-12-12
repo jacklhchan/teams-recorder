@@ -1,8 +1,10 @@
 import AppKit
 import Combine
+import OSLog
 import SwiftUI
 
 private struct CaptionEvent: Decodable {
+    let processedFrames: Int?
     let error: String?
     let delta: Bool?
     let keepCommitted: Int?
@@ -82,6 +84,71 @@ enum CaptionReviewSource: String, CaseIterable {
     }
 }
 
+enum CaptionTransport: Equatable {
+    case inactive, running, recovering, failed, paused, stopped
+
+    var notice: String? {
+        switch self {
+        case .inactive, .running: nil
+        case .recovering: "字幕中斷，正自動重試"
+        case .failed: "字幕中斷，錄音繼續"
+        case .paused: "字幕已暫停，錄音繼續"
+        case .stopped: "字幕已停止，錄音繼續"
+        }
+    }
+}
+
+enum CaptionInputWarning: Equatable {
+    case noPackets, bothSilent
+
+    var message: String {
+        switch self {
+        case .noPackets: "字幕收唔到音訊，請檢查錄音來源"
+        case .bothSilent: "咪同系統音訊持續靜音，請檢查錄音來源"
+        }
+    }
+}
+
+/// Silence still produces PCM. A blocked recognizer stops acknowledging it.
+struct CaptionWorkerProgress {
+    private var lastInput: TimeInterval?
+    private var lastProgress: TimeInterval?
+
+    private var startedAt: TimeInterval?
+    private var quietSince: TimeInterval?
+
+    mutating func started(at now: TimeInterval) {
+        startedAt = now
+        lastProgress = now
+    }
+
+    mutating func input(at now: TimeInterval, hasSignal: Bool) {
+        if lastInput.map({ now - $0 > 2 }) ?? true {
+            lastProgress = now
+            quietSince = nil
+        }
+        lastInput = now
+        if hasSignal { quietSince = nil }
+        else if quietSince == nil { quietSince = now }
+    }
+
+    func inputWarning(at now: TimeInterval) -> CaptionInputWarning? {
+        guard let latest = lastInput ?? startedAt else { return nil }
+        if now - latest >= 10 { return .noPackets }
+        if let quietSince, now - latest <= 2, now - quietSince >= 15 { return .bothSilent }
+        return nil
+    }
+
+    mutating func advanced(at now: TimeInterval) {
+        lastProgress = now
+    }
+
+    func isStalled(at now: TimeInterval) -> Bool {
+        guard let lastInput, let lastProgress else { return false }
+        return now - lastInput <= 2 && now - lastProgress >= 30
+    }
+}
+
 @MainActor
 final class MeetingCaptions: ObservableObject {
     @Published var requested = false {
@@ -97,7 +164,12 @@ final class MeetingCaptions: ObservableObject {
     private var partialText = ""
     var text: String { [confirmedText, partialText].filter { !$0.isEmpty }.joined(separator: "\n") }
     @Published private(set) var finishingCaptions = false
-    @Published private(set) var canRetry = false
+    @Published private(set) var transport: CaptionTransport = .inactive
+    var canRetry: Bool { transport == .failed || transport == .recovering }
+    private var recoveryTask: Task<Void, Never>?
+    private var lastAutomaticRetry: TimeInterval?
+    private var progress = CaptionWorkerProgress()
+    @Published private(set) var inputWarning: CaptionInputWarning?
 
     @Published var selectedEngine: LiveTranscriptEngine {
         didSet {
@@ -333,12 +405,8 @@ final class MeetingCaptions: ObservableObject {
         guard self.recorder == nil, recorder.finalizeSubtitles == nil else { return }
         // Capture callbacks are delivered on the main actor. Attach before worker startup
         // so blocks arriving during launch queue behind the synchronous opening replay.
-        recorder.subtitleAudio = { [weak self] block in
-            guard let self else { return }
-            if case .dropped = self.feed?.yield(block) {
-                self.fail("Local captions fell behind the recording.")
-            }
-        }
+        attachAudio(to: recorder)
+        lastAutomaticRetry = nil
         missedOpeningDuration = fromRecordingStart ? recorder.openingAudioDuration : 0
         coveredRecordingStart = fromRecordingStart && recorder.captionFeedCoveredLiveStart
         documentID = UUID()
@@ -399,11 +467,26 @@ final class MeetingCaptions: ObservableObject {
         showWindow()
     }
 
+    private func attachAudio(to recorder: RecordingEngine) {
+        recorder.subtitleAudio = { [weak self] block in
+            guard let self else { return }
+            let hasSignal = block.microphone.contains { $0 != 0 } || block.system.contains { $0 != 0 }
+            self.progress.input(at: ProcessInfo.processInfo.systemUptime, hasSignal: hasSignal)
+            if hasSignal && self.inputWarning != nil { self.inputWarning = nil }
+            if case .dropped = self.feed?.yield(block) {
+                self.fail("Local captions fell behind the recording.", reason: "audio-backlog")
+            }
+        }
+    }
+
     func endRecording() {
         guard let recorder else { return }
         recorder.subtitleAudio = nil
         self.recorder = nil
-        canRetry = false
+        recoveryTask?.cancel()
+        recoveryTask = nil
+        transport = .inactive
+        inputWarning = nil
         if process != nil {
             status = "Finishing captions…"
             feed?.finish()
@@ -488,7 +571,7 @@ final class MeetingCaptions: ObservableObject {
     func saveCurrentDraftNow() {
         guard finishingCaptions else { return }
         revision.cancel()
-        if process != nil { fail("Saved current captions before recognition finished.") }
+        if process != nil { fail("Saved current captions before recognition finished.", reason: "early-save") }
     }
 
     private func resumeDrain() {
@@ -496,9 +579,42 @@ final class MeetingCaptions: ObservableObject {
         drainWaiter = nil
     }
 
+    private var canControl: Bool {
+        guard let recorder else { return false }
+        return recorder.isRecording && !recorder.isStopping && !finishingCaptions
+    }
+
     func retry() {
-        guard canRetry, recorder?.isRecording == true else { return }
-        activeLanguage = selectedLanguage
+        guard canControl, canRetry else { return }
+        restartWorkerPreservingTranscript()
+    }
+
+    func pauseCaptions() {
+        guard canControl, transport == .running || transport == .recovering else { return }
+        suspendCaptions(.paused)
+    }
+
+    func stopCaptions() {
+        guard canControl, transport != .stopped else { return }
+        suspendCaptions(.stopped)
+    }
+
+    private func suspendCaptions(_ state: CaptionTransport) {
+        recorder?.subtitleAudio = nil
+        stopWorker()
+        missedSpeech = true
+        transport = state
+        status = state.notice ?? ""
+    }
+
+    func resumeCaptions() {
+        guard canControl, transport == .paused || transport == .stopped else { return }
+        restartWorkerPreservingTranscript()
+    }
+
+    func restartCaptions() {
+        guard canControl, transport == .running else { return }
+        missedSpeech = true
         restartWorkerPreservingTranscript()
     }
 
@@ -510,10 +626,13 @@ final class MeetingCaptions: ObservableObject {
         if reviewSessionEnabled && cloudAllowed && !reviewPaused {
             _ = configureReview()
         }
-        restartWorkerPreservingTranscript()
+        if transport == .running || canRetry { restartWorkerPreservingTranscript() }
     }
 
     private func restartWorkerPreservingTranscript() {
+        guard let recorder, canControl else { return }
+        activeLanguage = selectedLanguage
+        attachAudio(to: recorder)
         turns.freezeForRetry(partial: partialText)
         previousText = text
         previousDisplayedText = LiveCaptionPresentation.display(previousText)
@@ -542,7 +661,10 @@ final class MeetingCaptions: ObservableObject {
         sessionID = id
         stopWorker()
         ready = false
-        canRetry = false
+        progress = CaptionWorkerProgress()
+        progress.started(at: ProcessInfo.processInfo.systemUptime)
+        recognitionComplete = false
+        transport = .running
         status = "Starting \(activeLanguage.displayName) recognition…"
 
         let size = activeEngine == .qwenHK17 ? "1.7B" : "0.6B"
@@ -552,7 +674,7 @@ final class MeetingCaptions: ObservableObject {
         let files = FileManager.default
         guard let script = helperScript, files.isReadableFile(atPath: script.path), let python = runtime.captionPython(root: runtimeRoot),
               requiredFiles.allSatisfy({ files.isReadableFile(atPath: model.appendingPathComponent($0).path) }) else {
-            fail("Missing local runtime or model for " + activeEngine.title + ".")
+            fail("Missing local runtime or model for " + activeEngine.title + ".", reason: "missing-runtime")
             return
         }
 
@@ -561,14 +683,14 @@ final class MeetingCaptions: ObservableObject {
         let writer = input.fileHandleForWriting
         // A recognizer exiting early must never send SIGPIPE to the recorder.
         guard fcntl(writer.fileDescriptor, F_SETNOSIGPIPE, 1) != -1 else {
-            fail("Could not open the audio stream.")
+            fail("Could not open the audio stream.", reason: "audio-pipe")
             return
         }
         do {
             process = try OwnedCaptionWorker(executable: python,
                 arguments: workerArguments(script: script, model: model), input: input, output: output)
         } catch {
-            fail("Could not start the local speech engine.")
+            fail("Could not start the local speech engine.", reason: "launch")
             return
         }
         let (stream, continuation) = AsyncStream.makeStream(of: CaptionAudioBlock.self, bufferingPolicy: .bufferingOldest(1500))
@@ -618,15 +740,24 @@ final class MeetingCaptions: ObservableObject {
     }
 
     private func apply(_ event: CaptionEvent, id: UUID) {
-        if let error = event.error { fail(error); return }
+        if let error = event.error { fail(error, reason: "recognizer-error"); return }
         if event.finished == true {
+            if recorder != nil {
+                fail("字幕引擎提早結束。", reason: "unexpected-finish")
+                return
+            }
             status = text.isEmpty ? "Finished · No speech recognized" : "Finished · Live draft"
             stopWorker()
             recognitionComplete = true
             resumeDrain()
             return
         }
-        if event.ready == true { ready = true }
+        if event.ready == true && !ready {
+            ready = true
+            if recorder != nil { monitorProgress(id: id) }
+        }
+        progress.advanced(at: ProcessInfo.processInfo.systemUptime)
+        if event.processedFrames != nil { return }
         if event.delta == true, let keep = event.keepCommitted, let appended = event.appendedCommitted {
             hasStructuredRows = true
             let convertedAppended = appended.map(Self.convertRow)
@@ -679,21 +810,46 @@ final class MeetingCaptions: ObservableObject {
         }
     }
 
+    private func monitorProgress(id: UUID) {
+        timeoutTask?.cancel()
+        timeoutTask = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(2)) } catch { return }
+                guard let self, self.sessionID == id, self.canControl else { return }
+                let now = ProcessInfo.processInfo.systemUptime
+                let warning = self.progress.inputWarning(at: now)
+                if warning != self.inputWarning {
+                    self.inputWarning = warning
+                    if let warning {
+                        Self.log.notice("Caption input warning: \(warning.message, privacy: .public)")
+                    }
+                }
+                if self.progress.isStalled(at: now) {
+                    self.fail("字幕引擎超過 30 秒冇處理音訊。", reason: "progress-timeout")
+                    return
+                }
+            }
+        }
+    }
+
     private func scheduleTimeout(id: UUID, seconds: UInt64, finishing: Bool) {
         timeoutTask?.cancel()
         timeoutTask = Task { [weak self] in
             do { try await Task.sleep(for: .seconds(seconds)) } catch { return }
             guard let self, self.sessionID == id, self.process != nil,
                   finishing ? self.recorder == nil : !self.ready else { return }
-            self.fail("The speech engine timed out.")
+            self.fail("The speech engine timed out.", reason: "timeout")
         }
     }
 
     private func workerStopped(id: UUID) {
-        if sessionID == id, process != nil { fail("The speech engine stopped.") }
+        if sessionID == id, process != nil { fail("The speech engine stopped.", reason: "worker-exit") }
     }
 
     private func stopWorker() {
+        inputWarning = nil
+        recoveryTask?.cancel()
+        recoveryTask = nil
         timeoutTask?.cancel()
         timeoutTask = nil
         feed?.finish()
@@ -711,6 +867,7 @@ final class MeetingCaptions: ObservableObject {
     }
 
     func shutdown() {
+        transport = .inactive
         sessionID = UUID()
         checkpoint?.cancel()
         checkpoint = nil
@@ -726,12 +883,30 @@ final class MeetingCaptions: ObservableObject {
         closeWindow()
     }
 
-    private func fail(_ message: String) {
+    private static let log = Logger(subsystem: Bundle.main.bundleIdentifier ?? "LocalMeetingRecorder", category: "LiveCaptions")
+
+    private func fail(_ message: String, reason: String) {
+        Self.log.error("Caption interruption: \(reason, privacy: .public)")
+        let hadWorker = process != nil
         stopWorker()
-        canRetry = recorder != nil
         missedSpeech = true
-        status = message + (canRetry ? " Recording continues." : "")
+        status = message
         resumeDrain()
+        guard let recorder, !recorder.isStopping, !finishingCaptions else { return }
+        recorder.subtitleAudio = nil
+        transport = .failed
+        // Do not loop on a broken runtime or repeatedly crash the model.
+        let now = ProcessInfo.processInfo.systemUptime
+        guard hadWorker, lastAutomaticRetry.map({ now - $0 >= 60 }) ?? true else { return }
+        let failedID = sessionID
+        transport = .recovering
+        recoveryTask = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(1)) } catch { return }
+            guard let self, self.sessionID == failedID, self.transport == .recovering,
+                  self.canControl else { return }
+            self.lastAutomaticRetry = ProcessInfo.processInfo.systemUptime
+            self.restartWorkerPreservingTranscript()
+        }
     }
 
     func showWindow() {
@@ -794,6 +969,65 @@ private struct CaptionReviewProgress: View {
                 Button("重試校訂") { revision.retryFailedReview() }
             }
         }
+    }
+}
+
+/// Each caption surface uses the same actions. Closing the window only hides it.
+struct CaptionTransportControls: View {
+    let state: CaptionTransport
+    let inputWarning: CaptionInputWarning?
+    let pause: () -> Void
+    let resume: () -> Void
+    let retry: () -> Void
+    let restart: () -> Void
+    let stop: () -> Void
+
+    @MainActor init(_ captions: MeetingCaptions) {
+        state = captions.transport
+        inputWarning = captions.inputWarning
+        pause = { [weak captions] in captions?.pauseCaptions() }
+        resume = { [weak captions] in captions?.resumeCaptions() }
+        retry = { [weak captions] in captions?.retry() }
+        restart = { [weak captions] in captions?.restartCaptions() }
+        stop = { [weak captions] in captions?.stopCaptions() }
+    }
+
+    var body: some View {
+        HStack(spacing: 12) {
+            if let notice = state.notice {
+                Text(notice)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(state == .failed ? Color.orange : Color.secondary)
+                    .lineLimit(1)
+                    .captionActionIdentifier("caption.notice")
+            }
+            Spacer(minLength: 0)
+            switch state {
+            case .running:
+                Button("暫停字幕", systemImage: "pause.fill", action: pause)
+                    .captionActionIdentifier("caption.pause")
+                Button("重新啟動", systemImage: "arrow.clockwise", action: restart)
+                    .help("字幕卡住時重新啟動辨識，保留已有文字")
+                    .captionActionIdentifier("caption.restart")
+            case .paused, .stopped:
+                Button(state == .paused ? "繼續字幕" : "開啟字幕", systemImage: "play.fill", action: resume)
+                    .captionActionIdentifier("caption.resume")
+            case .failed, .recovering:
+                Button("重試", systemImage: "arrow.clockwise", action: retry)
+                    .captionActionIdentifier("caption.retry")
+            case .inactive:
+                EmptyView()
+            }
+            if state != .stopped && state != .inactive {
+                Button("停止字幕", systemImage: "stop.fill", action: stop)
+                    .help("保留逐字稿並繼續錄音")
+                    .captionActionIdentifier("caption.stop")
+            }
+        }
+        .buttonStyle(.borderless)
+        .controlSize(.small)
+        .font(.callout)
+        .fixedSize(horizontal: false, vertical: true)
     }
 }
 
@@ -863,6 +1097,13 @@ struct MeetingCaptionControls: View {
                 Text("Captions start here and save with this recording.")
                     .font(.caption).foregroundStyle(.secondary)
             } else if !captions.status.isEmpty {
+                if let warning = captions.inputWarning {
+                    Label(warning.message, systemImage: "exclamationmark.triangle.fill")
+                        .font(.callout).foregroundStyle(.orange)
+                }
+                if recorder.isRecording && !recorder.isStopping && captions.transport != .inactive {
+                    CaptionTransportControls(captions).frame(maxWidth: 410)
+                }
                 HStack {
                     if recorder.isRecording && captions.isEnabled(on: recorder) && (!captions.reviewSessionEnabled || captions.reviewPaused) && captions.cloudAllowed {
                         Button(captions.selectedReviewSource == .codex ? "使用 Codex 校訂" : "開啟 AI 文字校訂") { captions.enableReview() }
@@ -905,11 +1146,6 @@ private struct MeetingCaptionWindow: View {
     @Environment(\.recorderReduceMotionOverride) private var reduceMotionOverride
     private var reduceMotion: Bool { reduceMotionOverride ?? systemReduceMotion }
 
-    private var retryAction: (() -> Void)? {
-        guard let captions = observer.captions, captions.canRetry else { return nil }
-        return { [weak captions] in captions?.retry() }
-    }
-
     private var wordAction: ((UUID, Int, CaptionWordDecision) throws -> Void)? {
         guard let captions = observer.captions, captions.canEdit else { return nil }
         return { [weak captions] line, part, decision in
@@ -943,12 +1179,13 @@ private struct MeetingCaptionWindow: View {
         let confirmed = turns.rows.isEmpty ? captions.displayedConfirmed : turns.confirmedText
         let partial = captions.visiblePartial
         let copy = turns.rows.isEmpty ? captions.text : [confirmed, partial].filter { !$0.isEmpty }.joined(separator: "\n")
+        let controls = captions.transport == .inactive ? nil : CaptionTransportControls(captions)
         func expanded() -> CaptionWindowPresentation {
             CaptionWindowPresentation(modelTitle: "\(captions.activeEngine.title) · \(captions.activeLanguage.displayName)", status: captions.status,
                                   rows: turns.rows, confirmed: confirmed, provisional: partial,
                                   effectiveText: copy,
                                   reviewed: captions.reviewSessionEnabled ? turns.displayReview(revision.reviewedText) : nil,
-                                  reviewStatus: revision.status, retry: retryAction,
+                                  reviewStatus: revision.status, controls: controls,
                                   reviewLines: captions.displayedReviewLines,
                                   resolveWord: wordAction, reviewedProvisional: captions.reviewedProvisional,
                                   saveWording: editAction,
@@ -964,7 +1201,7 @@ private struct MeetingCaptionWindow: View {
                 expanded()
                     .transition(reduceMotion ? .identity : .opacity.combined(with: .offset(y: 4)))
             } else {
-                CompactCaptionCard(confirmed: confirmed, partial: partial, status: captions.status, speakerLabels: turns.speakers.map(\.name)) { [weak captions] in
+                CompactCaptionCard(confirmed: confirmed, partial: partial, status: captions.status, controls: controls, speakerLabels: turns.speakers.map(\.name)) { [weak captions] in
                     captions?.setWindowExpanded(true)
                 }
                 .transition(reduceMotion ? .identity : .opacity)

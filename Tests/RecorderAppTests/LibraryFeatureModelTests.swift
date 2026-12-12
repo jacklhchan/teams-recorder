@@ -579,7 +579,14 @@ final class LibraryFeatureModelTests: XCTestCase {
         }
         let committed = expectation(description: "exactly one transcript publication committed")
         var commits = 0
-        feature.onTranscriptPublicationCommitted = { _ in commits += 1; committed.fulfill() }
+        feature.onTranscriptPublicationCommitted = { result in
+            commits += 1
+            // Inspect the committed projection at emission. The follow-up disk
+            // refresh may already have applied by the time the waiter resumes.
+            XCTAssertEqual(result.canonicalSession.searchDocument.transcriptText, "indexed transcript")
+            XCTAssertEqual(feature.session(withID: session.id)?.searchDocument.transcriptText, "indexed transcript")
+            committed.fulfill()
+        }
 
         feature.acceptTranscriptPublication(LibraryFeatureFixture.publication(for: session, fence: .initial))
         await fulfillment(of: [indexingStarted], timeout: 1)
@@ -589,7 +596,6 @@ final class LibraryFeatureModelTests: XCTestCase {
 
         await fulfillment(of: [committed], timeout: 1)
         XCTAssertEqual(commits, 1)
-        XCTAssertEqual(feature.session(withID: session.id)?.searchDocument.transcriptText, "indexed transcript")
     }
 
     func testTranscriptFailureEmitsNoEditedEventAndReturnsFailure() async {

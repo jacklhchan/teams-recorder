@@ -123,6 +123,10 @@ extension XCTestCase {
             for window in NSApp.windows where window.isVisible {
                 guard let root = window.contentView,
                       let marker = marker(id + ".marker", in: root) else { continue }
+                if let action = marker as? RecorderSettingsAccessibilityMarkerView {
+                    if action.accessibilityPerformPress() { return }
+                    continue
+                }
                 let location = marker.convert(CGPoint(x: marker.bounds.midX, y: marker.bounds.midY), to: nil)
                 let down = try XCTUnwrap(NSEvent.mouseEvent(
                     with: .leftMouseDown, location: location, modifierFlags: [],

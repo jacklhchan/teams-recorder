@@ -150,6 +150,16 @@ final class MuxedMediaWriterIntegrationTests: XCTestCase {
         }
     }
 
+    func testCriticalVideoWaitsForTransientEncoderBackpressureWithoutDropping() throws {
+        let backend = FakeBackend(readiness: true, videoResults: [true], videoReadiness: [false, false, true])
+        let writer = try MuxedMediaWriter(backend: backend)
+        let frame = try pixelBuffer(width: 1_600, height: 900, color: 0)
+
+        try writer.appendCriticalVideo(frame, at: time(2_400))
+        XCTAssertEqual(backend.videoAppendCalls, 1)
+        XCTAssertEqual(backend.cancelCalls, 0)
+    }
+
     func testFinishExtendsSessionPastFutureCriticalFrameByOneEncodedTick() async throws {
         let backend = FakeBackend(readiness: true, videoResults: [true, true])
         let writer = try MuxedMediaWriter(backend: backend)
@@ -689,6 +699,8 @@ private final class FakeBackend: MuxedMediaWriterBackend, @unchecked Sendable {
     private var ready: Bool
     private var appendResults: [Bool]
     private var videoResults: [Bool]
+    private var videoReadiness: [Bool]
+    private(set) var videoAppendCalls = 0
     private let failureOnAppendFalse: String?
     var failureDescription: String?
     var outputURL: URL? { nil }
@@ -702,12 +714,14 @@ private final class FakeBackend: MuxedMediaWriterBackend, @unchecked Sendable {
         readiness: Bool,
         appendResults: [Bool] = [],
         videoResults: [Bool] = [],
+        videoReadiness: [Bool] = [],
         failureDescription: String? = nil,
         failureOnAppendFalse: String? = nil
     ) {
         ready = readiness
         self.appendResults = appendResults
         self.videoResults = videoResults
+        self.videoReadiness = videoReadiness
         self.failureDescription = failureDescription
         self.failureOnAppendFalse = failureOnAppendFalse
     }
@@ -716,6 +730,12 @@ private final class FakeBackend: MuxedMediaWriterBackend, @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return ready
+    }
+
+    var isVideoReady: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return videoReadiness.isEmpty ? true : videoReadiness.removeFirst()
     }
 
     func installReadinessHandler(on queue: DispatchQueue, _ handler: @escaping () -> Void) {
@@ -739,6 +759,7 @@ private final class FakeBackend: MuxedMediaWriterBackend, @unchecked Sendable {
     func appendVideo(_ pixelBuffer: CVPixelBuffer, at time: CMTime) -> Bool {
         lock.lock()
         defer { lock.unlock() }
+        videoAppendCalls += 1
         return videoResults.isEmpty ? true : videoResults.removeFirst()
     }
     func endSession(at time: CMTime) {

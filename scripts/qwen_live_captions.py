@@ -18,7 +18,7 @@ from array import array
 RATE = 16000
 BLOCK = RATE * 2 // 10  # 100 ms, mono signed Int16
 ENGINES = {"qwenHK": "0.6B", "qwenHK17": "1.7B"}
-LANGUAGES = {"yue": "Cantonese", "en": "English", "zh": "Chinese"}
+LANGUAGES = {"yue": "Cantonese", "en": "English", "zh": "Chinese", "auto": None}
 DEFAULT_LANGUAGE = "yue"
 
 
@@ -35,7 +35,7 @@ MODEL, PROJECTOR = model_files("qwenHK")
 def asr_prefix(language):
     if language not in LANGUAGES:
         raise ValueError("Unsupported live caption language")
-    return f"language {LANGUAGES[language]}<asr_text>"
+    return "" if language == "auto" else f"language {LANGUAGES[language]}<asr_text>"
 
 
 def emit(**event):
@@ -87,7 +87,7 @@ def model_server(root, model=MODEL, projector=PROJECTOR):
 
 # Runtimes may echo headers (including an unspecified language) before the
 # continuation. Consume complete headers and withhold incomplete ones during SSE.
-ASR_HEADERS = tuple(asr_prefix(code) for code in LANGUAGES) + ("language None<asr_text>", "<asr_text>")
+ASR_HEADERS = tuple(asr_prefix(code) for code in LANGUAGES if code != "auto") + ("language None<asr_text>", "<asr_text>")
 
 
 def transcription_text(raw, final=False):
@@ -112,8 +112,11 @@ def decode(path, pcm, publish, language=DEFAULT_LANGUAGE):
     message = {"role": "user", "content": [{"type": "input_audio", "input_audio": {"data": data, "format": "wav"}}]}
     # Qwen3-ASR's forced-language token sequence goes immediately after
     # <|im_start|>assistant. Continue it without appending a new assistant turn.
-    payload = json.dumps({"messages": [message, {"role": "assistant", "content": prefix}],
-                          "continue_final_message": True, "add_generation_prompt": False,
+    messages = [message]
+    if prefix:
+        messages.append({"role": "assistant", "content": prefix})
+    payload = json.dumps({"messages": messages, "continue_final_message": bool(prefix),
+                          "add_generation_prompt": not prefix,
                           "stream": True, "temperature": 0, "seed": 1, "cache_prompt": False, "max_tokens": 240})
     raw = ""
     text = ""

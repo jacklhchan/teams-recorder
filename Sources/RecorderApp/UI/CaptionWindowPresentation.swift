@@ -179,11 +179,17 @@ struct CaptionWindowPresentation: View {
             Spacer(minLength: 0)
             if let changeLanguage, let activeLanguage {
                 Menu {
+                    if let controls {
+                        Button(action: controls.autoLanguage) {
+                            if controls.mixedLanguage { Label("Auto · 粵 / 普 / EN", systemImage: "checkmark") }
+                            else { Text("Auto · 粵 / 普 / EN") }
+                        }
+                    }
                     ForEach(MeetingLanguage.allCases, id: \.self) { language in
                         Button {
                             changeLanguage(language)
                         } label: {
-                            if language == activeLanguage {
+                            if language == activeLanguage, controls?.mixedLanguage != true {
                                 Label(language.displayName, systemImage: "checkmark")
                             } else {
                                 Text(language.displayName)
@@ -194,9 +200,9 @@ struct CaptionWindowPresentation: View {
                     Label(activeLanguage.displayName, systemImage: "globe").labelStyle(.iconOnly)
                 }
                 .fixedSize()
-                .help("切換即時字幕語言（目前：\(activeLanguage.displayName)）")
+                .help("切換即時字幕語言（目前：\(controls?.mixedLanguage == true ? "Auto" : activeLanguage.displayName)）")
                 .accessibilityLabel("Spoken language")
-                .accessibilityValue(activeLanguage.displayName)
+                .accessibilityValue(controls?.mixedLanguage == true ? "Auto" : activeLanguage.displayName)
                 .accessibilityIdentifier("caption.language")
                 .disabled(editing != nil)
             }

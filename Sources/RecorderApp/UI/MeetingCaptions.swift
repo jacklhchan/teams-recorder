@@ -5,6 +5,9 @@ import SwiftUI
 
 private struct CaptionEvent: Decodable {
     let processedFrames: Int?
+    let committedChannel: Int?
+    let committedThrough: Int?
+    let speakerTracking: Bool?
     let error: String?
     let delta: Bool?
     let keepCommitted: Int?
@@ -181,6 +184,37 @@ final class MeetingCaptions: ObservableObject {
         didSet { preferences.set(selectedLanguage.rawValue, forKey: "liveTranscriptLanguage") }
     }
     @Published private(set) var activeLanguage: MeetingLanguage
+    @Published private(set) var mixedLanguage: Bool
+    @Published private(set) var speakerTracking = false
+    @Published var groupSpeakers: Bool {
+        didSet { preferences.set(groupSpeakers, forKey: "groupLiveSpeakers") }
+    }
+    @Published var learnCorrections: Bool {
+        didSet { preferences.set(learnCorrections, forKey: "learnLiveCaptionCorrections") }
+    }
+    @Published var aliasText: String {
+        didSet {
+            aliases = CaptionAliases(aliasText)
+            preferences.set(aliasText, forKey: "liveCaptionAliases")
+        }
+    }
+    private var aliases: CaptionAliases
+    private var hasAliasChanges = false
+    var languageTitle: String { mixedLanguage ? "Auto · 粵 / 普 / EN" : activeLanguage.displayName }
+    var liveLanguageCode: String {
+        get { mixedLanguage ? "auto" : selectedLanguage.rawValue }
+        set {
+            if let language = MeetingLanguage(rawValue: newValue) { changeLanguage(language) }
+            else if newValue == "auto" { enableMixedLanguage() }
+        }
+    }
+
+    private func learn(_ original: String?, replacingWith replacement: String) {
+        guard learnCorrections, let original,
+              let rule = CaptionAliases.learnedRule(original: original, replacement: replacement) else { return }
+        let updated = [aliasText, rule].filter { !$0.isEmpty }.joined(separator: "\n")
+        if CaptionAliases(updated).valid { aliasText = updated }
+    }
     private let preferences: UserDefaults
     let revision: LiveTranscriptRevision
     let glossary: MeetingGlossary
@@ -208,10 +242,12 @@ final class MeetingCaptions: ObservableObject {
 
     func resolveReviewWord(line: UUID, part: Int, decision: CaptionWordDecision) throws {
         guard canEdit, let session = draftSession else { throw LiveWordingError.recordingEnded }
+        let original = revision.reviewLines.first { $0.id == line }?.parts.first { $0.id == part }?.original
         try revision.resolve(line: line, part: part, decision: decision) { text in
             reviewSequence += 1
             try reviewCheckpoint.write(reviewBody(confirmed: text), sequence: reviewSequence, session: session)
         }
+        if case let .edit(word) = decision { learn(original, replacingWith: word) }
     }
 
     var reviewedProvisional: String? { revision.pendingReview(turns.reviewPendingRows).map(turns.displayReview) }
@@ -246,6 +282,7 @@ final class MeetingCaptions: ObservableObject {
         let snapshot = [updated.confirmedText, updated.effectivePartial(partialText)]
             .filter { !$0.isEmpty }.joined(separator: "\n") + "\n"
         try storeEdited(snapshot, session: session)
+        learn(turns.rawText(id: id), replacingWith: text)
         turns = updated
         if reviewSessionEnabled && cloudAllowed && !reviewPaused {
             revision.offer(confirmedForReview, protectedRows: turns.protectedRows, rowIDs: reviewRowIDs)
@@ -343,6 +380,12 @@ final class MeetingCaptions: ObservableObject {
         self.prepareReview = prepareReview
         self.revision = revision ?? LiveTranscriptRevision()
         self.preferences = preferences
+        mixedLanguage = preferences.bool(forKey: "liveTranscriptMixedLanguage")
+        groupSpeakers = preferences.object(forKey: "groupLiveSpeakers") as? Bool ?? true
+        learnCorrections = preferences.bool(forKey: "learnLiveCaptionCorrections")
+        let savedAliases = preferences.string(forKey: "liveCaptionAliases") ?? ""
+        aliasText = savedAliases
+        aliases = CaptionAliases(savedAliases)
         selectedReviewSource = preferences.string(forKey: "liveCaptionReviewSource")
             .flatMap(CaptionReviewSource.init(rawValue:)) ?? .provider
         self.glossary = MeetingGlossary(preferences: preferences)
@@ -384,6 +427,25 @@ final class MeetingCaptions: ObservableObject {
     private var missedOpeningDuration: TimeInterval = 0
     private var coveredRecordingStart = false
     private var missedSpeech = false
+    private var clock = CaptionSessionClock()
+    private var timeline = CaptionTimeline()
+    private var backfill: Task<[CaptionTimeline.Cue], Error>?
+    private var skipRepair = false
+    private var interruptedPartials = Set<String>()
+    @Published private(set) var bookmarkCount = 0
+
+    func addBookmark() {
+        guard canControl, let session = draftSession else { return }
+        var next = timeline
+        let elapsed = max(0, -(recorder?.startedAt?.timeIntervalSinceNow ?? 0))
+        let seconds = transport == .paused || transport == .stopped ? elapsed : Double(clock.position) / 48_000
+        next.bookmarks.append(.init(seconds: seconds, title: "Bookmark \(bookmarkCount + 1)"))
+        do {
+            try next.save(in: session)
+            timeline = next
+            bookmarkCount = next.bookmarks.count
+        } catch { status = "書籤未能儲存，請重試。" }
+    }
 
     func beginIfRequested(on recorder: RecordingEngine, automaticTeamsCaptions: Bool = false) {
         guard requested || automaticTeamsCaptions else { return }
@@ -406,6 +468,12 @@ final class MeetingCaptions: ObservableObject {
         // Capture callbacks are delivered on the main actor. Attach before worker startup
         // so blocks arriving during launch queue behind the synchronous opening replay.
         attachAudio(to: recorder)
+        clock = CaptionSessionClock()
+        timeline = CaptionTimeline()
+        bookmarkCount = 0
+        skipRepair = false
+        interruptedPartials = []
+        if !fromRecordingStart { clock.seek(to: -(recorder.startedAt?.timeIntervalSinceNow ?? 0)) }
         lastAutomaticRetry = nil
         missedOpeningDuration = fromRecordingStart ? recorder.openingAudioDuration : 0
         coveredRecordingStart = fromRecordingStart && recorder.captionFeedCoveredLiveStart
@@ -414,6 +482,7 @@ final class MeetingCaptions: ObservableObject {
         reviewSequence = 0
         turns = EditableCaptionTurns()
         hasStructuredRows = false
+        hasAliasChanges = false
         lastEditedCheckpoint = nil
         activeEngine = selectedEngine
         activeLanguage = selectedLanguage
@@ -443,7 +512,7 @@ final class MeetingCaptions: ObservableObject {
                 do { try await Task.sleep(for: .seconds(5)) } catch { break }
                 guard let self else { break }
                 let snapshot = self.text
-                if self.lastEditedCheckpoint != nil || self.turns.hasSpeakerGroups, let session = self.draftSession {
+                if self.lastEditedCheckpoint != nil || self.turns.hasSpeakerGroups || self.hasAliasChanges, let session = self.draftSession {
                     do { try self.storeEdited(self.workingText + "\n", session: session) }
                     catch { self.status = "未能儲存修改，下次會重試。" }
                 }
@@ -461,7 +530,11 @@ final class MeetingCaptions: ObservableObject {
         // Use the same ordered worker stream for the retained opening and subsequent live blocks.
         if fromRecordingStart, missedOpeningDuration > 0, let opening = recorder.takeOpeningCaptionAudio(),
            let feed, case .enqueued = feed.yield(opening) {
+            clock.advance(opening.system.count)
             missedOpeningDuration = 0
+        } else if missedOpeningDuration > 0 {
+            clock.seek(to: missedOpeningDuration)
+            clock.start(sessionID)
         }
         setWindowExpanded(false, animated: false)
         showWindow()
@@ -470,6 +543,8 @@ final class MeetingCaptions: ObservableObject {
     private func attachAudio(to recorder: RecordingEngine) {
         recorder.subtitleAudio = { [weak self] block in
             guard let self else { return }
+            self.clock.advance(min(block.microphone.count, block.system.count))
+            guard self.transport == .running else { return }
             let hasSignal = block.microphone.contains { $0 != 0 } || block.system.contains { $0 != 0 }
             self.progress.input(at: ProcessInfo.processInfo.systemUptime, hasSignal: hasSignal)
             if hasSignal && self.inputWarning != nil { self.inputWarning = nil }
@@ -504,6 +579,7 @@ final class MeetingCaptions: ObservableObject {
         if process != nil {
             await withCheckedContinuation { drainWaiter = $0 }
         }
+        clock.finishGap()
         let interrupted = !recognitionComplete || missedSpeech
         let openingNote = missedOpeningDuration > 0
             ? String(format: "[錄音開首約 %.1f 秒未有即時字幕。]", max(0.1, missedOpeningDuration))
@@ -523,7 +599,7 @@ final class MeetingCaptions: ObservableObject {
         }
         var editableText: String?
         var editedCopySaved = true
-        if lastEditedCheckpoint != nil || turns.hasSpeakerGroups, let session = draftSession {
+        if lastEditedCheckpoint != nil || turns.hasSpeakerGroups || hasAliasChanges, let session = draftSession {
             var final = withOpeningNote(workingText)
             if interrupted { final += "\n\n[辨識曾中斷，請對照原錄音。]" }
             editableText = final + "\n"
@@ -532,15 +608,59 @@ final class MeetingCaptions: ObservableObject {
         if reviewSessionEnabled, !acceptedBody.isEmpty {
             editableText = withOpeningNote(acceptedBody) + (interrupted ? "\n\n[辨識曾中斷，請對照原錄音。]" : "") + "\n"
         }
-        let saved = await persist(draft + "\n", seedEditableTranscript: !text.isEmpty, reviewDraft: finalReview.isEmpty ? "" : withOpeningNote(finalReview), editableText: editableText) && editedCopySaved
-        if saved, coveredRecordingStart, missedOpeningDuration == 0, !interrupted, !text.isEmpty, let session = draftSession {
+        interruptedPartials.formUnion(turns.pendingRows.map(\.id))
+        let rows = turns.rows + turns.pendingRows
+        let accepted = reviewSessionEnabled && !acceptedBody.isEmpty ? acceptedBody : nil
+        timeline.populate(rows: rows, clock: clock, review: accepted)
+        var repaired = false
+        if interrupted, !skipRepair, !clock.userStopped, !clock.gaps.isEmpty,
+           timeline.cues.count == rows.count, hasStructuredRows || text.isEmpty,
+           accepted == nil || accepted == timeline.cues.map(\.line).joined(separator: "\n"),
+           let recovered = await recoverMissingAudio(), !recovered.isEmpty {
+            timeline.merge(recovered, rows: rows, partials: interruptedPartials, protected: turns.protectedRows)
+            editableText = withOpeningNote(timeline.cues.map(\.line).joined(separator: "\n")) + "\n"
+            repaired = true
+        }
+        if let session = draftSession, !timeline.cues.isEmpty || !timeline.bookmarks.isEmpty {
+            do { try timeline.save(in: session) }
+            catch { Self.log.error("Unable to save caption timeline") }
+        }
+        let saved = await persist(draft + "\n", seedEditableTranscript: repaired || !text.isEmpty, reviewDraft: finalReview.isEmpty ? "" : withOpeningNote(finalReview), editableText: editableText) && editedCopySaved
+        if saved, coveredRecordingStart, missedOpeningDuration == 0, repaired || (!interrupted && !text.isEmpty), let session = draftSession {
             try? TeamsPostMeetingTranscriptSource.markCompletedLive(editableText: editableText ?? (draft + "\n"), in: session)
         }
         draftSession = nil
         if prepareReview != nil { revision.setReviewer { _ in throw TranscriptReviewError.unavailable } }
+        if saved && repaired { status = "已用本機錄音補回中斷字幕，原稿已保留。"; return }
         status = saved
             ? (interrupted ? "Partial live draft saved with recording" : "Live draft saved with recording")
             : "Could not save the live draft. Use Copy to keep it."
+    }
+
+    private func recoverMissingAudio() async -> [CaptionTimeline.Cue]? {
+        guard let session = draftSession, let script = helperScript,
+              let python = runtime.captionPython(root: runtimeRoot) else { return nil }
+        let model = runtime.captionModel(root: runtimeRoot, engine: activeEngine)
+        // Do not reuse remote speaker numbers from an independent clustering session.
+        let arguments = ["-I", "-B", script.path, activeEngine.rawValue, model.path, "--language", "auto"]
+        let gaps = clock.gaps
+        status = "正在用本機錄音補回中斷字幕…"
+        let task = Task.detached(priority: .utility) {
+            let batch = try LocalCaptionRepair.read(gaps, in: session)
+            return try await LocalCaptionRepair.recognize(batch, python: python, arguments: arguments)
+        }
+        backfill = task
+        defer { backfill = nil }
+        do {
+            let rows = try await task.value
+            guard !skipRepair else { return nil }
+            return rows.map {
+                .init(seconds: $0.seconds, speaker: $0.speaker, text: aliases.applying(to: Self.toTraditional($0.text)))
+            }
+        } catch {
+            Self.log.notice("Unable to repair local captions. Keeping the partial draft.")
+            return nil
+        }
     }
 
     private func persist(_ snapshot: String, seedEditableTranscript: Bool = false, reviewDraft: String = "", editableText: String? = nil) async -> Bool {
@@ -570,6 +690,8 @@ final class MeetingCaptions: ObservableObject {
 
     func saveCurrentDraftNow() {
         guard finishingCaptions else { return }
+        skipRepair = true
+        backfill?.cancel()
         revision.cancel()
         if process != nil { fail("Saved current captions before recognition finished.", reason: "early-save") }
     }
@@ -600,6 +722,7 @@ final class MeetingCaptions: ObservableObject {
     }
 
     private func suspendCaptions(_ state: CaptionTransport) {
+        clock.excludeManualPause()
         recorder?.subtitleAudio = nil
         stopWorker()
         missedSpeech = true
@@ -609,6 +732,7 @@ final class MeetingCaptions: ObservableObject {
 
     func resumeCaptions() {
         guard canControl, transport == .paused || transport == .stopped else { return }
+        clock.seek(to: -(recorder?.startedAt?.timeIntervalSinceNow ?? 0))
         restartWorkerPreservingTranscript()
     }
 
@@ -618,10 +742,20 @@ final class MeetingCaptions: ObservableObject {
         restartWorkerPreservingTranscript()
     }
 
+    func enableMixedLanguage() {
+        guard !mixedLanguage else { return }
+        mixedLanguage = true
+        preferences.set(true, forKey: "liveTranscriptMixedLanguage")
+        if canControl && (transport == .running || canRetry) { restartWorkerPreservingTranscript() }
+    }
+
     func changeLanguage(_ language: MeetingLanguage) {
+        let wasMixed = mixedLanguage
+        mixedLanguage = false
+        preferences.set(false, forKey: "liveTranscriptMixedLanguage")
         selectedLanguage = language
         guard let recorder, recorder.isRecording, !recorder.isStopping, !finishingCaptions,
-              activeLanguage != language else { return }
+              wasMixed || activeLanguage != language else { return }
         activeLanguage = language
         if reviewSessionEnabled && cloudAllowed && !reviewPaused {
             _ = configureReview()
@@ -632,7 +766,12 @@ final class MeetingCaptions: ObservableObject {
     private func restartWorkerPreservingTranscript() {
         guard let recorder, canControl else { return }
         activeLanguage = selectedLanguage
-        attachAudio(to: recorder)
+        if transport == .running {
+            clock.interrupted()
+            missedSpeech = true
+        }
+        if recorder.subtitleAudio == nil { attachAudio(to: recorder) }
+        interruptedPartials.formUnion(turns.pendingRows.map(\.id))
         turns.freezeForRetry(partial: partialText)
         previousText = text
         previousDisplayedText = LiveCaptionPresentation.display(previousText)
@@ -647,10 +786,10 @@ final class MeetingCaptions: ObservableObject {
     }
 
     func workerArguments(script: URL, model: URL) -> [String] {
-        var arguments = ["-I", "-B", script.path, activeEngine.rawValue, model.path, "--language", activeLanguage.rawValue]
+        var arguments = ["-I", "-B", script.path, activeEngine.rawValue, model.path, "--language", mixedLanguage ? "auto" : activeLanguage.rawValue]
         let speakerModel = runtimeRoot.appendingPathComponent("model/remote-speaker-campplus.onnx")
         var isDirectory: ObjCBool = false
-        if FileManager.default.fileExists(atPath: speakerModel.path, isDirectory: &isDirectory), !isDirectory.boolValue {
+        if groupSpeakers, FileManager.default.fileExists(atPath: speakerModel.path, isDirectory: &isDirectory), !isDirectory.boolValue {
             arguments += ["--speaker-model", speakerModel.path]
         }
         return arguments
@@ -659,13 +798,15 @@ final class MeetingCaptions: ObservableObject {
     private func launch() {
         let id = UUID()
         sessionID = id
+        clock.start(id)
         stopWorker()
         ready = false
+        speakerTracking = false
         progress = CaptionWorkerProgress()
         progress.started(at: ProcessInfo.processInfo.systemUptime)
         recognitionComplete = false
         transport = .running
-        status = "Starting \(activeLanguage.displayName) recognition…"
+        status = "Starting \(languageTitle) recognition…"
 
         let size = activeEngine == .qwenHK17 ? "1.7B" : "0.6B"
         let model = runtime.captionModel(root: runtimeRoot, engine: activeEngine)
@@ -754,15 +895,26 @@ final class MeetingCaptions: ObservableObject {
         }
         if event.ready == true && !ready {
             ready = true
+            speakerTracking = event.speakerTracking == true
             if recorder != nil { monitorProgress(id: id) }
         }
         progress.advanced(at: ProcessInfo.processInfo.systemUptime)
-        if event.processedFrames != nil { return }
+        if let frames = event.processedFrames {
+            clock.acknowledge(frames, channel: nil)
+            return
+        }
+        if let through = event.committedThrough, let channel = event.committedChannel {
+            clock.acknowledge(through, channel: channel)
+            return
+        }
         if event.delta == true, let keep = event.keepCommitted, let appended = event.appendedCommitted {
             hasStructuredRows = true
             let convertedAppended = appended.map(Self.convertRow)
             let convertedPending = (event.pendingRows ?? []).map(Self.convertRow)
-            turns.applyDelta(keepCommitted: keep, appended: convertedAppended, generation: id, pending: convertedPending)
+            let corrected = convertedAppended.map(aliases.applying)
+            if corrected != convertedAppended { hasAliasChanges = true }
+            turns.applyDelta(keepCommitted: keep, appended: corrected, generation: id,
+                             pending: convertedPending.map(aliases.applying))
             let clampedKeep = max(0, min(keep, convertedCommittedLines.count))
             let committedChanged = clampedKeep < convertedCommittedLines.count || !convertedAppended.isEmpty
             if committedChanged {
@@ -799,14 +951,16 @@ final class MeetingCaptions: ObservableObject {
             displayedPartial = LiveCaptionPresentation.display(partialText)
             if let rows = event.committedRows {
                 hasStructuredRows = true
-                turns.replace(rows, generation: id, pending: event.pendingRows ?? [])
+                let corrected = rows.map(aliases.applying)
+                if corrected != rows { hasAliasChanges = true }
+                turns.replace(corrected, generation: id, pending: (event.pendingRows ?? []).map(aliases.applying))
             }
             if reviewSessionEnabled {
                 revision.reconcileLocally(confirmedForReview, protectedRows: turns.protectedRows, rowIDs: reviewRowIDs)
             }
         }
         if recorder != nil {
-            status = confirmedText.isEmpty && partialText.isEmpty ? "Listening · Waiting for speech" : "Transcribing · \(activeLanguage.displayName)"
+            status = confirmedText.isEmpty && partialText.isEmpty ? "Listening · Waiting for speech" : "Transcribing · \(languageTitle)"
         }
     }
 
@@ -867,6 +1021,8 @@ final class MeetingCaptions: ObservableObject {
     }
 
     func shutdown() {
+        skipRepair = true
+        backfill?.cancel()
         transport = .inactive
         sessionID = UUID()
         checkpoint?.cancel()
@@ -887,13 +1043,15 @@ final class MeetingCaptions: ObservableObject {
 
     private func fail(_ message: String, reason: String) {
         Self.log.error("Caption interruption: \(reason, privacy: .public)")
+        clock.interrupted()
         let hadWorker = process != nil
         stopWorker()
         missedSpeech = true
         status = message
         resumeDrain()
         guard let recorder, !recorder.isStopping, !finishingCaptions else { return }
-        recorder.subtitleAudio = nil
+        // Keep counting the recorded frames for post-meeting repair. No PCM
+        // is sent to a failed worker or retained in an unbounded queue.
         transport = .failed
         // Do not loop on a broken runtime or repeatedly crash the model.
         let now = ProcessInfo.processInfo.systemUptime
@@ -976,6 +1134,10 @@ private struct CaptionReviewProgress: View {
 struct CaptionTransportControls: View {
     let state: CaptionTransport
     let inputWarning: CaptionInputWarning?
+    let bookmark: () -> Void
+    let bookmarkCount: Int
+    let autoLanguage: () -> Void
+    let mixedLanguage: Bool
     let pause: () -> Void
     let resume: () -> Void
     let retry: () -> Void
@@ -984,6 +1146,10 @@ struct CaptionTransportControls: View {
 
     @MainActor init(_ captions: MeetingCaptions) {
         state = captions.transport
+        bookmark = { [weak captions] in captions?.addBookmark() }
+        bookmarkCount = captions.bookmarkCount
+        mixedLanguage = captions.mixedLanguage
+        autoLanguage = { [weak captions] in captions?.enableMixedLanguage() }
         inputWarning = captions.inputWarning
         pause = { [weak captions] in captions?.pauseCaptions() }
         resume = { [weak captions] in captions?.resumeCaptions() }
@@ -1002,6 +1168,13 @@ struct CaptionTransportControls: View {
                     .captionActionIdentifier("caption.notice")
             }
             Spacer(minLength: 0)
+            if state != .inactive {
+                Button(action: bookmark) {
+                    Label("書籤 \(bookmarkCount)", systemImage: "bookmark.fill")
+                }
+                .help("標記目前錄音位置")
+                .captionActionIdentifier("caption.bookmark")
+            }
             switch state {
             case .running:
                 Button("暫停字幕", systemImage: "pause.fill", action: pause)
@@ -1058,12 +1231,10 @@ struct MeetingCaptionControls: View {
                 .disabled(busy)
             }
             if !recorder.isStopping && !captions.finishingCaptions {
-                Picker("Spoken language", selection: Binding(
-                    get: { captions.isEnabled(on: recorder) ? captions.activeLanguage : captions.selectedLanguage },
-                    set: { captions.changeLanguage($0) }
-                )) {
+                Picker("Spoken language", selection: $captions.liveLanguageCode) {
+                    Text("Auto · 粵 / 普 / EN").tag("auto")
                     ForEach(MeetingLanguage.allCases, id: \.self) { language in
-                        Text(language.displayName).tag(language)
+                        Text(language.displayName).tag(language.rawValue)
                     }
                 }
                 .frame(maxWidth: 400, alignment: .leading)
@@ -1181,7 +1352,7 @@ private struct MeetingCaptionWindow: View {
         let copy = turns.rows.isEmpty ? captions.text : [confirmed, partial].filter { !$0.isEmpty }.joined(separator: "\n")
         let controls = captions.transport == .inactive ? nil : CaptionTransportControls(captions)
         func expanded() -> CaptionWindowPresentation {
-            CaptionWindowPresentation(modelTitle: "\(captions.activeEngine.title) · \(captions.activeLanguage.displayName)", status: captions.status,
+            CaptionWindowPresentation(modelTitle: "\(captions.activeEngine.title) · \(captions.languageTitle)\(captions.speakerTracking ? " · 講者分組" : "")", status: captions.status,
                                   rows: turns.rows, confirmed: confirmed, provisional: partial,
                                   effectiveText: copy,
                                   reviewed: captions.reviewSessionEnabled ? turns.displayReview(revision.reviewedText) : nil,

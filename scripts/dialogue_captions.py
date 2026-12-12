@@ -153,7 +153,16 @@ def publisher(send, named_speakers=False, incremental=False):
 
 def local_stream(source, decode, send, preview_blocks=9, identify=None, incremental=False, report_progress=False):
     publish = publisher(send, identify is not None, incremental=incremental)
-    channels = [Segment(decode, lambda c=c, **event: publish(c, **event), preview_blocks,
+    end_frame = 0
+
+    def report(channel, **event):
+        publish(channel, **event)
+        # Only acknowledge finalized audio. A progress tick may include a
+        # partially recognized turn still held by the worker when it exits.
+        if report_progress and "commit" in event:
+            send(committedChannel=channel, committedThrough=end_frame)
+
+    channels = [Segment(decode, lambda c=c, **event: report(c, **event), preview_blocks,
                         identify=identify if c == 1 else None)
                 for c in range(2)]
     # Thirty seconds / 1.92 MB of stereo PCM. Only the main thread performs
@@ -194,6 +203,7 @@ def local_stream(source, decode, send, preview_blocks=9, identify=None, incremen
             # Intermediate previews are expendable when over two seconds behind.
             # Continue processing every PCM frame and every final recognition.
             preview = pending.qsize() < 20
+            end_frame = position + len(mic) // 2
             channels[0].feed(mic, position, preview=preview)
             channels[1].feed(system, position, preview=preview)
             position += len(mic) // 2

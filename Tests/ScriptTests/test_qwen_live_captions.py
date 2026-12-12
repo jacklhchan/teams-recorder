@@ -60,6 +60,13 @@ class ForcedLanguageTests(unittest.TestCase):
                 self.assertEqual(updates, [chunks[0], "".join(chunks)])
                 self.assertEqual(final, "".join(chunks))
 
+    def test_auto_allows_model_to_choose_language_per_utterance(self):
+        payload, updates, final = self.decode(["language ", "English<asr_text>", "check BGP 路由"], "auto")
+        self.assertEqual([m["role"] for m in payload["messages"]], ["user"])
+        self.assertTrue(payload["add_generation_prompt"])
+        self.assertEqual(updates, ["check BGP 路由"])
+        self.assertEqual(final, updates[-1])
+
     def test_optional_echoed_prefill_is_hidden_even_when_split_across_tokens(self):
         _, updates, final = self.decode(["lang", "uage English<asr", "_text>", "First", " item"], "en")
         self.assertEqual(updates, ["First", "First item"])

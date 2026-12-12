@@ -10,6 +10,15 @@ spec.loader.exec_module(dialogue)
 
 
 class DialogueTests(unittest.TestCase):
+    def test_gap_recovery_checkpoint_follows_each_final_and_uses_pcm_frame_count(self):
+        from io import BytesIO
+        events = []
+        data = array("h", [0, 600] * 1600 + [0, 0] * 8000).tobytes()
+        dialogue.local_stream(BytesIO(data), lambda *_: "Hello",
+                              lambda **event: events.append(event), incremental=True, report_progress=True)
+        self.assertEqual(events[-1], {"committedChannel": 1, "committedThrough": 9600})
+        self.assertEqual(events[-2]["appendedCommitted"][0]["text"], "Hello")
+
     def test_progress_during_silence_confirms_consumption_without_generating_words(self):
         from io import BytesIO
         events = []

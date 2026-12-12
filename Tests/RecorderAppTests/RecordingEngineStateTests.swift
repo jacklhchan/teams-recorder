@@ -177,6 +177,67 @@ final class RecordingEngineStateTests: XCTestCase {
     }
     #endif
 
+    func testInterruptedWorkerRepairsOnlyMissingSpeechBeforePublicationAndKeepsUserEdits() async throws {
+        let root = temporaryFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let runtime = try createCaptionRuntime(in: root)
+        let worker = runtime.appendingPathComponent("python/bin/python3.12")
+        try """
+        #!/bin/sh
+        echo '{"ready":true}'
+        if [ ! -e '\(root.path)/started' ]; then
+          touch '\(root.path)/started'
+          echo '{"delta":true,"keepCommitted":0,"appendedCommitted":[{"id":"0:1","speaker":"對方","text":"forty gate"}]}'
+          cat >/dev/null
+          echo '{"committedChannel":1,"committedThrough":16000}'
+          echo '{"delta":true,"keepCommitted":1,"appendedCommitted":[],"pendingRows":[{"id":"20000:1","speaker":"對方","text":"Back"}]}'
+          exit 1
+        fi
+        cat >'\(root.path)/replayed'
+        echo '{"delta":true,"keepCommitted":0,"appendedCommitted":[{"id":"20000:1","speaker":"對方","text":"Backfilled"}]}'
+        echo '{"finished":true}'
+        """.write(to: worker, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: worker.path)
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: UUID().uuidString))
+        defaults.set(true, forKey: "learnLiveCaptionCorrections")
+        let captions = MeetingCaptions(runtimeRoot: runtime, helperScript: worker, preferences: defaults)
+        defer { captions.shutdown() }
+        let source = FakeCaptureSource()
+        let engine = RecordingEngine(captureSource: source, writerFactory: { _ in FakeWriter() })
+        engine.protectTeamsAudio = true
+        let app = CaptureApplication(processID: 42, bundleIdentifier: "com.microsoft.teams2", name: "Teams")
+        let folder = try await engine.start(selection: .application(app), microphoneUID: "A", baseFolder: root)
+        captions.requested = true
+        captions.beginIfRequested(on: engine)
+        for _ in 0..<300 where captions.turns.rows.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+        try captions.saveLiveWording(id: XCTUnwrap(captions.turns.rows.first).id, text: "FortiGate")
+        let samples = [Float](repeating: 0.2, count: 96_000)
+        let silence = [Float](repeating: 0, count: samples.count)
+        // Exercise the real protected writer and its close-before-repair boundary.
+        source.emit(try block(.system, frame: 0, samples: samples))
+        source.emit(try block(.microphone, frame: 0, samples: silence))
+        await settle()
+        captions.addBookmark()
+        _ = await engine.stop()
+        let raw = try String(contentsOf: folder.appendingPathComponent(TranscriptDocumentStore.liveDraftName), encoding: .utf8)
+        XCTAssertTrue(raw.contains("forty gate"))
+        XCTAssertTrue(raw.contains("Back"))
+        let result = try String(contentsOf: folder.appendingPathComponent(TranscriptDocumentStore.editableFileName), encoding: .utf8)
+        XCTAssertEqual(result, "對方：FortiGate\n對方：Backfilled\n")
+        XCTAssertEqual(TeamsPostMeetingTranscriptSource.resolve(in: folder), .completedLive)
+        XCTAssertEqual(defaults.string(forKey: "liveCaptionAliases"), "forty gate = FortiGate")
+        let replay = try Data(contentsOf: root.appendingPathComponent("replayed"))
+        XCTAssertEqual(replay.count, 32_000 * 4)
+        XCTAssertTrue(replay.prefix(16_000 * 4).allSatisfy { $0 == 0 })
+        XCTAssertTrue(replay.suffix(16_000 * 4).contains { $0 != 0 })
+        let timeline = try JSONSerialization.jsonObject(with: Data(contentsOf: folder.appendingPathComponent("caption-timeline.json"))) as? [String:Any]
+        let bookmarks = try XCTUnwrap(timeline?["bookmarks"] as? [[String:Any]])
+        XCTAssertEqual(bookmarks.first?["seconds"] as? Double, 2)
+        let cues = try XCTUnwrap(timeline?["cues"] as? [[String:Any]])
+        XCTAssertEqual(cues.compactMap { $0["seconds"] as? Double }, [0, 1.25])
+        XCTAssertEqual(cues.compactMap { $0["text"] as? String }, ["FortiGate", "Backfilled"])
+    }
+
     func testStopDuringCaptionRecoveryCancelsRestartAndFinalizesPartialDraft() async throws {
         let root = temporaryFolder()
         defer { try? FileManager.default.removeItem(at: root) }

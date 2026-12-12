@@ -956,17 +956,23 @@ private struct LiveTranscriptLanguageSetting: View {
     @ObservedObject var captions: MeetingCaptions
 
     var body: some View {
-        Picker("Live Transcript spoken language", selection: Binding(
-            get: { captions.selectedLanguage },
-            set: { captions.changeLanguage($0) }
-        )) {
+        Picker("Live Transcript spoken language", selection: $captions.liveLanguageCode) {
+            Text("Auto · 粵 / 普 / EN").tag("auto")
             ForEach(MeetingLanguage.allCases, id: \.self) { language in
-                Text(language.displayName).tag(language)
+                Text(language.displayName).tag(language.rawValue)
             }
         }
         .fixedSize()
         .accessibilityIdentifier("live-transcript-language")
         .background(RecorderSettingsAccessibilityMarker(identifier: "live-transcript-language"))
+        if captions.mixedLanguage {
+            Text("Auto detects speech per utterance on this Mac. Provider fallback uses \(captions.selectedLanguage.displayName).")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+        Toggle("Group remote speakers locally when the speaker model is available", isOn: $captions.groupSpeakers)
+        Text("Applies on next start. Short or overlapping speech can remain unassigned.")
+            .font(.caption).foregroundStyle(.secondary)
+        CaptionAliasSettings(captions: captions)
     }
 }
 

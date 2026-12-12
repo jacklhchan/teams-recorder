@@ -6,6 +6,7 @@ enum TimestampedAudioMixerError: Error, Equatable {
 
 struct TimestampedAudioMixer {
     var captionStartFrame: Int64?
+    var splitAudio: ((MixedAudioBlock) -> Void)?
     var subtitleAudio: ((CaptionAudioBlock) -> Void)?
     var isMicrophoneMuted = false
     // Covers both channels of the system contribution actually emitted, before
@@ -224,7 +225,7 @@ struct TimestampedAudioMixer {
         right.reserveCapacity(frameCount)
         var micCaption = [Float]()
         var systemCaption = [Float]()
-        if subtitleAudio != nil {
+        if subtitleAudio != nil || splitAudio != nil {
             micCaption.reserveCapacity(frameCount)
             systemCaption.reserveCapacity(frameCount)
         }
@@ -237,7 +238,7 @@ struct TimestampedAudioMixer {
                 emittedSystemSignal = true
             }
             let microphone = isMicrophoneMuted ? .silence : microphoneSamples.sample(at: frame, cursor: &micIndex)
-            if subtitleAudio != nil && frame >= (captionStartFrame ?? startFrame) {
+            if splitAudio != nil || (subtitleAudio != nil && frame >= (captionStartFrame ?? startFrame)) {
                 micCaption.append((microphone.left + microphone.right) * 0.5)
                 systemCaption.append((system.left + system.right) * 0.5)
             }
@@ -245,6 +246,14 @@ struct TimestampedAudioMixer {
             right.append(mix(system.right, microphone.right))
         }
 
+        if let splitAudio {
+            splitAudio(.init(startFrame: startFrame, left: systemCaption, right: micCaption))
+            if let captionStartFrame, captionStartFrame > startFrame, subtitleAudio != nil {
+                let offset = Int(min(Int64(micCaption.count), captionStartFrame - startFrame))
+                micCaption.removeFirst(offset)
+                systemCaption.removeFirst(offset)
+            }
+        }
         if !micCaption.isEmpty { subtitleAudio?(CaptionAudioBlock(microphone: micCaption, system: systemCaption)) }
         return MixedAudioBlock(startFrame: startFrame, left: left, right: right)
     }

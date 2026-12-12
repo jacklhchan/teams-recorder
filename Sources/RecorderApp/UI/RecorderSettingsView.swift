@@ -211,6 +211,10 @@ struct RecorderSettingsView: View {
                 }
             }
 
+            SettingsGroup("Audio protection") {
+                RecordingProtectionSettings(recorder: model.recorder)
+            }
+
             SettingsGroup("Silence reminder") {
                 VStack(alignment: .leading, spacing: 10) {
                     Toggle("Remind me when both audio sources are silent", isOn: $model.silenceReminderEnabled)

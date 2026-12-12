@@ -510,6 +510,7 @@ final class AppModel: ObservableObject {
         let autoCoordinator = teamsAutoMeetingCoordinator
             ?? TeamsAutoMeetingCoordinator()
         self.recorder = activeRecorder
+        activeRecorder.protectTeamsAudio = defaults.object(forKey: "teamsAudioProtection") as? Bool ?? true
         recordingSessionCoordinator = RecordingSessionCoordinator()
         self.teamsAutoMeetingCoordinator = autoCoordinator
         self.inputDevices = inputDevices
@@ -1922,9 +1923,12 @@ final class AppModel: ObservableObject {
                 clippingEvents: recorder.clippingEventCount
             )
         )
-        if let issue = recorder.checkTeamsAudio(at: recorder.silenceClock()) {
+        let instant = recorder.silenceClock()
+        let teamsWarning = recorder.checkTeamsAudio(at: instant)
+        if let issue = recorder.checkProtection(at: instant, teamsWarning: teamsWarning) {
             warnings.insert(issue, at: 0)
         }
+        if let teamsWarning { warnings.insert(teamsWarning, at: 0) }
         liveRecordingWarnings = warnings
     }
 

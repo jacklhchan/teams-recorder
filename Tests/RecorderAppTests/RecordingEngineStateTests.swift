@@ -7,6 +7,46 @@ import XCTest
 
 @MainActor
 final class RecordingEngineStateTests: XCTestCase {
+    func testProtectedTeamsRecordingPersistsTimedChannelsAndHonorsMuteWithoutCaptions() async throws {
+        let (engine, _, source) = coordinatorEngine()
+        engine.protectTeamsAudio = true
+        let app = CaptureApplication(processID: 42, bundleIdentifier: "com.microsoft.teams2", name: "Teams")
+        let root = temporaryFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let folder = try await engine.start(selection: .application(app), microphoneUID: "A", baseFolder: root)
+        for i in 0..<2 {
+            engine.applyInputMuteToAudioPaths(i == 1)
+            let signal = (0..<4800).map { Float(sin(Double($0) * .pi / 48)) * 0.45 }
+            source.emit(try block(.system, frame: Int64(i * 4800), samples: signal))
+            source.emit(try block(.microphone, frame: Int64(i * 4800), samples: signal))
+        }
+        _ = await engine.stop()
+        let file = try AVAudioFile(forReading: folder.appendingPathComponent("speech-tracks.caf"))
+        let pcm = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 9600))
+        try file.read(into: pcm)
+        XCTAssertEqual(pcm.frameLength, 9600)
+        guard pcm.frameLength == 9600 else { return }
+        let channels = try XCTUnwrap(pcm.floatChannelData)
+        func peak(_ channel: Int, _ start: Int) -> Float {
+            (start..<(start+3000)).map { abs(channels[channel][$0]) }.max() ?? 0
+        }
+        XCTAssertGreaterThan(peak(1, 500), 0.2)
+        XCTAssertGreaterThan(peak(0, 5500), 0.2)
+        XCTAssertLessThan(peak(1, 5500), 0.01)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: folder.appendingPathComponent("audio-health.json").path))
+        let remix = folder.appendingPathComponent("remix.m4a")
+        try TrackRemix.export(folder: folder, to: remix, teams: 0, microphone: 1)
+        XCTAssertThrowsError(try TrackRemix.export(folder: folder, to: remix, teams: 1, microphone: 1))
+        let output = try AVAudioFile(forReading: remix)
+        let audio = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: output.processingFormat, frameCapacity: 9600))
+        try output.read(into: audio)
+        XCTAssertGreaterThan(audio.frameLength, 8500)
+        guard audio.frameLength > 8500 else { return }
+        let mono = try XCTUnwrap(audio.floatChannelData)[0]
+        XCTAssertGreaterThan((500..<3500).map { abs(mono[$0]) }.max() ?? 0, 0.2)
+        XCTAssertLessThan((5500..<8500).map { abs(mono[$0]) }.max() ?? 1, 0.01)
+    }
+
     func testOpeningAudioRequiresUncancelledAutomaticAdmission() async throws {
         for (admitted, cancelled) in [(true, false), (false, false), (true, true)] {
             let (engine, media, source) = coordinatorEngine()

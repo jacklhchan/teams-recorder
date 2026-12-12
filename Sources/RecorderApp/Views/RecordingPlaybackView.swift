@@ -13,6 +13,7 @@ struct RecordingPlaybackView: View {
     let setVolume: (Float) -> Void
     let setRate: (Float) -> Void
 
+    @State private var showsHealth = false
     @State private var volume = 1.0
     @State private var selectedRate: Float = 1
 
@@ -258,6 +259,21 @@ struct RecordingPlaybackView: View {
                     systemImage: "exclamationmark.triangle.fill",
                     identifier: "recorder.playback.recoveryChip"
                 )
+            }
+            if FileManager.default.fileExists(atPath: session.folderURL.appendingPathComponent("audio-health.json").path) {
+                Button("Capture health", systemImage: "waveform.path.ecg") { showsHealth = true }
+                    .controlSize(.small)
+                    .popover(isPresented: $showsHealth) {
+                        ScrollView {
+                            VStack(spacing: 14) {
+                                RecordingProtectionTimeline(folder: session.folderURL)
+                                if FileManager.default.fileExists(atPath: session.folderURL.appendingPathComponent("speech-tracks.caf").path) {
+                                    TrackRemixControls(folder: session.folderURL)
+                                }
+                            }.padding(16)
+                        }
+                        .frame(width: 360, height: 340)
+                    }
             }
             Spacer(minLength: 0)
         }

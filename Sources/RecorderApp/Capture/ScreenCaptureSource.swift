@@ -1595,13 +1595,22 @@ final class ScreenCaptureSource: NSObject {
         }
     }
 
-    private static func mainDisplay(in content: SCShareableContent) -> SCDisplay? {
+    func pinnedTeamsProcess(for app: CaptureApplication) -> NSRunningApplication? {
+        stateLock.withLock {
+            guard let session = activeSession, lifecycle.isActive(session.token),
+                  session.selectedApplication == app, session.selectedApplicationState?.isDisconnected == false
+            else { return nil }
+            return session.teamsProcess
+        }
+    }
+
+    static func mainDisplay(in content: SCShareableContent) -> SCDisplay? {
         content.displays.first {
             $0.displayID == CGMainDisplayID()
         } ?? content.displays.first
     }
 
-    private static func makeFilter(
+    static func makeFilter(
         selection: ResolvedCaptureSelection,
         content: SCShareableContent,
         display: SCDisplay

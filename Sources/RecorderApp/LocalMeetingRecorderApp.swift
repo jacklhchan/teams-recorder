@@ -106,7 +106,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     nonisolated func userNotificationCenter(
         _ center: UNUserNotificationCenter, willPresent notification: UNNotification
     ) async -> UNNotificationPresentationOptions {
-        notification.request.content.categoryIdentifier == PostMeetingNotifications.category ? [.banner, .list] : []
+        [PostMeetingNotifications.category, RecordingAlerts.category].contains(notification.request.content.categoryIdentifier) ? [.banner, .list] : []
     }
 
     nonisolated func userNotificationCenter(

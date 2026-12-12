@@ -166,6 +166,9 @@ final class RecordingEngine: ObservableObject {
     }
     private var currentRecordingURL: URL?
     private var currentHealth = RecordingHealthReport()
+    var protectTeamsAudio = false
+    private var protection: RecordingProtection?
+    @Published private(set) var audioHistory: [CaptureHealthEntry] = []
     private var teamsSignalReferenceTime: TimeInterval = 0
     private var heardTeamsAudio = false
     private var reportedTeamsGap = false
@@ -464,7 +467,7 @@ final class RecordingEngine: ObservableObject {
             discardTeamsOpeningAudio()
             return
         }
-        microphoneAudioPaths.armOpeningAudio(includeCaptions: includeCaptions)
+        microphoneAudioPaths.armOpeningAudio(includeCaptions: includeCaptions || (protectTeamsAudio && monitorsTeamsMix))
     }
 
     func takeOpeningCaptionAudio() -> CaptionAudioBlock? { microphoneAudioPaths.takeOpeningCaptionAudio() }
@@ -530,6 +533,9 @@ final class RecordingEngine: ObservableObject {
             self.activeSelection = selection
             self.isSystemCaptureConnected = true
             self.resetTeamsAudioWatch()
+            if let source = self.captureSource as? ScreenCaptureSource {
+                self.protection?.connect(source, application: targetApplication)
+            }
             self.microphoneAudioPaths.setConnected(.system, true)
             self.captureStatus = nil
             self.publishConnectionSnapshot()
@@ -657,11 +663,28 @@ final class RecordingEngine: ObservableObject {
         }
 
         recordingEpoch = epoch
+        audioHistory = []
+        if protectTeamsAudio, monitorsTeamsMix, folderPrefix != "test" {
+            protection = RecordingProtection(session: admittedSession, now: silenceClock()) {
+                [weak self, callbackGate, microphoneAudioPaths] block in
+                guard let ticket = callbackGate.begin(sessionID: sourceSessionID) else { return }
+                microphoneAudioPaths.process(block, ticket: ticket, spare: true) { [weak self] update in
+                    DispatchQueue.main.async { [weak self] in
+                        defer { callbackGate.finish(ticket) }
+                        self?.receive(update, source: .system, ticket: ticket)
+                    }
+                }
+            }
+        }
         openingAudioDuration = microphoneAudioPaths.beginRecording(
-            epoch, coordinator: mediaCoordinator, includeOpening: includeOpeningAudio(),
+            epoch, coordinator: mediaCoordinator, protection: protection?.files, includeOpening: includeOpeningAudio(),
             systemConnected: isSystemCaptureConnected, microphoneConnected: isMicrophoneCaptureConnected
         ) { callbackGate.setRecordingEpoch(epoch, for: sourceSessionID) }
         let recordingStart = Date().addingTimeInterval(-openingAudioDuration)
+        protection?.opening = openingAudioDuration
+        if let source = captureSource as? ScreenCaptureSource, case let .application(app) = activeSelection {
+            protection?.connect(source, application: app)
+        }
         resetTeamsAudioWatch()
         currentHealth = RecordingHealthReport(startedAt: recordingStart)
         clippingEventCount = 0
@@ -686,6 +709,7 @@ final class RecordingEngine: ObservableObject {
             return nil
         }
         isStopping = true
+        protection?.stopStream()
         resetTeamsAudioWatch()
         microphoneSwitchGeneration &+= 1
         screenToggleGeneration &+= 1
@@ -721,6 +745,10 @@ final class RecordingEngine: ObservableObject {
         } catch {
             currentHealth.streamFailures += 1
             captureStatus = .error("Recording file could not be finalized")
+        }
+        if let protection {
+            audioHistory = await protection.finish(at: silenceClock())
+            self.protection = nil
         }
         coordinator?.setVideoEventHandler(nil)
         mediaCoordinator = nil
@@ -1047,6 +1075,11 @@ final class RecordingEngine: ObservableObject {
         }
     }
 
+    func checkProtection(at now: TimeInterval, teamsWarning: RecordingLiveHealthWarning?) -> RecordingLiveHealthWarning? {
+        guard isRecording, !isStopping else { return nil }
+        return protection?.tick(at: now, teamsWarning: teamsWarning)
+    }
+
     private func resetTeamsAudioWatch() {
         teamsRefresh?.cancel()
         teamsRefresh = nil
@@ -1273,6 +1306,7 @@ final class RecordingEngine: ObservableObject {
     private func disconnectSystemCapture(publishSnapshot: Bool = true) {
         guard isSystemCaptureConnected else { return }
         isSystemCaptureConnected = false
+        protection?.disconnect()
         resetTeamsAudioWatch()
         latestSystemLevel = LevelSnapshot()
         microphoneAudioPaths.setConnected(.system, false)
@@ -1513,6 +1547,8 @@ private final class MicrophoneAudioPaths: @unchecked Sendable {
     private var recordingEpoch: UInt64?
     private weak var coordinator: RecordingMediaCoordinating?
     private var isMuted = false
+    private var protection: ProtectionFiles?
+    private var route = TeamsAudioRoute()
     private var latestInputEnd: Int64?
     private var previousOutputEnd: Int64?
     private var boundaryDiscontinuities = 0
@@ -1603,7 +1639,7 @@ private final class MicrophoneAudioPaths: @unchecked Sendable {
         lock.withLock { if openingBuffer != nil { resetMixer() } }
     }
 
-    func beginRecording(_ epoch: UInt64, coordinator: RecordingMediaCoordinating?, includeOpening: Bool,
+    func beginRecording(_ epoch: UInt64, coordinator: RecordingMediaCoordinating?, protection: ProtectionFiles?, includeOpening: Bool,
                         systemConnected: Bool, microphoneConnected: Bool,
                         activateCallbacks: () -> Void) -> TimeInterval {
         lock.withLock {
@@ -1624,6 +1660,16 @@ private final class MicrophoneAudioPaths: @unchecked Sendable {
             }
             resetMixer()
             self.coordinator = coordinator
+            self.protection = protection
+            route = TeamsAudioRoute()
+            if let protection {
+                if let prefix {
+                    protection.submit(.init(startFrame: prefix.startFrame,
+                        left: captionPrefix?.system ?? Array(repeating: 0, count: prefix.left.count),
+                        right: captionPrefix?.microphone ?? Array(repeating: 0, count: prefix.right.count)), to: .split)
+                }
+                mixer.splitAudio = { [weak protection] in protection?.submit($0, to: .split) }
+            }
             recordingEpoch = epoch
             continuedTicketsSince = cutoff
             admittedCaptionAudio = captionPrefix
@@ -1642,6 +1688,7 @@ private final class MicrophoneAudioPaths: @unchecked Sendable {
     func resetRecording() { lock.withLock { resetMixer() } }
 
     private func resetMixer() {
+        protection = nil
         openingBuffer = nil
         openingCaptionBuffer = nil
         admittedCaptionAudio = nil
@@ -1678,7 +1725,9 @@ private final class MicrophoneAudioPaths: @unchecked Sendable {
             if !connected, openingBuffer != nil { resetMixer() }
             if silenceEvidence != nil { silenceEvidence = RecordingSilenceEvidence() }
             switch source {
-            case .system: mixer.setSystemSourceConnected(connected)
+            case .system:
+                route = TeamsAudioRoute()
+                mixer.setSystemSourceConnected(connected)
             case .microphone: mixer.setMicrophoneSourceConnected(connected)
             }
         }
@@ -1686,13 +1735,27 @@ private final class MicrophoneAudioPaths: @unchecked Sendable {
 
     // Capture sources already deliver on audio queues. Serialize their callbacks
     // with mute, start and stop boundaries, including writing in timeline order.
-    func process(_ block: AudioFrameBlock, ticket: RecordingCallbackTicket, report: (AudioCaptureUpdate) -> Void) {
+    func process(_ block: AudioFrameBlock, ticket: RecordingCallbackTicket, spare: Bool = false, report: (AudioCaptureUpdate) -> Void) {
         lock.withLock {
             // Monitoring callbacks already waiting on this lock transfer exactly once at admission.
             let transferred = ticket.recordingEpoch == nil && publisherSession == ticket.sourceSessionID
                 && continuedTicketsSince.map { ticket.uptime >= $0 } == true
             let recording = recordingEpoch != nil && (recordingEpoch == ticket.recordingEpoch || transferred)
             guard publisherSession == ticket.sourceSessionID || recording else { report(.init()); return }
+            if spare && (!recording || protection == nil || !mixer.isSystemSourceConnected) {
+                report(.init())
+                return
+            }
+            if recording, let protection, block.source == .system {
+                if spare {
+                    protection.submit(.init(startFrame: block.startFrame, left: block.left, right: block.right), to: .spare)
+                }
+                let now = silenceClock()
+                let signal = block.left.contains { $0 != 0 } || block.right.contains { $0 != 0 }
+                let use = route.accept(spare: spare, signal: signal, at: now)
+                protection.observe(spare: spare, usingSpare: route.usingSpare, at: now)
+                if !use { report(.init()); return }
+            }
             let snapshot = Self.levelSnapshot(for: block)
             if publisherSession == ticket.sourceSessionID, block.source == .microphone {
                 publisher.publishMicrophone(left: block.left, right: block.right)
@@ -1742,6 +1805,8 @@ private final class MicrophoneAudioPaths: @unchecked Sendable {
             }
             admittedCaptionAudio = nil
             recordingEpoch = nil
+            protection = nil
+            mixer.splitAudio = nil
             coordinator = nil
             return update
         }

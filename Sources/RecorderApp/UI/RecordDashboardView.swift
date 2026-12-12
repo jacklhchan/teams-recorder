@@ -70,7 +70,7 @@ struct RecordDashboardView: View {
                 .environment(\.colorScheme, .dark)
                 if model.recorder.isRecording, !model.isFinalizingRecording,
                    let warning = model.liveRecordingWarnings.first,
-                   warning.code == .systemAudioDisconnected || warning.code == .systemAudioSilent {
+                   warning.code == .systemAudioDisconnected || warning.code == .systemAudioSilent || warning.code == .recordingProtection {
                     HStack {
                         Label(warning.message, systemImage: "speaker.slash.fill")
                             .foregroundStyle(.orange)

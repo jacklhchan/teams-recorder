@@ -13,6 +13,9 @@ struct RecordingHealthView: View {
                 Text("Recording Health")
                     .font(.largeTitle.weight(.semibold))
 
+                if !model.recorder.audioHistory.isEmpty {
+                    GroupBox { RecordingProtectionTimeline(entries: model.recorder.audioHistory).padding(10) }
+                }
                 GroupBox {
                     VStack(alignment: .leading, spacing: 14) {
                         switch presentation.status {

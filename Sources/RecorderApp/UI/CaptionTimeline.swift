@@ -91,25 +91,36 @@ struct CaptionTimeline: Encodable {
     /// IMA4 can shift the apparent voice onset a few samples. Replace only
     /// provisional rows from this channel, preserving human decisions and names.
     mutating func merge(_ recovered: [Cue], rows: [CaptionUtterance],
-                        partials: Set<String>, protected: Set<Int>) {
-        guard rows.count == cues.count else { return }
+                        partials: Set<String>, protected: Set<Int>, gaps: [CaptionSessionClock.Gap]) -> Bool {
+        guard rows.count == cues.count else { return false }
         let candidates = rows.indices.filter { partials.contains(rows[$0].id) }
         var replacements = Set<Int>()
+        var coveredGaps = Set<Int>()
+        var unresolved = partials
         for cue in recovered {
-            let suffix = cue.speaker == "我" ? ":0" : ":1"
+            let local = cue.speaker == "我"
+            let suffix = local ? ":0" : ":1"
+            guard !cue.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  let gapIndex = gaps.firstIndex(where: { gap in
+                      let start = local ? gap.mic : gap.remote
+                      return cue.seconds >= Double(start) / 48_000 && cue.seconds < Double(gap.end) / 48_000
+                  }) else { continue }
             if let index = candidates.first(where: {
                 !replacements.contains($0) && rows[$0].id.hasSuffix(suffix) &&
                     abs(cues[$0].seconds - cue.seconds) < 0.15
             }) {
                 replacements.insert(index)
-                if !protected.contains(index), cues[index].text == rows[index].text {
-                    cues[index] = Cue(seconds: cue.seconds, speaker: rows[index].speaker, text: cue.text)
-                }
+                // A match is not a repair if the user or reviewer changed the row.
+                guard !protected.contains(index), cues[index].text == rows[index].text else { continue }
+                cues[index] = Cue(seconds: cue.seconds, speaker: rows[index].speaker, text: cue.text)
+                unresolved.remove(rows[index].id)
             } else {
                 cues.append(cue)
             }
+            coveredGaps.insert(gapIndex)
         }
         cues.sort { $0.seconds < $1.seconds }
+        return !gaps.isEmpty && coveredGaps.count == gaps.count && unresolved.isEmpty
     }
 
     func save(in session: RecordingPendingSession) throws {

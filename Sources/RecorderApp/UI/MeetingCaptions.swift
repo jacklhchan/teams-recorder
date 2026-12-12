@@ -617,15 +617,16 @@ final class MeetingCaptions: ObservableObject {
            timeline.cues.count == rows.count, hasStructuredRows || text.isEmpty,
            accepted == nil || accepted == timeline.cues.map(\.line).joined(separator: "\n"),
            let recovered = await recoverMissingAudio(), !recovered.isEmpty {
-            timeline.merge(recovered, rows: rows, partials: interruptedPartials, protected: turns.protectedRows)
-            editableText = withOpeningNote(timeline.cues.map(\.line).joined(separator: "\n")) + "\n"
-            repaired = true
+            repaired = timeline.merge(recovered, rows: rows, partials: interruptedPartials,
+                                      protected: turns.protectedRows, gaps: clock.gaps)
+            let merged = timeline.cues.map(\.line).joined(separator: "\n")
+            editableText = withOpeningNote(merged) + (repaired ? "" : "\n\n[辨識曾中斷，請對照原錄音。]") + "\n"
         }
         if let session = draftSession, !timeline.cues.isEmpty || !timeline.bookmarks.isEmpty {
             do { try timeline.save(in: session) }
             catch { Self.log.error("Unable to save caption timeline") }
         }
-        let saved = await persist(draft + "\n", seedEditableTranscript: repaired || !text.isEmpty, reviewDraft: finalReview.isEmpty ? "" : withOpeningNote(finalReview), editableText: editableText) && editedCopySaved
+        let saved = await persist(draft + "\n", seedEditableTranscript: !timeline.cues.isEmpty || !text.isEmpty, reviewDraft: finalReview.isEmpty ? "" : withOpeningNote(finalReview), editableText: editableText) && editedCopySaved
         if saved, coveredRecordingStart, missedOpeningDuration == 0, repaired || (!interrupted && !text.isEmpty), let session = draftSession {
             try? TeamsPostMeetingTranscriptSource.markCompletedLive(editableText: editableText ?? (draft + "\n"), in: session)
         }

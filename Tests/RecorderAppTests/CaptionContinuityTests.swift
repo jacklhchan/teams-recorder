@@ -56,4 +56,35 @@ final class CaptionContinuityTests: XCTestCase {
         XCTAssertNil(CaptionAliases.learnedRule(original: "a", replacement: "b"))
         XCTAssertNil(CaptionAliases.learnedRule(original: "my phone number is", replacement: "my friend is calling"))
     }
+
+    func testCompletionRequiresAcceptedSpeechInEveryGap() {
+        let gaps = [CaptionSessionClock.Gap(mic: 0, remote: 0, end: 48_000),
+                    CaptionSessionClock.Gap(mic: 96_000, remote: 120_000, end: 144_000)]
+        let first = CaptionTimeline.Cue(seconds: 0.2, speaker: "我", text: "one")
+        let second = CaptionTimeline.Cue(seconds: 2.5, speaker: "對方", text: "two")
+        var partial = CaptionTimeline()
+        XCTAssertFalse(partial.merge([first], rows: [], partials: [], protected: [], gaps: gaps))
+        XCTAssertEqual(partial.cues, [first])
+        var complete = CaptionTimeline()
+        XCTAssertTrue(complete.merge([first, second], rows: [], partials: [], protected: [], gaps: gaps))
+        XCTAssertEqual(complete.cues, [first, second])
+    }
+
+    func testProtectedOrUnresolvedPartialPreventsCompletionEvenWithOtherSpeech() {
+        let gap = CaptionSessionClock.Gap(mic: 0, remote: 0, end: 96_000)
+        let row = CaptionUtterance(id: "generation/1600:1", text: "User edit", speaker: "對方")
+        let existing = CaptionTimeline.Cue(seconds: 0.1, speaker: row.speaker, text: row.text)
+        let same = CaptionTimeline.Cue(seconds: 0.1, speaker: "對方", text: "ASR")
+        let extra = CaptionTimeline.Cue(seconds: 1.2, speaker: "我", text: "more")
+        var protected = CaptionTimeline(cues: [existing])
+        XCTAssertFalse(protected.merge([same, extra], rows: [row], partials: [row.id], protected: [0], gaps: [gap]))
+        XCTAssertEqual(protected.cues, [existing, extra])
+        var missing = CaptionTimeline(cues: [existing])
+        XCTAssertFalse(missing.merge([extra], rows: [row], partials: [row.id], protected: [], gaps: [gap]))
+        var edited = CaptionTimeline(cues: [.init(seconds: 0.1, speaker: row.speaker, text: "Reviewed")])
+        XCTAssertFalse(edited.merge([same, extra], rows: [row], partials: [row.id], protected: [], gaps: [gap]))
+        XCTAssertEqual(edited.cues.first?.text, "Reviewed")
+        var unprotected = CaptionTimeline(cues: [existing])
+        XCTAssertTrue(unprotected.merge([same], rows: [row], partials: [row.id], protected: [], gaps: [gap]))
+    }
 }

@@ -7,6 +7,7 @@ final class AppRuntimeTests: XCTestCase {
     func testRecordingMenuStartsManualPreflightOnceAndShowsDashboard() {
         let fixture = makeFixture()
         let command = RecordingMenuButton(model: fixture.model, selectDashboard: {})
+        XCTAssertEqual(command.actionTitle, "Start Recording")
         var opened = 0
         command.perform { opened += 1 }
         XCTAssertTrue(fixture.model.isRecordingPreflightWorking)
@@ -21,8 +22,10 @@ final class AppRuntimeTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: directory) }
         _ = try await fixture.recorder.start(selection: .allSystemAudio, microphoneUID: nil, baseFolder: directory)
         let command = RecordingMenuButton(model: fixture.model, selectDashboard: {})
+        XCTAssertEqual(command.actionTitle, "Stop Recording")
         command.perform { XCTFail("Stopping should leave the current window in place") }
         XCTAssertTrue(fixture.model.isFinalizingRecording)
+        XCTAssertEqual(command.actionTitle, "Saving Recording…")
         XCTAssertFalse(command.isEnabled)
         command.perform { XCTFail("Finalization should ignore another command") }
         for _ in 0..<200 where fixture.model.isFinalizingRecording {

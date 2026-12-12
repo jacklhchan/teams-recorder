@@ -9,6 +9,8 @@ struct RecordingsLibraryView: View {
     @ObservedObject private var meetingIntelligenceFeature: MeetingIntelligenceFeatureModel
     @State private var artifactCache = RecordingRowArtifactCache()
     @State private var searchText = ""
+    @State private var includeRelated = false
+    @State private var expandedQuery: RecordingLibraryQuery?
     @State private var libraryFilter: RecordingLibraryFilter = .all
     @State private var librarySort: RecordingLibrarySort = .newestFirst
     @State private var route: RecordingsPresentationRoute = .list
@@ -29,7 +31,8 @@ struct RecordingsLibraryView: View {
 
     var body: some View {
         let transcription = transcriptionFeature.presentation
-        let query = RecordingLibraryQuery(text: searchText)
+        let literal = RecordingLibraryQuery(text: searchText)
+        let query = includeRelated && expandedQuery?.text == literal.text ? expandedQuery ?? literal : literal
         let librarySnapshot = libraryFeature.snapshot
         let librarySessions = librarySnapshot.sessions
         // Capture exactly one immutable projection for this body evaluation.
@@ -144,10 +147,25 @@ struct RecordingsLibraryView: View {
         .searchable(
             text: $searchText,
             placement: .toolbar,
-            prompt: "Search recordings"
+            prompt: includeRelated ? "Search related terms" : "Search recordings"
         )
+        .task(id: includeRelated ? literal.text : "") {
+            expandedQuery = nil
+            guard includeRelated, !literal.text.isEmpty else { return }
+            do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+            let resolved = await literal.relatedQuery()
+            guard !Task.isCancelled else { return }
+            expandedQuery = resolved
+        }
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
+                Toggle(isOn: $includeRelated) {
+                    Label("Related terms", systemImage: "sparkle.magnifyingglass")
+                }
+                .toggleStyle(.button)
+                .help("Search related words and bilingual meeting terms on this Mac")
+                .accessibilityIdentifier("recorder.library.related-search")
+
                 Button {
                     model.chooseAudioFileForTranscription()
                 } label: {

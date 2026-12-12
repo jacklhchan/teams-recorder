@@ -134,7 +134,12 @@ final class PlaybackWindowController:
         )
 
         window.contentMinSize = playbackPresentation.minimumContentSize
-        window.setContentSize(playbackPresentation.defaultContentSize)
+        var size = playbackPresentation.defaultContentSize
+        if session.mediaKind != .video, !session.searchDocument.transcriptText.isEmpty {
+            size.height = 540
+            size.width = 840
+        }
+        window.setContentSize(size)
         if !window.isVisible {
             window.center()
         }

@@ -32,10 +32,85 @@ struct LocalMeetingRecorderApp: App {
         .windowStyle(.titleBar)
         .commands {
             CommandMenu("Recording") {
-                RecordingMenuButton(model: appDelegate.runtime.model) {
-                    navigation.select(.record, hasUnsavedChanges: false)
-                }
+                RecorderQuickActions(model: appDelegate.runtime.model, statusMenu: false, navigate: select)
             }
+        }
+
+        MenuBarExtra {
+            RecorderQuickActions(model: appDelegate.runtime.model, statusMenu: true, navigate: select)
+        } label: {
+            RecorderMenuIcon(model: appDelegate.runtime.model)
+        }
+    }
+
+    private func select(_ destination: RecorderDestination) {
+        navigation.select(destination, hasUnsavedChanges: false)
+    }
+}
+
+private struct RecorderMenuIcon: View {
+    let model: AppModel
+    @State private var active = false
+    @State private var warning = false
+
+    var body: some View {
+        Image(systemName: warning && active ? "exclamationmark.triangle.fill" : active ? "record.circle.fill" : "waveform")
+            .accessibilityLabel(warning && active ? "Recorder needs attention" : active ? "Recording" : "Recorder")
+            .onReceive(model.recorder.$isRecording.removeDuplicates()) { active = $0 }
+            .onReceive(model.$liveRecordingWarnings.map { !$0.isEmpty }.removeDuplicates()) { warning = $0 }
+    }
+}
+
+private struct RecorderQuickActions: View {
+    @ObservedObject var model: AppModel
+    let statusMenu: Bool
+    let navigate: (RecorderDestination) -> Void
+    @Environment(\.openWindow) private var openWindow
+
+    private func show(_ destination: RecorderDestination) {
+        NSApp.setActivationPolicy(.regular)
+        navigate(destination)
+        openWindow(id: "main")
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    var body: some View {
+        let command = RecordingMenuButton(model: model, selectDashboard: { show(.record) })
+        let active = model.recorder.isRecording && !model.isFinalizingRecording
+        if statusMenu {
+            Button("Open Recorder") { show(.record) }
+            if active, let warning = model.liveRecordingWarnings.first {
+                Text(warning.message)
+            }
+            Divider()
+            Button(command.actionTitle) { command.perform { show(.record) } }
+                .disabled(!command.isEnabled)
+        } else {
+            RecordingMenuButton(model: model) { navigate(.record) }
+        }
+        Button(model.localMicMuted ? "Unmute Recorder Microphone" : "Mute Recorder Microphone") {
+            guard model.recorder.isRecording, !model.isFinalizingRecording else { return }
+            model.toggleRecorderMicMute(source: "Recording menu")
+        }
+        .disabled(!active)
+        Button(active && !model.captions.isEnabled(on: model.recorder) ? "Set Up Live Transcript…" : "Open Live Transcript") {
+            guard model.recorder.isRecording, !model.isFinalizingRecording else { return }
+            if model.captions.isEnabled(on: model.recorder) { model.captions.showWindow() }
+            else { show(.record) }
+        }
+        .disabled(!active)
+        .keyboardShortcut(statusMenu ? nil : KeyboardShortcut("t", modifiers: [.command, .shift]))
+        if model.showsReconnect {
+            Button("Reconnect Meeting Audio", action: model.reconnectSelectedApplication)
+                .disabled(!model.canReconnect)
+        }
+        Divider()
+        Button("Show Recordings") { show(.recordings) }
+            .keyboardShortcut(statusMenu ? nil : KeyboardShortcut("l", modifiers: [.command, .shift]))
+        if statusMenu {
+            Button("Recording Health") { show(.health) }
+            Divider()
+            Button("Quit Recorder") { NSApp.terminate(nil) }
         }
     }
 }
@@ -45,13 +120,18 @@ struct RecordingMenuButton: View {
     let selectDashboard: () -> Void
     @Environment(\.openWindow) private var openWindow
 
+    var actionTitle: String {
+        if model.isFinalizingRecording { return "Saving Recording…" }
+        return model.recorder.isRecording ? "Stop Recording" : "Start Recording"
+    }
+
     var isEnabled: Bool {
         !model.isFinalizingRecording && (model.recorder.isRecording ||
             (!model.isCaptureLifecycleWorking && !model.isRecordingPreflightWorking))
     }
 
     var body: some View {
-        Button("Start / Stop Recording") {
+        Button(actionTitle) {
             perform {
                 selectDashboard()
                 openWindow(id: "main")

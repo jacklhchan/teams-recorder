@@ -139,6 +139,32 @@ final class RecordingLibraryQueryTests: XCTestCase {
         )
     }
 
+    func testRelatedSearchFindsConceptsAcrossMeetingsWithOriginalExcerpts() {
+        let first = makeSession(name: "A", searchDocument: .init(metadataText: "HKJC", transcriptText: "Plan the cutover in July."))
+        let second = makeSession(name: "B", searchDocument: .init(metadataText: "HKJC", transcriptText: "確認遷移安排。"))
+        let unrelated = makeSession(name: "C", searchDocument: .init(metadataText: "Other", transcriptText: "確認遷移安排。"))
+        let query = RecordingLibraryQuery(text: "HKJC migration").includingRelatedTerms { _ in [] }
+        XCTAssertEqual(query.filter([first, second, unrelated]).map(\.id), [first.id, second.id])
+        XCTAssertEqual(query.transcriptSnippet(for: second), "確認遷移安排。")
+        XCTAssertTrue(RecordingLibraryQuery(text: "HKJC migration").filter([first, second]).isEmpty)
+    }
+
+    func testRelatedSearchExpandsWithLocalEmbeddingsAndRespectsFavorites() {
+        let hit = makeSession(name: "A", metadata: .init(isFavorite: true),
+            searchDocument: .init(metadataText: "HKJC", transcriptText: "Manufacturer negotiations"))
+        let other = makeSession(name: "B", searchDocument: hit.searchDocument)
+        let query = RecordingLibraryQuery(text: "factory", favoritesOnly: true)
+            .includingRelatedTerms { $0 == "factory" ? ["manufacturer"] : [] }
+        XCTAssertEqual(query.filter([hit, other]).map(\.id), [hit.id])
+        XCTAssertEqual(query.transcriptSnippet(for: hit), "Manufacturer negotiations")
+    }
+
+    func testRelatedPhraseKeepsCommonBilingualTermsTogether() {
+        let session = makeSession(name: "A", searchDocument: .init(metadataText: "", transcriptText: "下星期跟進。"))
+        let query = RecordingLibraryQuery(text: "follow up").includingRelatedTerms { _ in [] }
+        XCTAssertEqual(query.filter([session]).map(\.id), [session.id])
+    }
+
     private func makeSession(
         name: String,
         createdAt: Date = Date(timeIntervalSince1970: 0),

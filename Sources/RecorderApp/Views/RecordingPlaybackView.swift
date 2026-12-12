@@ -14,6 +14,8 @@ struct RecordingPlaybackView: View {
     let setRate: (Float) -> Void
 
     @State private var showsHealth = false
+    @State private var transcript: PlaybackTimeline?
+    @State private var showsTranscript = true
     @State private var volume = 1.0
     @State private var selectedRate: Float = 1
 
@@ -24,7 +26,18 @@ struct RecordingPlaybackView: View {
     var body: some View {
         VStack(spacing: 16) {
             metadataHeader
-            mediaStage
+            if let transcript, showsTranscript {
+                GeometryReader { geometry in
+                    HStack(spacing: 16) {
+                        mediaStage.frame(maxWidth: .infinity, maxHeight: .infinity)
+                        PlaybackTranscriptSidebar(timeline: transcript, progress: progress, seek: seekPlayback)
+                            .frame(width: min(380, geometry.size.width * 0.46))
+                    }
+                }
+                .frame(minHeight: 84)
+            } else {
+                mediaStage
+            }
             timeline
             transportControls
             metadataChips
@@ -32,6 +45,11 @@ struct RecordingPlaybackView: View {
         .padding(24)
         .background(Color(nsColor: .windowBackgroundColor))
         .accessibilityIdentifier("recorder.playback.root")
+        .task(id: session.id) {
+            let loaded = await PlaybackTimeline.load(session: session, duration: max(duration, session.duration))
+            guard !Task.isCancelled else { return }
+            transcript = loaded.rows.isEmpty && loaded.plainText.isEmpty ? nil : loaded
+        }
         .overlay {
             keyboardShortcuts
         }
@@ -52,6 +70,14 @@ struct RecordingPlaybackView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
+            if transcript != nil {
+                Toggle(isOn: $showsTranscript) {
+                    Label("Transcript", systemImage: "sidebar.right")
+                }
+                .toggleStyle(.button)
+                .help("Show or hide the playback transcript")
+                .accessibilityIdentifier("recorder.playback.toggle-transcript")
+            }
             Button(action: revealRecording) {
                 Label("Show in Finder", systemImage: "folder")
             }

@@ -21,7 +21,16 @@ final class RecordingControllerPanelTests: XCTestCase {
         XCTAssertNil(presenter.panelToggleAccessibilityValue)
     }
 
-    func testRecordingControllerCollapsedShowsOnlyRunningAndEye() throws {
+    func testCompactIslandUsesNoTitleBarAndRetainsBothLiveTraces() {
+        let presenter = RecordingControllerPanelPresenter()
+        presenter.setPresentation(.collapsed)
+        XCTAssertEqual(presenter.panelFrame.size, FloatingPanelLayout.collapsedSize)
+        let host = makeRecordingControllerHost(state: .collapsed)
+        defer { host.close() }
+        XCTAssertTrue(host.contains("recording-controller-island-meters.marker"))
+    }
+
+    func testCollapsedIslandKeepsOnlyStatusAndExpandAsControls() throws {
         let host = makeRecordingControllerHost(state: .collapsed)
         defer { host.close() }
 
@@ -70,12 +79,8 @@ final class RecordingControllerPanelTests: XCTestCase {
                 size: .init(width: 390, height: 180)
             )
         ).size
-        let collapsedOuterSize = frameProbe.frameRect(
-            forContentRect: NSRect(
-                origin: .zero,
-                size: FloatingPanelLayout.collapsedSize
-            )
-        ).size
+        // The compact recording island has no title bar.
+        let collapsedOuterSize = FloatingPanelLayout.collapsedSize
         presenter.setPresentation(.expanded)
         let initial = presenter.panelFrame
         XCTAssertEqual(initial.size, expandedOuterSize)

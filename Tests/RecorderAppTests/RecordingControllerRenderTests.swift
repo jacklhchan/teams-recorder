@@ -5,6 +5,17 @@ import XCTest
 
 @MainActor
 final class RecordingControllerRenderTests: XCTestCase {
+    func testTranscriptCueClickSeeksToExactSeconds() throws {
+        let timeline = PlaybackTimeline.make(sidecar: nil, quality: nil,
+                                              text: "[00:01] First\n[00:08.5] 第二項", duration: 20)
+        var requested: [Double] = []
+        let host = PanelRenderHost(rootView: PlaybackTranscriptSidebar(timeline: timeline, progress: 1.5,
+            seek: { requested.append($0) }), size: .init(width: 340, height: 230))
+        defer { host.close() }
+        try host.click("recorder.playback.cue.1")
+        XCTAssertEqual(requested, [8.5])
+    }
+
     func testFloatingPanelShowsThumbnailBelowScreenToggleWithoutClipping() throws {
         let image = NSImage(size: NSSize(width: 240, height: 135), flipped: false) { rect in
             NSColor.systemBlue.setFill()

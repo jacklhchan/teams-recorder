@@ -184,6 +184,35 @@ final class NativeAudioCaptureHardeningTests: XCTestCase {
         XCTAssertFalse(state.isDisconnected)
     }
 
+    func testTeamsLivenessResistsTransientLossButHonorsTerminationAndNewGeneration() throws {
+        let app = CaptureApplication(processID: 42, bundleIdentifier: "com.microsoft.teams2", name: "Teams")
+        var state = SelectedApplicationSessionState(application: app)
+        let snapshot = try XCTUnwrap(state.livenessSnapshot)
+        for _ in 0..<5 {
+            XCTAssertNil(state.observeLiveness(for: snapshot, listed: false, process: .original))
+        }
+        for _ in 0..<2 {
+            XCTAssertNil(state.observeLiveness(for: snapshot, listed: false, process: .unknown))
+        }
+        XCTAssertNil(state.observeLiveness(for: snapshot, listed: true, process: .unknown))
+        XCTAssertNil(state.observeLiveness(for: snapshot, listed: false, process: .unknown))
+        XCTAssertFalse(state.isDisconnected)
+        XCTAssertEqual(state.observeLiveness(for: snapshot, listed: true, process: .ended),
+                       .applicationDisconnected("Teams"))
+        XCTAssertNil(state.observeLiveness(for: snapshot, listed: true, process: .original))
+        XCTAssertTrue(state.isDisconnected)
+        let restarted = CaptureApplication(processID: 99, bundleIdentifier: app.bundleIdentifier, name: app.name)
+        let update = try XCTUnwrap(state.beginReconnect(to: restarted))
+        XCTAssertTrue(state.completeReconnect(update))
+        XCTAssertNil(state.observeLiveness(for: snapshot, listed: false, process: .ended))
+        let current = try XCTUnwrap(state.livenessSnapshot)
+        for _ in 0..<2 {
+            XCTAssertNil(state.observeLiveness(for: current, listed: false, process: .unknown))
+        }
+        XCTAssertEqual(state.observeLiveness(for: current, listed: false, process: .unknown),
+                       .applicationDisconnected("Teams"))
+    }
+
     func testFailedReconnectKeepsDisconnectLatchAndOriginalTarget() throws {
         let original = CaptureApplication(
             processID: 42,
@@ -723,6 +752,15 @@ final class NativeAudioCaptureHardeningTests: XCTestCase {
             Float(8_388_607.0 / 8_388_608.0),
             accuracy: 0.000_001
         )
+    }
+
+    func testRemovedStreamOutputsAlwaysLeadToFinalization() {
+        for code in [SCStreamError.Code.failedToStartAudioCapture, .failedToStopAudioCapture,
+                     .failedToStartMicrophoneCapture, .userDeclined, .failedNoMatchingApplicationContext] {
+            XCTAssertEqual(CaptureStreamStopClassifier.event(for: scError(code)), .streamFailed)
+        }
+        XCTAssertEqual(CaptureStreamStopClassifier.event(for: scError(.userStopped)), .streamStoppedByUser)
+        XCTAssertEqual(CaptureStreamStopClassifier.event(for: scError(.systemStoppedStream)), .streamStoppedBySystem)
     }
 
     func testTypedStreamErrorMapping() {

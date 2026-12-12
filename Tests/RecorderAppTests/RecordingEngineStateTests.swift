@@ -2014,6 +2014,125 @@ final class RecordingEngineStateTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(writer.blocks.first?.left.first), 0.48, accuracy: 0.001)
     }
 
+    func testTeamsMixedSignalWatchdogHandlesZerosWithoutRestartingRecording() async throws {
+        let (engine, media, source) = coordinatorEngine()
+        let app = CaptureApplication(processID: 42, bundleIdentifier: "com.microsoft.teams2", name: "Teams")
+        let root = temporaryFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        _ = try await engine.start(selection: .application(app), microphoneUID: "A", baseFolder: root)
+        let before = engine.continuitySnapshot
+        let start = engine.silenceClock()
+        XCTAssertNil(engine.checkTeamsAudio(at: start + 9))
+        XCTAssertEqual(engine.checkTeamsAudio(at: start + 16)?.code, .systemAudioSilent)
+        XCTAssertTrue(source.refreshes.isEmpty, "Do not reconfigure before the first real signal")
+        func emit(_ offset: Int64, _ remote: Float) throws {
+            let right = [Float](repeating: remote, count: 4)
+            try source.emit(.stereo(source: .system, startFrame: offset, left: [0,0,0,0], right: right))
+            source.emit(try block(.microphone, frame: offset, samples: [0.1,0.1,0.1,0.1]))
+        }
+        try emit(0, 0.25)
+        try emit(4, 0)
+        await waitUntil { media.audioBlocks.count == 2 }
+        await settle()
+        let now = engine.silenceClock()
+        XCTAssertNil(engine.checkTeamsAudio(at: now + 9))
+        XCTAssertEqual(engine.checkTeamsAudio(at: now + 11)?.code, .systemAudioSilent)
+        XCTAssertTrue(source.refreshes.isEmpty)
+        _ = engine.checkTeamsAudio(at: now + 16)
+        await waitUntil { source.refreshes == [app] }
+        _ = engine.checkTeamsAudio(at: now + 600)
+        await settle()
+        XCTAssertEqual(source.refreshes, [app])
+        XCTAssertEqual(engine.continuitySnapshot, before)
+        XCTAssertEqual(source.stopCount, 0)
+        try emit(8, 0.25)
+        await settle()
+        XCTAssertNil(engine.checkTeamsAudio(at: engine.silenceClock()))
+        XCTAssertGreaterThan(try XCTUnwrap(media.audioBlocks.last?.right.first), 0.1)
+        source.emit(event: .applicationDisconnected("Teams"))
+        await waitUntil { !engine.isSystemCaptureConnected }
+        XCTAssertEqual(engine.checkTeamsAudio(at: now + 700)?.code, .systemAudioDisconnected)
+        XCTAssertEqual(source.refreshes, [app])
+        _ = await engine.stop()
+        XCTAssertNil(engine.checkTeamsAudio(at: now + 800))
+    }
+
+    func testTeamsWatchdogRetriesSkippedCheckButNotSubmittedFilter() async throws {
+        let (engine, media, source) = coordinatorEngine()
+        let app = CaptureApplication(processID: 42, bundleIdentifier: "com.microsoft.teams2", name: "Teams")
+        let root = temporaryFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        _ = try await engine.start(selection: .application(app), microphoneUID: "A", baseFolder: root)
+        for kind in [AudioSourceKind.system, .microphone] {
+            source.emit(try block(kind, frame: 0, samples: [0.25,0,0,0]))
+        }
+        await waitUntil { media.audioBlocks.count == 1 }
+        await settle()
+        let now = engine.silenceClock()
+        source.skipRefresh = true
+        _ = engine.checkTeamsAudio(at: now + 16)
+        await waitUntil { source.refreshes.count == 1 }
+        source.skipRefresh = false
+        _ = engine.checkTeamsAudio(at: now + 19)
+        await settle()
+        XCTAssertEqual(source.refreshes.count, 1)
+        _ = engine.checkTeamsAudio(at: now + 22)
+        await waitUntil { source.refreshes.count == 2 }
+        _ = engine.checkTeamsAudio(at: now + 190)
+        await settle()
+        XCTAssertEqual(source.refreshes.count, 2)
+        _ = await engine.stop()
+    }
+
+    func testTeamsAudioRecoveryAndStopInvalidateLateFilterResults() async throws {
+        let (engine, media, source) = coordinatorEngine()
+        let app = CaptureApplication(processID: 42, bundleIdentifier: "com.microsoft.teams2", name: "Teams")
+        let root = temporaryFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        _ = try await engine.start(selection: .application(app), microphoneUID: "A", baseFolder: root)
+        source.pauseRefresh = true
+        func signal(_ frame: Int64) async throws {
+            for kind in [AudioSourceKind.system, .microphone] {
+                source.emit(try block(kind, frame: frame, samples: [0.25,0,0,0]))
+            }
+            await waitUntil { media.audioBlocks.last?.startFrame == frame }
+            await settle()
+        }
+        try await signal(0)
+        let now = engine.silenceClock()
+        _ = engine.checkTeamsAudio(at: now + 16)
+        await waitUntil { source.pendingRefresh != nil }
+        try await signal(4)
+        source.pendingRefresh?.resume()
+        source.pendingRefresh = nil
+        await waitUntil { source.cancelledRefreshes == 1 }
+        _ = engine.checkTeamsAudio(at: now + 60)
+        await settle()
+        XCTAssertEqual(source.refreshes.count, 1)
+        _ = engine.checkTeamsAudio(at: now + 140)
+        await waitUntil { source.pendingRefresh != nil }
+        _ = await engine.stop()
+        source.pendingRefresh?.resume()
+        source.pendingRefresh = nil
+        await waitUntil { source.cancelledRefreshes == 2 }
+        XCTAssertFalse(engine.isRecording)
+        XCTAssertEqual(source.startCount, 1)
+        XCTAssertEqual(source.stopCount, 1)
+    }
+
+    func testAudioWatchdogLeavesAllSystemAndOtherAppsAlone() async throws {
+        for selection in [ResolvedCaptureSelection.allSystemAudio,
+                          .application(.init(processID: 42, bundleIdentifier: "org.example", name: "Other"))] {
+            let (engine, _, source) = coordinatorEngine()
+            let root = temporaryFolder()
+            defer { try? FileManager.default.removeItem(at: root) }
+            _ = try await engine.start(selection: selection, microphoneUID: "A", baseFolder: root)
+            XCTAssertNil(engine.checkTeamsAudio(at: engine.silenceClock() + 60))
+            XCTAssertTrue(source.refreshes.isEmpty)
+            _ = await engine.stop()
+        }
+    }
+
     func testReconnectUpdatesActiveSourceWithoutRecreatingWriterOrMicrophone() async throws {
         let source = FakeCaptureSource()
         let writer = FakeWriter()
@@ -2920,6 +3039,20 @@ private final class RecordingResultCapture: @unchecked Sendable {
 }
 
 private final class FakeCaptureSource: CaptureSourceProtocol, @unchecked Sendable {
+    @MainActor var refreshes: [CaptureApplication] = []
+    @MainActor var skipRefresh = false
+    @MainActor var pauseRefresh = false
+    @MainActor var pendingRefresh: CheckedContinuation<Void, Never>?
+    @MainActor var cancelledRefreshes = 0
+    @MainActor func refreshTeamsAudio(_ application: CaptureApplication) async -> Bool {
+        guard !Task.isCancelled else { return false }
+        refreshes.append(application)
+        if pauseRefresh {
+            await withCheckedContinuation { pendingRefresh = $0 }
+            if Task.isCancelled { cancelledRefreshes += 1 }
+        }
+        return !skipRefresh
+    }
     let screenVideoFormat = ScreenVideoFormat(width: 1_600, height: 900, pixelFormat: kCVPixelFormatType_32BGRA)
     var supportsLiveMicrophoneSwitch = true
     private let streamIdentity = UUID()

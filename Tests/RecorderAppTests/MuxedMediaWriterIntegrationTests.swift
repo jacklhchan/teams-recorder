@@ -5,6 +5,56 @@ import XCTest
 @testable import RecorderApp
 
 final class MuxedMediaWriterIntegrationTests: XCTestCase {
+    func testTeamsEnumerationMissDoesNotSilenceRestOfMP4WithMutedMic() async throws {
+        let fixture = try makeFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.folder) }
+        let writer = try MuxedMediaWriter(url: fixture.url, profile: fixture.profile)
+        try await appendVideo(writer, color: 0, at: .zero)
+        var state = SelectedApplicationSessionState(application: .init(
+            processID: 42, bundleIdentifier: "com.microsoft.teams2", name: "Teams"))
+        var mixer = try TimestampedAudioMixer(sampleRate: 48_000, blockFrames: 4_800)
+        mixer.isMicrophoneMuted = true
+        let tone = (0..<4_800).map { Float(sin(Double($0) * .pi / 50)) * 0.4 }
+        let mic = [Float](repeating: 0.1, count: tone.count)
+        for i in 0..<10 {
+            let snapshot = try XCTUnwrap(state.livenessSnapshot)
+            if state.observeLiveness(for: snapshot, listed: i != 3, process: .original) != nil {
+                mixer.setSystemSourceConnected(false)
+            }
+            let start = Int64(i * tone.count)
+            let system = try AudioFrameBlock.stereo(source: .system, startFrame: start, left: tone, right: tone)
+            let microphone = try AudioFrameBlock.stereo(source: .microphone, startFrame: start, left: mic, right: mic)
+            for block in mixer.push(system) + mixer.push(microphone) {
+                try writer.appendAudio(.init(block: block, presentationTime: time(block.startFrame)))
+            }
+        }
+        try await appendVideo(writer, color: 0, at: time(43_200))
+        try await writer.finish(at: time(48_000))
+        let asset = AVURLAsset(url: fixture.url)
+        let tracks = try await asset.loadTracks(withMediaType: .audio)
+        let reader = try AVAssetReader(asset: asset)
+        let output = AVAssetReaderTrackOutput(track: try XCTUnwrap(tracks.first), outputSettings: [
+            AVFormatIDKey: kAudioFormatLinearPCM, AVLinearPCMIsFloatKey: true,
+            AVLinearPCMBitDepthKey: 32, AVLinearPCMIsNonInterleaved: false
+        ])
+        reader.add(output)
+        XCTAssertTrue(reader.startReading())
+        var audible = Set<Int>()
+        while let sample = output.copyNextSampleBuffer() {
+            let data = try XCTUnwrap(sample.dataBuffer)
+            var pcm = [Float](repeating: 0, count: data.dataLength / 4)
+            XCTAssertEqual(CMBlockBufferCopyDataBytes(data, atOffset: 0, dataLength: data.dataLength,
+                                                      destination: &pcm), noErr)
+            // AVAssetReader batches multiple AAC frames in a single buffer.
+            let first = Int((sample.presentationTimeStamp.seconds * 48_000).rounded())
+            for channelIndex in stride(from: 0, to: pcm.count, by: 2) where abs(pcm[channelIndex]) > 0.05 {
+                audible.insert((first + channelIndex / 2) / 4_800)
+            }
+        }
+        XCTAssertEqual(reader.status, .completed)
+        XCTAssertEqual(audible.intersection(0..<10), Set(0..<10))
+    }
+
     // Real AVFoundation regression: measure this test process, not other running apps.
     func testRealWriterAcceptsFullOpeningPrefixAndLiveAudio() async throws {
         let fixture = try makeFixture()

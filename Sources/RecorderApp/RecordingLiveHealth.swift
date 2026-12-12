@@ -12,6 +12,7 @@ struct RecordingLiveHealthInput: Equatable {
 }
 
 enum RecordingLiveHealthWarningCode: Equatable {
+    case systemAudioDisconnected
     case systemAudioSilent
     case microphoneSilent
     case clipping

@@ -1908,11 +1908,11 @@ final class AppModel: ObservableObject {
                 return false
             }
         }
-        liveRecordingWarnings = recordingLiveHealthTracker.update(
+        var warnings = recordingLiveHealthTracker.update(
             .init(
                 recordingEpoch: epoch,
                 now: now,
-                expectsSystemAudio: recorder.isSystemCaptureConnected,
+                expectsSystemAudio: recorder.isSystemCaptureConnected && !recorder.monitorsTeamsMix,
                 expectsMicrophone: recorder.isMicrophoneCaptureConnected,
                 systemLevel: recorder.systemLevel,
                 microphoneLevel: recorder.micLevel,
@@ -1922,6 +1922,10 @@ final class AppModel: ObservableObject {
                 clippingEvents: recorder.clippingEventCount
             )
         )
+        if let issue = recorder.checkTeamsAudio(at: recorder.silenceClock()) {
+            warnings.insert(issue, at: 0)
+        }
+        liveRecordingWarnings = warnings
     }
 
     private func resetSilenceMonitoring() {

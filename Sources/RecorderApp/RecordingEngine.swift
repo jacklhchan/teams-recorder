@@ -1,4 +1,5 @@
 import CoreVideo
+import OSLog
 import Foundation
 
 typealias RecordingMediaCoordinatorFactory = (
@@ -39,6 +40,7 @@ protocol CaptureSourceProtocol: AnyObject {
     func refreshContent() async throws -> [CaptureApplication]
     func refreshTeamsWindows() async throws -> [TeamsWindowSnapshot]
     func teamsAudioActivity(processID: pid_t) async -> TeamsProcessAudioActivity
+    @MainActor func refreshTeamsAudio(_ application: CaptureApplication) async -> Bool
     func reconnect(selection: ResolvedCaptureSelection) async throws
     func updateVideoTarget(_ target: TeamsWindowIdentity?) async throws -> CaptureFilterRevision
     func switchMicrophone(
@@ -56,6 +58,7 @@ protocol CaptureSourceProtocol: AnyObject {
 }
 
 extension CaptureSourceProtocol {
+    @MainActor func refreshTeamsAudio(_ application: CaptureApplication) async -> Bool { false }
     func teamsAudioActivity(processID: pid_t) async -> TeamsProcessAudioActivity { .unknown }
     var supportsLiveMicrophoneSwitch: Bool { false }
 
@@ -163,6 +166,11 @@ final class RecordingEngine: ObservableObject {
     }
     private var currentRecordingURL: URL?
     private var currentHealth = RecordingHealthReport()
+    private var teamsSignalReferenceTime: TimeInterval = 0
+    private var heardTeamsAudio = false
+    private var reportedTeamsGap = false
+    private var teamsRefresh: Task<Void, Never>?
+    private var nextTeamsRefreshCheck: TimeInterval = 0
     private var latestSystemLevel = LevelSnapshot()
     private var latestMicLevel = LevelSnapshot()
     private var rollingSystemSamples = MeterWaveformHistory(count: 160)
@@ -521,6 +529,7 @@ final class RecordingEngine: ObservableObject {
             }
             self.activeSelection = selection
             self.isSystemCaptureConnected = true
+            self.resetTeamsAudioWatch()
             self.microphoneAudioPaths.setConnected(.system, true)
             self.captureStatus = nil
             self.publishConnectionSnapshot()
@@ -653,6 +662,7 @@ final class RecordingEngine: ObservableObject {
             systemConnected: isSystemCaptureConnected, microphoneConnected: isMicrophoneCaptureConnected
         ) { callbackGate.setRecordingEpoch(epoch, for: sourceSessionID) }
         let recordingStart = Date().addingTimeInterval(-openingAudioDuration)
+        resetTeamsAudioWatch()
         currentHealth = RecordingHealthReport(startedAt: recordingStart)
         clippingEventCount = 0
         currentRecordingURL = outputs.finalMP4
@@ -676,6 +686,7 @@ final class RecordingEngine: ObservableObject {
             return nil
         }
         isStopping = true
+        resetTeamsAudioWatch()
         microphoneSwitchGeneration &+= 1
         screenToggleGeneration &+= 1
         let recordingFolder = outputFolder
@@ -1036,6 +1047,57 @@ final class RecordingEngine: ObservableObject {
         }
     }
 
+    private func resetTeamsAudioWatch() {
+        teamsRefresh?.cancel()
+        teamsRefresh = nil
+        nextTeamsRefreshCheck = 0
+        teamsSignalReferenceTime = silenceClock()
+        heardTeamsAudio = false
+        reportedTeamsGap = false
+    }
+
+    var monitorsTeamsMix: Bool {
+        guard case let .application(app) = activeSelection else { return false }
+        return app.bundleIdentifier == "com.microsoft.teams2"
+    }
+
+    /// Driven by the recording health tick, independent of captions or mic mute.
+    func checkTeamsAudio(at now: TimeInterval) -> RecordingLiveHealthWarning? {
+        guard isRecording, !isStopping, case let .application(app) = activeSelection,
+              app.bundleIdentifier == "com.microsoft.teams2" else { return nil }
+        guard isSystemCaptureConnected else {
+            return .init(code: .systemAudioDisconnected, message: "Teams disconnected. Reconnect to record meeting audio.")
+        }
+        let gap = now - teamsSignalReferenceTime
+        guard gap >= 10 else { return nil }
+        if !reportedTeamsGap {
+            captureLog.notice("Teams mix has no nonzero samples for ten seconds.")
+            reportedTeamsGap = true
+        }
+        // One actual filter submission per gap, with a two-minute cooldown.
+        // A transient failure to verify Teams must not consume that attempt.
+        if gap >= 15, heardTeamsAudio, teamsRefresh == nil, !screenCaptureRequested,
+           microphoneSwitchTransition == nil, now >= nextTeamsRefreshCheck {
+            // Reserve the cooldown before awaiting. Audio can resume while
+            // ScreenCaptureKit is still completing the filter update.
+            nextTeamsRefreshCheck = now + 120
+            teamsRefresh = Task { [weak self] in
+                guard let self, !Task.isCancelled else { return }
+                var submitted = false
+                if !self.screenCaptureRequested && self.microphoneSwitchTransition == nil {
+                    submitted = await self.captureSource.refreshTeamsAudio(app)
+                }
+                // Signal recovery, disconnect, stop and a new epoch cancel the old task.
+                guard !Task.isCancelled else { return }
+                if !submitted {
+                    self.nextTeamsRefreshCheck = now + 5
+                    self.teamsRefresh = nil
+                }
+            }
+        }
+        return .init(code: .systemAudioSilent, message: "No Teams audio for 10s. Check the meeting sound.")
+    }
+
     func setSilenceObservationEnabled(_ enabled: Bool) {
         microphoneAudioPaths.setSilenceObservationEnabled(enabled)
     }
@@ -1054,12 +1116,23 @@ final class RecordingEngine: ObservableObject {
     private func receive(_ update: AudioCaptureUpdate, source: AudioSourceKind, ticket: RecordingCallbackTicket) {
         guard ticket.sourceSessionID == sourceSessionID, let snapshot = update.level else { return }
         if source == .system {
+            guard isSystemCaptureConnected else { return }
             latestSystemLevel = snapshot
         } else {
             latestMicLevel = snapshot
             virtualMicPublisherState = microphoneAudioPaths.currentPublisherState()
         }
         guard let epoch = update.recordingEpoch, epoch == recordingEpoch else { return }
+        if update.emittedSystemSignal, isSystemCaptureConnected, !isStopping, monitorsTeamsMix {
+            if reportedTeamsGap {
+                captureLog.notice("Teams signal restored in mixer.")
+                reportedTeamsGap = false
+            }
+            teamsSignalReferenceTime = silenceClock()
+            heardTeamsAudio = true
+            teamsRefresh?.cancel()
+            teamsRefresh = nil
+        }
         updateHealth(with: snapshot, source: source, microphoneMuted: update.muted)
         currentHealth.lateFrames += update.lateFrames
         currentHealth.timelineDiscontinuities = max(currentHealth.timelineDiscontinuities, update.discontinuities)
@@ -1200,6 +1273,8 @@ final class RecordingEngine: ObservableObject {
     private func disconnectSystemCapture(publishSnapshot: Bool = true) {
         guard isSystemCaptureConnected else { return }
         isSystemCaptureConnected = false
+        resetTeamsAudioWatch()
+        latestSystemLevel = LevelSnapshot()
         microphoneAudioPaths.setConnected(.system, false)
         if isRecording { currentHealth.systemDisconnects += 1 }
         if publishSnapshot {
@@ -1419,6 +1494,7 @@ final class RecordingEngine: ObservableObject {
 }
 
 private struct AudioCaptureUpdate {
+    var emittedSystemSignal = false
     var recordingEpoch: UInt64?
     var level: LevelSnapshot?
     var muted = false
@@ -1638,6 +1714,7 @@ private final class MicrophoneAudioPaths: @unchecked Sendable {
                 mixer.isMicrophoneMuted = isMuted
                 let oldLateFrames = mixer.lateFrameCount
                 let blocks = mixer.push(block)
+                update.emittedSystemSignal = mixer.emittedSystemSignal
                 write(blocks, into: &update, oldLateFrames: oldLateFrames)
             }
             report(update)

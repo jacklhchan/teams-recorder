@@ -149,6 +149,21 @@ final class RecordingControllerRenderTests: XCTestCase {
         XCTAssertTrue(screenRequests.isEmpty)
     }
 
+    func testDisconnectedTeamsOffersReconnectInRecordingPanel() {
+        let presentation = RecordingControllerPresentation.make(snapshot: .init(
+            isRecording: true, isFinalizing: false, startedAt: Date(), showsTeamsScreenControl: false,
+            screenRequested: false, screenStatusText: TeamsScreenStatusText.off, screenToggleDisabled: false,
+            healthWarningText: "Teams disconnected."), now: Date())
+        let host = PanelRenderHost(rootView: RecordingControllerPanelContent(
+            presentation: presentation, stop: {}, toggleMicrophoneMute: {}, setScreenRequested: { _ in },
+            systemLevel: .init(), microphoneLevel: .init(), isSystemConnected: false,
+            isMicrophoneConnected: true, isMicrophoneMuted: true, isLocalMicrophoneMuted: true,
+            panelState: .expanded, reconnect: {}
+        ), size: RecordingControllerPanel.panelSize)
+        defer { host.close() }
+        XCTAssertTrue(host.contains("recording-controller-reconnect.marker"))
+    }
+
     func testExpandedPanelRendersLiveWarningButCollapsedPanelHidesIt() throws {
         let warning = "No system-audio signal has been detected for 10 seconds."
         let presentation = RecordingControllerPresentation.make(

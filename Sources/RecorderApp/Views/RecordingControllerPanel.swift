@@ -331,9 +331,16 @@ struct RecordingControllerView: View {
                 isLocalMicrophoneMuted: model.localMicMuted,
                 panelState: panelState,
                 togglePanel: togglePanel,
-                screenThumbnail: recorder.screenThumbnail
+                screenThumbnail: recorder.screenThumbnail,
+                reconnect: reconnectAction,
+                systemWarning: model.liveRecordingWarnings.first?.code == .systemAudioSilent
             )
         }
+    }
+
+    private var reconnectAction: (() -> Void)? {
+        guard model.canReconnect else { return nil }
+        return { model.reconnectSelectedApplication() }
     }
 
     private var snapshot: RecordingControllerSnapshot {
@@ -371,6 +378,8 @@ struct RecordingControllerPanelContent: View {
     let panelState: FloatingPanelPresentationState
     let togglePanel: () -> Void
     let screenThumbnail: CGImage?
+    let reconnect: (() -> Void)?
+    let systemWarning: Bool
 
     init(
         presentation: RecordingControllerPresentation,
@@ -385,7 +394,9 @@ struct RecordingControllerPanelContent: View {
         isLocalMicrophoneMuted: Bool,
         panelState: FloatingPanelPresentationState,
         togglePanel: @escaping () -> Void = {},
-        screenThumbnail: CGImage? = nil
+        screenThumbnail: CGImage? = nil,
+        reconnect: (() -> Void)? = nil,
+        systemWarning: Bool = false
     ) {
         self.presentation = presentation
         self.stop = stop
@@ -400,12 +411,18 @@ struct RecordingControllerPanelContent: View {
         self.panelState = panelState
         self.togglePanel = togglePanel
         self.screenThumbnail = screenThumbnail
+        self.reconnect = reconnect
+        self.systemWarning = systemWarning
     }
 
     var body: some View {
         if panelState == .collapsed {
             HStack(spacing: 10) {
-                Text("Running")
+                Text(!isSystemConnected ? "Disconnected" : systemWarning ? "Check audio" : "Running")
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                    .foregroundStyle(!isSystemConnected || systemWarning ? Color.orange : Color.primary)
+                    .help(presentation.healthWarningText ?? "Recording")
                     .accessibilityIdentifier(
                         RecordingControllerAccessibility.runningID
                     )
@@ -440,7 +457,11 @@ struct RecordingControllerPanelContent: View {
                         )
                     )
                 floatingPanelToggleButton
-                Text("Running")
+                Text(!isSystemConnected ? "Disconnected" : systemWarning ? "Check audio" : "Running")
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                    .foregroundStyle(!isSystemConnected || systemWarning ? Color.orange : Color.primary)
+                    .help(presentation.healthWarningText ?? "Recording")
                     .font(.headline)
                     .accessibilityIdentifier(
                         RecordingControllerAccessibility.statusID
@@ -524,7 +545,18 @@ struct RecordingControllerPanelContent: View {
                 iconIsMuted: isLocalMicrophoneMuted
             )
 
-            if let healthWarningText = presentation.healthWarningText {
+            if !isSystemConnected, let reconnect {
+                HStack {
+                    Label("Meeting audio disconnected", systemImage: "speaker.slash.fill")
+                        .foregroundStyle(.orange)
+                    Spacer()
+                    Button("Reconnect", action: reconnect)
+                        .controlSize(.small)
+                        .accessibilityIdentifier("recording-controller-reconnect")
+                        .background(RecorderPanelRenderLocationMarker(productionIdentifier: "recording-controller-reconnect"))
+                }
+                .font(.caption)
+            } else if let healthWarningText = presentation.healthWarningText {
                 Text(healthWarningText)
                     .font(.caption)
                     .foregroundStyle(.orange)

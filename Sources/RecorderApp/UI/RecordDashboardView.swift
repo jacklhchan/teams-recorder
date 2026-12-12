@@ -68,6 +68,21 @@ struct RecordDashboardView: View {
                         .accessibilityHidden(true)
                 }
                 .environment(\.colorScheme, .dark)
+                if model.recorder.isRecording, !model.isFinalizingRecording,
+                   let warning = model.liveRecordingWarnings.first,
+                   warning.code == .systemAudioDisconnected || warning.code == .systemAudioSilent {
+                    HStack {
+                        Label(warning.message, systemImage: "speaker.slash.fill")
+                            .foregroundStyle(.orange)
+                        Spacer()
+                        if model.showsReconnect {
+                            Button("Reconnect", action: model.reconnectSelectedApplication)
+                                .disabled(!model.canReconnect)
+                                .accessibilityIdentifier("recorder.dashboard.reconnect")
+                        }
+                    }
+                    .font(.callout)
+                }
                 if model.isFinalizingRecording {
                     ProgressView("Saving recording…").controlSize(.small)
                 } else if showCaptureBlocker, let message = blockingCaptureMessage {

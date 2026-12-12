@@ -1,5 +1,7 @@
 @preconcurrency import AVFoundation
 @preconcurrency import ScreenCaptureKit
+import AppKit
+import OSLog
 import CoreGraphics
 import Foundation
 
@@ -172,7 +174,12 @@ enum CaptureStreamStopClassifier {
     static func event(for error: NSError) -> CaptureEvent {
         let event = CaptureErrorMapper.event(for: error)
         // A delegate stop is terminal: the stream and microphone output are already gone.
-        return event == .selectedApplicationRequiresReconnect ? .streamFailed : event
+        switch event {
+        case .streamStoppedByUser, .streamStoppedBySystem, .missingCaptureEntitlements:
+            return event
+        default:
+            return .streamFailed
+        }
     }
 }
 
@@ -471,7 +478,43 @@ struct SelectedApplicationReconnectUpdate: Equatable {
     let application: CaptureApplication
 }
 
+let captureLog = Logger(subsystem: Bundle.main.bundleIdentifier ?? "LocalMeetingRecorder",
+                                category: "AudioContinuity")
+
+enum SelectedProcessStatus { case original, ended, unknown }
+
 struct SelectedApplicationSessionState {
+    private var consecutiveMisses = 0
+    private var wasListed = true
+
+    mutating func observeLiveness(for snapshot: SelectedApplicationLivenessSnapshot,
+                                  listed: Bool, process: SelectedProcessStatus) -> CaptureEvent? {
+        guard snapshot.filterGeneration == filterGeneration, snapshot.application == application,
+              !isDisconnected else { return nil }
+        guard application.bundleIdentifier == "com.microsoft.teams2" else {
+            return listed ? nil : markDisconnected(for: snapshot)
+        }
+        // An SCShareableContent snapshot is not a process exit notification. The
+        // existing filter stays pinned to the selected process, even if hidden.
+        if process == .ended {
+            captureLog.error("Original Teams process exited. Explicit reconnect required.")
+            return markDisconnected(for: snapshot)
+        }
+        if wasListed != listed {
+            wasListed = listed
+            if listed { captureLog.notice("Teams enumeration recovered.") }
+            else { captureLog.notice("Teams missing from capture enumeration. Checking original process.") }
+        }
+        if listed || process == .original {
+            consecutiveMisses = 0
+            return nil
+        }
+        consecutiveMisses += 1
+        guard consecutiveMisses >= 3 else { return nil }
+        captureLog.error("Teams identity unavailable across repeated scans.")
+        return markDisconnected(for: snapshot)
+    }
+
     private(set) var application: CaptureApplication
     private(set) var isDisconnected = false
     private var filterGeneration: UInt64 = 1
@@ -524,6 +567,8 @@ struct SelectedApplicationSessionState {
             return false
         }
         application = update.application
+        wasListed = true
+        consecutiveMisses = 0
         filterGeneration &+= 1
         isDisconnected = false
         reconnectUpdate = nil
@@ -698,7 +743,16 @@ final class ScreenCaptureSource: NSObject {
         let videoQueue: DispatchQueue
         let routingPlan: ScreenCaptureRoutingPlan
         let screenPixelFormat: OSType
-        let selectedApplication: CaptureApplication?
+        // Retain the original process object so PID reuse cannot validate a restart.
+        var teamsProcess: NSRunningApplication?
+        static func pinTeams(_ application: CaptureApplication?) -> NSRunningApplication? {
+            guard let application, application.bundleIdentifier == "com.microsoft.teams2",
+                  let process = NSRunningApplication(processIdentifier: application.processID),
+                  process.bundleIdentifier == application.bundleIdentifier else { return nil }
+            return process
+        }
+
+        var selectedApplication: CaptureApplication? { selectedApplicationState?.application }
         var selectedApplicationState: SelectedApplicationSessionState?
         var selectedMicrophoneUID: String?
         var microphoneSwitchLifecycle = LiveMicrophoneSwitchLifecycle()
@@ -737,7 +791,7 @@ final class ScreenCaptureSource: NSObject {
                 label: "\(routingPlan.videoQueueLabel).\(token.generation)",
                 qos: .userInitiated
             )
-            self.selectedApplication = selectedApplication
+            self.teamsProcess = Self.pinTeams(selectedApplication)
             self.selectedApplicationState = selectedApplication.map(
                 SelectedApplicationSessionState.init(application:)
             )
@@ -985,6 +1039,42 @@ final class ScreenCaptureSource: NSObject {
         }
     }
 
+    /// Only reapply the original, audio-only Teams filter. Never change the
+    /// microphone configuration, video target, or fall back to all-system audio.
+    @MainActor func refreshTeamsAudio(_ application: CaptureApplication) async -> Bool {
+        guard application.bundleIdentifier == "com.microsoft.teams2",
+              let session = currentSession(), let snapshot = livenessSnapshot(for: session),
+              snapshot.application == application,
+              await teamsAudioActivity(processID: application.processID) == .duplex,
+              !Task.isCancelled else { return false }
+        let intent = CaptureStreamIntent(filter: .application(application), cadence: .idle)
+        do {
+            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+            guard let display = Self.mainDisplay(in: content) else { return false }
+            let filter = try Self.makeFilter(intent: intent, content: content, display: display)
+            return try await session.configurationGate.withLock { [self] in
+                let process = stateLock.withLock { () -> NSRunningApplication? in
+                    guard activeSession === session, lifecycle.isActive(session.token),
+                          session.selectedApplicationState?.livenessSnapshot == snapshot,
+                          session.selectedApplicationState?.isDisconnected == false,
+                          session.pendingMicrophoneSwitch == nil,
+                          session.filterCoordinator.isCommittedAndIdle(intent) else { return nil }
+                    return session.teamsProcess
+                }
+                guard let process, !process.isTerminated, !Task.isCancelled else { return false }
+                do {
+                    try await session.stream.updateContentFilter(filter)
+                    captureLog.notice("Reapplied original Teams audio filter after signal loss.")
+                } catch {
+                    captureLog.error("Teams audio filter refresh failed.")
+                }
+                return true
+            }
+        } catch {
+            return false
+        }
+    }
+
     func reconnect(selection: ResolvedCaptureSelection) async throws {
         guard case let .application(application) = selection,
               let session = currentSession(),
@@ -997,8 +1087,10 @@ final class ScreenCaptureSource: NSObject {
                 filter: .application(application),
                 cadence: .idle
             )
+            let process = ActiveSession.pinTeams(application)
             _ = try await awaitFilterIntent(session, intent: intent)
-            guard completeReconnect(session, update: update) else {
+            guard process?.isTerminated != true,
+                  completeReconnect(session, update: update, process: process) else {
                 throw CaptureSourceError.streamStartCancelled
             }
         } catch let error as CaptureSourceError {
@@ -1016,7 +1108,7 @@ final class ScreenCaptureSource: NSObject {
         _ target: TeamsWindowIdentity?
     ) async throws -> CaptureFilterRevision {
         guard let session = currentSession(),
-              let application = session.selectedApplication,
+              let application = stateLock.withLock({ session.selectedApplication }),
               SelectedTeamsScreenTargetPlan.accepts(target, selected: application) else {
             throw CaptureSourceError.selectedApplicationUnavailable
         }
@@ -1434,11 +1526,10 @@ final class ScreenCaptureSource: NSObject {
             $0.processID == snapshot.application.processID &&
                 $0.bundleIdentifier == snapshot.application.bundleIdentifier
         }
-        guard !isCurrentProcessPresent,
-              let event = markSelectedApplicationDisconnected(
-                session,
-                snapshot: snapshot
-              ) else {
+        let process = stateLock.withLock { session.teamsProcess }
+        let status: SelectedProcessStatus = process.map { $0.isTerminated ? .ended : .original } ?? .unknown
+        guard let event = observeSelectedApplication(session, snapshot: snapshot,
+                                                     listed: isCurrentProcessPresent, process: status) else {
             return
         }
         session.output.enqueue(event: event) { [weak self, weak session] in
@@ -1474,6 +1565,7 @@ final class ScreenCaptureSource: NSObject {
         resumeFilterWaiters(session, error: CaptureSourceError.streamStartCancelled)
         session.output.drain()
         removeOutputs(for: session, reportErrors: false)
+        captureLog.error("Stream stopped and outputs removed. Error code \((error as NSError).code, privacy: .public)")
         session.eventHandler(CaptureStreamStopClassifier.event(for: error as NSError))
         finishStop(session)
     }
@@ -2023,9 +2115,11 @@ final class ScreenCaptureSource: NSObject {
         return session.selectedApplicationState?.livenessSnapshot
     }
 
-    private func markSelectedApplicationDisconnected(
+    private func observeSelectedApplication(
         _ session: ActiveSession,
-        snapshot: SelectedApplicationLivenessSnapshot
+        snapshot: SelectedApplicationLivenessSnapshot,
+        listed: Bool,
+        process: SelectedProcessStatus
     ) -> CaptureEvent? {
         stateLock.lock()
         defer { stateLock.unlock() }
@@ -2033,7 +2127,7 @@ final class ScreenCaptureSource: NSObject {
               lifecycle.isActive(session.token) else {
             return nil
         }
-        return session.selectedApplicationState?.markDisconnected(for: snapshot)
+        return session.selectedApplicationState?.observeLiveness(for: snapshot, listed: listed, process: process)
     }
 
     private func acceptsDisconnectedSnapshot(
@@ -2062,7 +2156,8 @@ final class ScreenCaptureSource: NSObject {
 
     private func completeReconnect(
         _ session: ActiveSession,
-        update: SelectedApplicationReconnectUpdate
+        update: SelectedApplicationReconnectUpdate,
+        process: NSRunningApplication?
     ) -> Bool {
         stateLock.lock()
         defer { stateLock.unlock() }
@@ -2070,7 +2165,9 @@ final class ScreenCaptureSource: NSObject {
               lifecycle.isActive(session.token) else {
             return false
         }
-        return session.selectedApplicationState?.completeReconnect(update) == true
+        guard session.selectedApplicationState?.completeReconnect(update) == true else { return false }
+        session.teamsProcess = process
+        return true
     }
 
     private func failReconnect(

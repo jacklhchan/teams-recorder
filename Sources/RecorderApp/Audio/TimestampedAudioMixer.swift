@@ -8,6 +8,9 @@ struct TimestampedAudioMixer {
     var captionStartFrame: Int64?
     var subtitleAudio: ((CaptionAudioBlock) -> Void)?
     var isMicrophoneMuted = false
+    // Covers both channels of the system contribution actually emitted, before
+    // mic mixing. A raw input meter can keep moving while frames are discarded.
+    private(set) var emittedSystemSignal = false
     private(set) var lateFrameCount = 0
     private(set) var isSystemSourceConnected = true
     private(set) var isMicrophoneSourceConnected = true
@@ -67,6 +70,7 @@ struct TimestampedAudioMixer {
     }
 
     mutating func push(_ block: AudioFrameBlock) -> [MixedAudioBlock] {
+        emittedSystemSignal = false
         guard block.frameCount > 0 else {
             return []
         }
@@ -210,7 +214,7 @@ struct TimestampedAudioMixer {
         return earliest
     }
 
-    private func makeMixedBlock(
+    private mutating func makeMixedBlock(
         startFrame: Int64,
         frameCount: Int
     ) -> MixedAudioBlock {
@@ -229,6 +233,9 @@ struct TimestampedAudioMixer {
         for index in 0..<frameCount {
             let frame = startFrame + Int64(index)
             let system = systemSamples.sample(at: frame, cursor: &systemIndex)
+            if !emittedSystemSignal && (system.left != 0 || system.right != 0) {
+                emittedSystemSignal = true
+            }
             let microphone = isMicrophoneMuted ? .silence : microphoneSamples.sample(at: frame, cursor: &micIndex)
             if subtitleAudio != nil && frame >= (captionStartFrame ?? startFrame) {
                 micCaption.append((microphone.left + microphone.right) * 0.5)

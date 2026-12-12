@@ -1,4 +1,5 @@
 import Foundation
+import Combine
 import XCTest
 @testable import RecorderApp
 
@@ -145,6 +146,7 @@ final class AppModelScreenCaptureTests: XCTestCase {
             windows: [teamsWindow(id: 72)],
             autoMeetingEnabled: true
         )
+        fixture.source.processAudio = .duplex
         await selectTeams(in: fixture)
         for _ in 0..<2 {
             await fixture.model.refreshTeamsScreenCaptureNow()
@@ -198,6 +200,45 @@ final class AppModelScreenCaptureTests: XCTestCase {
 
         XCTAssertEqual(fixture.model.teamsManualWindowIdentity, candidate.identity)
         XCTAssertEqual(fixture.model.teamsScreenStatusText, TeamsScreenStatusText.awaitingFrames)
+        fixture.model.startOrStop()
+        await waitUntil { !fixture.engine.isRecording }
+    }
+
+    func testMeetingJoinWindowCanBeSelectedForManualAudioAndScreenRecording() async throws {
+        let event = teamsWindow(id: 68, title: "Meeting join | Microsoft Teams meeting")
+        let chat = teamsWindow(id: 69, title: "Chat | Microsoft Teams")
+        let fixture = makeFixture(
+            provider: .normal,
+            windows: [event, chat],
+            autoMeetingEnabled: true
+        )
+        await selectTeams(in: fixture)
+        XCTAssertEqual(fixture.model.teamsScreenCaptureCandidates.map(\.identity), [event.identity])
+        XCTAssertEqual(fixture.model.teamsScreenStatusText, TeamsScreenStatusText.waiting)
+
+        let candidate = try XCTUnwrap(fixture.model.teamsScreenCaptureCandidates.first)
+        await fixture.model.selectTeamsScreenCaptureWindow(candidate.identity)
+        for _ in 0..<3 {
+            await fixture.model.refreshTeamsScreenCaptureNow()
+        }
+        XCTAssertEqual(fixture.model.teamsAutoMeetingState, .waitingForMeeting)
+        XCTAssertEqual(fixture.model.teamsScreenStatusText, TeamsScreenStatusText.ready)
+
+        await startManualRecording(in: fixture)
+        await waitUntil { !fixture.model.isCaptureLifecycleWorking }
+        await fixture.model.setTeamsScreenCaptureRequested(true)
+
+        XCTAssertEqual(fixture.source.videoTargets.compactMap { $0 }.last, event.identity)
+        XCTAssertEqual(fixture.model.teamsScreenStatusText, TeamsScreenStatusText.awaitingFrames)
+        XCTAssertTrue(fixture.engine.isSystemCaptureConnected)
+        fixture.source.emit(try AudioFrameBlock.stereo(
+            source: .system,
+            startFrame: 0,
+            left: [0.2, 0.2, 0.2, 0.2],
+            right: [0.2, 0.2, 0.2, 0.2]
+        ))
+        await waitUntil { !fixture.engine.systemLevel.isSilent }
+        XCTAssertEqual(fixture.source.startCount, 1)
         fixture.model.startOrStop()
         await waitUntil { !fixture.engine.isRecording }
     }
@@ -822,10 +863,10 @@ final class AppModelScreenCaptureTests: XCTestCase {
         let selectedFolder = temporaryFolder().appendingPathComponent("External", isDirectory: true)
         fixture.model.setOutputFolder(selectedFolder)
 
-        fixture.model.startOrStop()
+        await startManualRecording(in: fixture)
         await waitUntil { fixture.engine.isRecording }
 
-        XCTAssertEqual(provider.queriedURLs, [fixture.pendingRoot])
+        XCTAssertEqual(provider.queriedURLs, [fixture.pendingRoot, fixture.pendingRoot])
         fixture.model.startOrStop()
         await waitUntil { !fixture.engine.isRecording }
     }
@@ -834,7 +875,7 @@ final class AppModelScreenCaptureTests: XCTestCase {
         let provider = StorageCapacityTestProvider(results: [.success(512 * mebibyte)])
         let fixture = makeFixture(provider: provider)
 
-        fixture.model.startOrStop()
+        await startManualRecording(in: fixture)
         await waitUntil { fixture.engine.isRecording }
 
         XCTAssertFalse(fixture.model.isScreenCaptureAllowedByStorage)
@@ -865,6 +906,438 @@ final class AppModelScreenCaptureTests: XCTestCase {
         )
     }
 
+    func testManualPreflightReadyStartsExistingPipeline() async throws {
+        let fixture = makeFixture(provider: .normal, emitSignalOnStart: true)
+        try await fixture.engine.startMonitoring(
+            selection: .allSystemAudio,
+            microphoneUID: "test-microphone"
+        )
+        await waitUntil {
+            !fixture.engine.systemLevel.isSilent && !fixture.engine.micLevel.isSilent
+        }
+
+        await startManualRecording(in: fixture)
+        await waitUntil { fixture.engine.isRecording }
+
+        XCTAssertEqual(fixture.source.startCount, 1)
+        fixture.model.startOrStop()
+        await waitUntil { !fixture.engine.isRecording }
+    }
+
+    func testManualPreflightWarningRequiresMatchingStartAnyway() async throws {
+        let fixture = makeFixture(
+            provider: .normal,
+            automaticallyConfirmPreflightWarnings: false
+        )
+
+        fixture.model.startOrStop()
+        await waitUntil {
+            if case .warning = fixture.model.recordingPreflightState { return true }
+            return false
+        }
+        XCTAssertEqual(fixture.source.startCount, 0)
+
+        guard case let .warning(request, _) = fixture.model.recordingPreflightState else {
+            return XCTFail("Expected warning")
+        }
+        fixture.model.confirmRecordingPreflight(requestID: request.id)
+        await waitUntil { fixture.engine.isRecording }
+        XCTAssertEqual(fixture.source.startCount, 1)
+
+        fixture.model.startOrStop()
+        await waitUntil { !fixture.engine.isRecording }
+    }
+
+    func testManualPreflightCancelStartsNothing() async throws {
+        let fixture = makeFixture(
+            provider: .normal,
+            automaticallyConfirmPreflightWarnings: false
+        )
+
+        fixture.model.startOrStop()
+        await waitUntil {
+            if case .warning = fixture.model.recordingPreflightState { return true }
+            return false
+        }
+        guard let requestID = fixture.model.recordingPreflightState.requestID else {
+            return XCTFail("Expected a preflight request")
+        }
+
+        fixture.model.cancelRecordingPreflight(requestID: requestID)
+        await waitUntil { fixture.model.recordingPreflightState == .idle }
+        XCTAssertFalse(fixture.engine.isRecording)
+        XCTAssertEqual(fixture.source.startCount, 0)
+    }
+
+    func testManualPreflightStaleWarningCannotStartAfterConfigurationChange() async throws {
+        let fixture = makeFixture(
+            provider: .normal,
+            automaticallyConfirmPreflightWarnings: false
+        )
+
+        fixture.model.startOrStop()
+        await waitUntil {
+            if case .warning = fixture.model.recordingPreflightState { return true }
+            return false
+        }
+        guard case let .warning(request, _) = fixture.model.recordingPreflightState else {
+            return XCTFail("Expected warning")
+        }
+
+        fixture.model.setOutputFolder(temporaryFolder())
+        XCTAssertEqual(fixture.model.recordingPreflightState, .idle)
+        fixture.model.confirmRecordingPreflight(requestID: request.id)
+        await Task.yield()
+
+        XCTAssertFalse(fixture.engine.isRecording)
+        XCTAssertEqual(fixture.source.startCount, 0)
+    }
+
+    func testManualPreflightStaleWarningCannotStartAfterReconnect() async throws {
+        let fixture = makeFixture(
+            provider: .normal,
+            automaticallyConfirmPreflightWarnings: false
+        )
+        fixture.model.captureSelection = .init(
+            mode: .selectedApplication,
+            selectedBundleIdentifier: teamsApplication.bundleIdentifier
+        )
+        fixture.model.availableCaptureApplications = [teamsApplication]
+        fixture.model.resolvedCaptureSelection = .application(teamsApplication)
+        fixture.model.refreshCaptureApplications()
+        await waitUntil {
+            fixture.engine.isMonitoring && !fixture.model.isCaptureLifecycleWorking
+        }
+
+        fixture.source.emit(
+            .applicationDisconnected(teamsApplication.bundleIdentifier)
+        )
+        await waitUntil { fixture.model.canReconnect }
+        // Keep the preflight snapshot warning-only while reconnect owns the
+        // already-disconnected capture lifecycle.
+        fixture.model.resolvedCaptureSelection = .application(teamsApplication)
+
+        fixture.model.startOrStop()
+        await waitUntil {
+            if case .warning = fixture.model.recordingPreflightState { return true }
+            return false
+        }
+        guard case let .warning(request, _) = fixture.model.recordingPreflightState else {
+            return XCTFail("Expected warning")
+        }
+        let startCountBeforeReconnect = fixture.source.startCount
+
+        fixture.source.pauseReconnect = true
+        fixture.model.reconnectSelectedApplication()
+        await fixture.source.waitForReconnect()
+
+        XCTAssertEqual(fixture.model.recordingPreflightState, .idle)
+        fixture.model.confirmRecordingPreflight(requestID: request.id)
+        await Task.yield()
+        XCTAssertFalse(fixture.engine.isRecording)
+        XCTAssertTrue(fixture.model.activeRecordingReadinessWarnings.isEmpty)
+        XCTAssertEqual(fixture.source.startCount, startCountBeforeReconnect)
+
+        fixture.source.resumeReconnect()
+        await waitUntil {
+            !fixture.model.isCaptureLifecycleWorking &&
+                fixture.model.captureConnectionState == .connected
+        }
+
+        fixture.model.confirmRecordingPreflight(requestID: request.id)
+        await Task.yield()
+
+        XCTAssertFalse(fixture.engine.isRecording)
+        XCTAssertEqual(fixture.source.startCount, startCountBeforeReconnect)
+    }
+
+    func testMutedMicrophoneClearsOnlyItsStartupWarning() async throws {
+        let ticker = RecordingHealthTestTicker()
+        let fixture = makeFixture(provider: .normal, healthTicker: ticker)
+        fixture.model.startOrStop()
+        await waitUntil { fixture.engine.isRecording }
+        await ticker.waitUntilWaiting(for: 1)
+        fixture.model.setRecorderMicMuted(true)
+        await ticker.fire()
+        await ticker.waitUntilWaiting(for: 2)
+        XCTAssertFalse(fixture.model.activeRecordingReadinessWarnings.contains {
+            [.microphoneSignalUnavailable, .microphoneSilent].contains($0.code)
+        })
+        XCTAssertTrue(fixture.model.activeRecordingReadinessWarnings.contains { $0.code == .systemAudioSignalUnavailable })
+        fixture.model.startOrStop()
+        await waitUntil { !fixture.engine.isRecording }
+    }
+
+    func testStartupSignalWarningsClearWhenLiveSignalsRecover() async throws {
+        let ticker = RecordingHealthTestTicker()
+        let fixture = makeFixture(provider: .normal, healthTicker: ticker)
+        fixture.model.startOrStop()
+        await waitUntil { fixture.engine.isRecording }
+        await ticker.waitUntilWaiting(for: 1)
+        XCTAssertTrue(fixture.model.activeRecordingReadinessWarnings.contains { $0.code == .systemAudioSignalUnavailable })
+        for source in [AudioSourceKind.system, .microphone] {
+            fixture.source.emit(try AudioFrameBlock.stereo(source: source, startFrame: 0,
+                left: [0.2, 0.2, 0.2, 0.2], right: [0.2, 0.2, 0.2, 0.2]))
+        }
+        await waitUntil { !fixture.engine.systemLevel.isSilent && !fixture.engine.micLevel.isSilent }
+        await ticker.fire()
+        await ticker.waitUntilWaiting(for: 2)
+        XCTAssertFalse(fixture.model.activeRecordingReadinessWarnings.contains {
+            [.microphoneSignalUnavailable, .microphoneSilent, .systemAudioSignalUnavailable, .systemAudioSilent].contains($0.code)
+        })
+        fixture.model.startOrStop()
+        await waitUntil { !fixture.engine.isRecording }
+    }
+
+    func testManualPreflightWarningsClearAfterStopCompletes() async throws {
+        let fixture = makeFixture(
+            provider: .normal,
+            automaticallyConfirmPreflightWarnings: false
+        )
+
+        fixture.model.startOrStop()
+        await waitUntil {
+            if case .warning = fixture.model.recordingPreflightState { return true }
+            return false
+        }
+        guard case let .warning(request, _) = fixture.model.recordingPreflightState else {
+            return XCTFail("Expected warning")
+        }
+        fixture.model.confirmRecordingPreflight(requestID: request.id)
+        await waitUntil { fixture.engine.isRecording }
+        XCTAssertFalse(fixture.model.activeRecordingReadinessWarnings.isEmpty)
+
+        fixture.source.pauseStop = true
+        fixture.model.startOrStop()
+        await waitUntil { fixture.source.stopCount == 1 }
+
+        XCTAssertTrue(fixture.engine.isRecording)
+        XCTAssertFalse(fixture.model.activeRecordingReadinessWarnings.isEmpty)
+
+        fixture.source.resumeStop()
+        await waitUntil {
+            !fixture.engine.isRecording && !fixture.model.isCaptureLifecycleWorking
+        }
+        XCTAssertTrue(fixture.model.activeRecordingReadinessWarnings.isEmpty)
+    }
+
+    func testSilenceReminderOptInUsesNormalStopOnlyAfterVisibleGrace() async throws {
+        let clock = SilenceTestClock()
+        let ticker = RecordingHealthTestTicker()
+        let fixture = makeFixture(provider: .normal, healthTicker: ticker, silenceClock: { clock.now() })
+        let model = fixture.model
+        XCTAssertFalse(model.silenceReminderEnabled)
+        XCTAssertFalse(model.silenceAutoStopEnabled)
+        XCTAssertEqual(model.silenceReminderMinutes, 5)
+        model.silenceReminderEnabled = true
+        model.silenceAutoStopEnabled = true
+        XCTAssertTrue(fixture.defaults.bool(forKey: "silenceReminderEnabled"))
+        XCTAssertTrue(fixture.defaults.bool(forKey: "silenceAutoStopEnabled"))
+        model.startOrStop()
+        await waitUntil { fixture.engine.isRecording && !model.isCaptureLifecycleWorking }
+        await ticker.waitUntilWaiting(for: 1)
+        func feed(_ t: Int) throws {
+            clock.set(t)
+            for source in [AudioSourceKind.system, .microphone] {
+                fixture.source.emit(try .stereo(source: source, startFrame: Int64(t * 4),
+                                                left: [0, 0, 0, 0], right: [0, 0, 0, 0]))
+            }
+        }
+        for t in 0...300 { try feed(t) }
+        await ticker.fire()
+        await ticker.waitUntilWaiting(for: 2)
+        let first = try XCTUnwrap(model.silenceReminder)
+        XCTAssertEqual(first.secondsLeft, 60)
+
+        // No panel acknowledged visibility. The recording must continue.
+        for t in 301...365 { try feed(t) }
+        await ticker.fire()
+        await ticker.waitUntilWaiting(for: 3)
+        XCTAssertTrue(fixture.engine.isRecording)
+        XCTAssertEqual(model.silenceReminder?.secondsLeft, 60)
+
+        model.isSilenceReminderVisible = { _ in true }
+        for t in 366...425 {
+            try feed(t)
+            await ticker.fire()
+            await ticker.waitUntilWaiting(for: t - 362)
+        }
+        XCTAssertEqual(model.silenceReminder?.secondsLeft, 1)
+        try feed(426)
+        await ticker.fire()
+        await waitUntil { !fixture.engine.isRecording && !model.isCaptureLifecycleWorking }
+        XCTAssertNil(model.silenceReminder)
+        XCTAssertEqual(fixture.source.stopCount, 1)
+    }
+
+    func testStoppingRecordingClearsLiveWarningsBeforeLateHealthTickCanWrite() async throws {
+        let healthTicker = RecordingHealthTestTicker()
+        let fixture = makeFixture(
+            provider: .normal,
+            healthTicker: healthTicker
+        )
+
+        fixture.model.startOrStop()
+        await waitUntil { fixture.engine.isRecording }
+        await healthTicker.waitUntilWaiting(for: 1)
+
+        for frame in [Int64(0), 4, 8] {
+            fixture.source.emit(
+                try AudioFrameBlock.stereo(
+                    source: .microphone,
+                    startFrame: frame,
+                    left: [1, 1, 1, 1],
+                    right: [1, 1, 1, 1]
+                )
+            )
+        }
+        await waitUntil { fixture.engine.clippingEventCount == 3 }
+
+        await healthTicker.fire()
+        await waitUntil { !fixture.model.liveRecordingWarnings.isEmpty }
+        await healthTicker.waitUntilWaiting(for: 2)
+
+        fixture.source.pauseStop = true
+        fixture.model.startOrStop()
+        await waitUntil { fixture.source.stopCount == 1 }
+
+        XCTAssertTrue(fixture.engine.isRecording)
+        XCTAssertTrue(fixture.model.liveRecordingWarnings.isEmpty)
+
+        await healthTicker.fire()
+        await Task.yield()
+        let requestedTicks = await healthTicker.requestedTickCount()
+        XCTAssertEqual(requestedTicks, 2)
+        XCTAssertTrue(fixture.model.liveRecordingWarnings.isEmpty)
+
+        fixture.source.resumeStop()
+        await waitUntil {
+            !fixture.engine.isRecording && !fixture.model.isCaptureLifecycleWorking
+        }
+    }
+
+    func testManualPreflightDestinationUnavailableCanStartAnyway() async throws {
+        let fixture = makeFixture(
+            provider: .normal,
+            destinationState: .unavailable,
+            automaticallyConfirmPreflightWarnings: false
+        )
+
+        fixture.model.startOrStop()
+        await waitUntil {
+            if case .warning = fixture.model.recordingPreflightState { return true }
+            return false
+        }
+        guard case let .warning(request, issues) = fixture.model.recordingPreflightState else {
+            return XCTFail("Expected warning")
+        }
+        XCTAssertTrue(issues.contains { $0.code == .destinationUnavailable })
+        XCTAssertEqual(fixture.source.startCount, 0)
+
+        fixture.model.confirmRecordingPreflight(requestID: request.id)
+        await waitUntil { fixture.engine.isRecording }
+        XCTAssertEqual(fixture.source.startCount, 1)
+
+        fixture.model.startOrStop()
+        await waitUntil { !fixture.engine.isRecording }
+    }
+
+    func testManualPreflightCriticalStorageBlocksAndCreatesNothing() async throws {
+        let provider = StorageCapacityTestProvider(
+            results: [.success((256 * mebibyte) - 1)]
+        )
+        let fixture = makeFixture(provider: provider)
+
+        fixture.model.startOrStop()
+        await waitUntil {
+            if case .blocked = fixture.model.recordingPreflightState { return true }
+            return false
+        }
+
+        guard case let .blocked(_, issues) = fixture.model.recordingPreflightState else {
+            return XCTFail("Expected blocked preflight")
+        }
+        XCTAssertEqual(issues.map(\.code), [.localStorageCritical])
+        XCTAssertEqual(
+            fixture.model.statusMessage,
+            "Recording cannot start: less than 256 MB available."
+        )
+        XCTAssertFalse(fixture.engine.isRecording)
+        XCTAssertEqual(fixture.source.startCount, 0)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: fixture.pendingRoot.path), [])
+        XCTAssertTrue(fixture.model.recoveryCenterSnapshot.items.isEmpty)
+    }
+
+    func testManualPreflightCapacityUnavailableBlocksButSignalUnavailableWarns() async throws {
+        let unavailableFixture = makeFixture(
+            provider: StorageCapacityTestProvider(
+                results: [.failure(StorageTestError.unavailable)]
+            )
+        )
+        unavailableFixture.model.startOrStop()
+        await waitUntil {
+            if case .blocked = unavailableFixture.model.recordingPreflightState { return true }
+            return false
+        }
+        guard case let .blocked(_, blockedIssues) = unavailableFixture.model.recordingPreflightState else {
+            return XCTFail("Expected blocked preflight")
+        }
+        XCTAssertEqual(blockedIssues.map(\.code), [.storageUnavailable])
+        XCTAssertEqual(unavailableFixture.source.startCount, 0)
+
+        let signalFixture = makeFixture(
+            provider: .normal,
+            automaticallyConfirmPreflightWarnings: false
+        )
+        signalFixture.model.startOrStop()
+        await waitUntil {
+            if case .warning = signalFixture.model.recordingPreflightState { return true }
+            return false
+        }
+        guard case let .warning(_, warningIssues) = signalFixture.model.recordingPreflightState else {
+            return XCTFail("Expected warning preflight")
+        }
+        XCTAssertTrue(warningIssues.contains { $0.code == .microphoneSignalUnavailable })
+        XCTAssertTrue(warningIssues.contains { $0.code == .systemAudioSignalUnavailable })
+        XCTAssertEqual(signalFixture.source.startCount, 0)
+    }
+
+    func testManualPreflightLifecycleBusyBlocks() async throws {
+        let fixture = makeFixture(
+            provider: .normal,
+            automaticallyConfirmPreflightWarnings: false
+        )
+        fixture.source.pauseNextStart = true
+
+        fixture.model.startOrStop()
+        await waitUntil {
+            if case .warning = fixture.model.recordingPreflightState { return true }
+            return false
+        }
+        guard case let .warning(request, _) = fixture.model.recordingPreflightState else {
+            return XCTFail("Expected warning")
+        }
+        fixture.model.confirmRecordingPreflight(requestID: request.id)
+        await fixture.source.waitForPausedStart()
+        XCTAssertTrue(fixture.model.isCaptureLifecycleWorking)
+
+        fixture.model.startOrStop()
+        await waitUntil {
+            if case .blocked = fixture.model.recordingPreflightState { return true }
+            return false
+        }
+        guard case let .blocked(_, issues) = fixture.model.recordingPreflightState else {
+            return XCTFail("Expected blocked preflight")
+        }
+        XCTAssertEqual(issues.map(\.code), [.lifecycleBusy])
+        XCTAssertEqual(fixture.source.startCount, 1)
+
+        fixture.source.resumeStart()
+        await waitUntil { fixture.engine.isRecording }
+        fixture.model.startOrStop()
+        await waitUntil { !fixture.engine.isRecording }
+    }
+
     func testTestRecordingAlsoPreflightsAndRefusesBelowAudioSafetyThreshold() async throws {
         let provider = StorageCapacityTestProvider(results: [.success((256 * mebibyte) - 1)])
         let fixture = makeFixture(provider: provider)
@@ -878,21 +1351,18 @@ final class AppModelScreenCaptureTests: XCTestCase {
         XCTAssertEqual(fixture.source.startCount, 0)
     }
 
-    func testProviderErrorWarnsButAllowsRecording() async throws {
+    func testProviderErrorBlocksNewRecordingWithoutStartingSource() async throws {
         let provider = StorageCapacityTestProvider(results: [.failure(StorageTestError.unavailable)])
         let fixture = makeFixture(provider: provider)
 
         fixture.model.startOrStop()
-        await waitUntil { fixture.engine.isRecording }
+        await waitUntil {
+            if case .blocked = fixture.model.recordingPreflightState { return true }
+            return false
+        }
 
-        XCTAssertTrue(fixture.model.isScreenCaptureAllowedByStorage)
-        XCTAssertEqual(
-            fixture.model.storageWarningMessage,
-            "Storage check unavailable: unavailable. Recording can continue."
-        )
-
-        fixture.model.startOrStop()
-        await waitUntil { !fixture.engine.isRecording }
+        XCTAssertFalse(fixture.engine.isRecording)
+        XCTAssertEqual(fixture.source.startCount, 0)
     }
 
     func testRuntimeAudioOnlyDisablesScreenButKeepsAudioRecording() async throws {
@@ -903,7 +1373,7 @@ final class AppModelScreenCaptureTests: XCTestCase {
         ])
         let fixture = makeFixture(provider: provider, ticker: ticker)
 
-        fixture.model.startOrStop()
+        await startManualRecording(in: fixture)
         await waitUntil { fixture.engine.isRecording }
         await ticker.fire()
         await waitUntil { !fixture.model.isScreenCaptureAllowedByStorage }
@@ -919,17 +1389,18 @@ final class AppModelScreenCaptureTests: XCTestCase {
         let ticker = StorageTestTicker()
         let provider = StorageCapacityTestProvider(results: [
             .success(6 * gibibyte),
+            .success(6 * gibibyte),
             .success((256 * mebibyte) - 1)
         ])
         let fixture = makeFixture(provider: provider, ticker: ticker)
 
-        fixture.model.startOrStop()
+        await startManualRecording(in: fixture)
         await waitUntil { fixture.engine.isRecording }
         await ticker.fire()
         await waitUntil { !fixture.engine.isRecording }
 
         XCTAssertEqual(fixture.source.stopCount, 1)
-        XCTAssertEqual(fixture.model.statusMessage, "Recording saved locally; publishing")
+        XCTAssertEqual(fixture.model.statusMessage, "Saved locally")
     }
 
     func testRuntimeProviderErrorWarnsAndKeepsRecording() async throws {
@@ -940,7 +1411,7 @@ final class AppModelScreenCaptureTests: XCTestCase {
         ])
         let fixture = makeFixture(provider: provider, ticker: ticker)
 
-        fixture.model.startOrStop()
+        await startManualRecording(in: fixture)
         await waitUntil { fixture.engine.isRecording }
         await ticker.fire()
         await waitUntil {
@@ -953,25 +1424,31 @@ final class AppModelScreenCaptureTests: XCTestCase {
         await waitUntil { !fixture.engine.isRecording }
     }
 
-    func testChangingOutputFolderDuringPreflightStillStartsOnCheckedPendingVolume() async throws {
+    func testChangingOutputFolderInvalidatesStalePreflightAndRechecksPendingVolume() async throws {
         let provider = StorageCapacityTestProvider(results: [
-            .blocked(.success(6 * gibibyte))
+            .blocked(.success(6 * gibibyte)),
+            .success(6 * gibibyte),
+            .success(6 * gibibyte)
         ])
         let fixture = makeFixture(provider: provider)
         let originalFolder = temporaryFolder().appendingPathComponent("Original", isDirectory: true)
         let replacementFolder = temporaryFolder().appendingPathComponent("Replacement", isDirectory: true)
         fixture.model.setOutputFolder(originalFolder)
-
         fixture.model.startOrStop()
         await provider.waitForBlockedRequest()
+        // Changing workspace intentionally invalidates the old preflight. Its
+        // late capacity result must not start a recording with stale intent.
         fixture.model.setOutputFolder(replacementFolder)
         provider.resumeBlockedRequest()
-        await waitUntil { !fixture.model.isCaptureLifecycleWorking }
-
+        await Task.yield()
+        XCTAssertFalse(fixture.engine.isRecording)
+        XCTAssertEqual(fixture.source.startCount, 0)
+        XCTAssertEqual(fixture.model.recordingPreflightState, .idle)
+        await startManualRecording(in: fixture)
         XCTAssertTrue(fixture.engine.isRecording)
         XCTAssertEqual(fixture.source.startCount, 1)
-        XCTAssertEqual(provider.queriedURLs, [fixture.pendingRoot])
-        XCTAssertEqual(fixture.model.statusMessage, "Recording")
+        XCTAssertEqual(provider.queriedURLs, Array(repeating: fixture.pendingRoot, count: 3))
+        XCTAssertEqual(fixture.model.outputFolder, replacementFolder)
         fixture.model.startOrStop()
         await waitUntil { !fixture.engine.isRecording }
     }
@@ -979,7 +1456,8 @@ final class AppModelScreenCaptureTests: XCTestCase {
     func testLateOldStorageResultCannotStopNewRecordingOrReplaceItsStatus() async throws {
         let ticker = StorageTestTicker()
         let provider = StorageCapacityTestProvider(results: [
-            .success(6 * gibibyte),
+            .success(6 * gibibyte), // Preflight.
+            .success(6 * gibibyte), // Admission; blocked result belongs to the runtime monitor.
             .blocked(.success((256 * mebibyte) - 1)),
             .success(6 * gibibyte)
         ])
@@ -1011,7 +1489,8 @@ final class AppModelScreenCaptureTests: XCTestCase {
 
     func testNewRecordingResetsStorageScreenAllowanceAfterPriorAudioOnlyRecording() async throws {
         let provider = StorageCapacityTestProvider(results: [
-            .success(512 * mebibyte),
+            .success(512 * mebibyte), // Preflight.
+            .success(512 * mebibyte), // Admission for the same audio-only session.
             .success(6 * gibibyte)
         ])
         let fixture = makeFixture(provider: provider)
@@ -1108,6 +1587,39 @@ final class AppModelScreenCaptureTests: XCTestCase {
         XCTAssertTrue(fixture.engine.isRecording)
         fixture.model.startOrStop()
         await waitUntil { !fixture.engine.isRecording }
+    }
+
+    func testEngineInitiatedStopAlsoProtectsQuitWhileFinalizing() async {
+        let fixture = makeFixture(provider: .normal)
+        await startManualRecording(in: fixture)
+        await waitUntil { !fixture.model.isCaptureLifecycleWorking }
+        fixture.source.pauseStop = true
+        let stop = Task { await fixture.engine.stop() }
+        await waitUntil { fixture.engine.isStopping }
+        XCTAssertTrue(fixture.model.isFinalizingRecording)
+        XCTAssertEqual(fixture.model.terminationState, .finalizing)
+        fixture.source.resumeStop()
+        _ = await stop.value
+        XCTAssertFalse(fixture.model.isFinalizingRecording)
+    }
+
+    func testUncertainMicrophoneShowsWarningWithoutStoppingAndClearsItAfterStop() async {
+        let old = microphone(id: 1, uid: "mic-a")
+        let replacement = microphone(id: 2, uid: "mic-b")
+        let fixture = makeFixture(provider: .normal, inputDevices: { [old, replacement] }, persistedMicrophoneUID: old.uid)
+        fixture.source.supportsLiveMicrophoneSwitch = true
+        fixture.source.microphoneSwitchOutcomes = [.configurationUncertain(requestedUID: replacement.uid)]
+        await startManualRecording(in: fixture)
+        await waitUntil { !fixture.model.isCaptureLifecycleWorking }
+        fixture.model.selectMicrophone(replacement)
+        await waitUntil { fixture.model.microphoneSwitchMessage != nil }
+        XCTAssertNil(fixture.model.selectedMicDevice)
+        XCTAssertNil(fixture.model.selectedMicrophoneUID)
+        XCTAssertTrue(fixture.engine.isRecording)
+        XCTAssertTrue(fixture.model.microphoneSwitchMessage?.contains("could not be restored") == true)
+        fixture.model.startOrStop()
+        await waitUntil { !fixture.engine.isRecording }
+        XCTAssertNil(fixture.model.microphoneSwitchMessage)
     }
 
     func testUnavailableLiveMicrophoneKeepsOldSelectionAndRecording() async {
@@ -1225,6 +1737,11 @@ final class AppModelScreenCaptureTests: XCTestCase {
         autoMeetingEnabled: Bool = false,
         inputDevices: (() -> [AudioDevice])? = nil,
         persistedMicrophoneUID: String? = nil,
+        destinationState: RecordingDestinationState = .ready,
+        emitSignalOnStart: Bool = false,
+        healthTicker: RecordingHealthTestTicker? = nil,
+        silenceClock: @escaping @Sendable () -> TimeInterval = { RecordingSilenceClock.now },
+        automaticallyConfirmPreflightWarnings: Bool = true,
         disconnectCleanupScheduler: @escaping (
             @escaping @MainActor @Sendable () async -> Void
         ) -> Void = { operation in
@@ -1236,17 +1753,24 @@ final class AppModelScreenCaptureTests: XCTestCase {
         try? FileManager.default.createDirectory(at: storageRoot, withIntermediateDirectories: true)
         addTeardownBlock { try? FileManager.default.removeItem(at: storageRoot) }
         let appPaths = AppPaths(homeDirectory: storageRoot, applicationSupportRoot: storageRoot)
+        try? FileManager.default.createDirectory(
+            at: appPaths.pendingRecordingsDirectory,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
         let destinationStore = ScreenCaptureDestinationStore(
-            url: storageRoot.appendingPathComponent("Destination", isDirectory: true)
+            url: storageRoot.appendingPathComponent("Destination", isDirectory: true),
+            state: destinationState
         )
         let publication = ScreenCapturePublicationCoordinator()
         let source = StorageTestCaptureSource()
+        source.emitSignalOnStart = emitSignalOnStart
         source.windows = windows
         source.applications = [teamsApplication]
         let engine = RecordingEngine(
             captureSource: source,
             writerFactory: { _ in StorageTestWriter() },
-            mixerBlockFrames: 4
+            mixerBlockFrames: 4, silenceClock: silenceClock
         )
         let suiteName = "AppModelScreenCaptureTests.\(UUID().uuidString)"
         defaultsSuiteNames.append(suiteName)
@@ -1267,6 +1791,14 @@ final class AppModelScreenCaptureTests: XCTestCase {
             manufacturer: "Tests",
             channelCount: 1
         )
+        let recordingHealthTick: @Sendable () async -> Void
+        if let healthTicker {
+            recordingHealthTick = { await healthTicker.waitForTick() }
+        } else {
+            recordingHealthTick = {
+                try? await Task.sleep(for: .seconds(1))
+            }
+        }
         let model = AppModel(
             defaults: defaults,
             appPaths: appPaths,
@@ -1280,18 +1812,32 @@ final class AppModelScreenCaptureTests: XCTestCase {
             volumeCapacityProvider: provider,
             storagePolicy: RecordingStoragePolicy(),
             storageMonitorTick: { await ticker.waitForTick() },
+            recordingHealthTick: recordingHealthTick,
             teamsScreenRefreshTick: { await teamsTicker.waitForTick() },
             teamsScreenDisconnectCleanupScheduler:
                 disconnectCleanupScheduler
         )
         model.systemAudioPermission = .granted
         model.microphonePermission = .granted
+        let warningAutoConfirmation: AnyCancellable?
+        if automaticallyConfirmPreflightWarnings {
+            warningAutoConfirmation = model.$recordingPreflightState.sink { [weak model] state in
+                guard case let .warning(request, _) = state else { return }
+                Task { @MainActor [weak model] in
+                    model?.confirmRecordingPreflight(requestID: request.id)
+                }
+            }
+        } else {
+            warningAutoConfirmation = nil
+        }
         return StorageFixture(
             model: model,
             engine: engine,
             source: source,
             defaults: defaults,
-            pendingRoot: appPaths.pendingRecordingsDirectory
+            pendingRoot: appPaths.pendingRecordingsDirectory,
+            healthTicker: healthTicker,
+            warningAutoConfirmation: warningAutoConfirmation
         )
     }
 
@@ -1374,6 +1920,20 @@ final class AppModelScreenCaptureTests: XCTestCase {
         XCTFail("Condition was not reached", file: file, line: line)
     }
 
+    private func startManualRecording(
+        in fixture: StorageFixture,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) async {
+        fixture.model.startOrStop()
+        await waitUntil({
+            if case let .warning(request, _) = fixture.model.recordingPreflightState {
+                fixture.model.confirmRecordingPreflight(requestID: request.id)
+            }
+            return fixture.engine.isRecording
+        }, file: file, line: line)
+    }
+
     private let gibibyte: Int64 = 1_024 * 1_024 * 1_024
     private let mebibyte: Int64 = 1_024 * 1_024
 }
@@ -1416,10 +1976,15 @@ private struct StorageFixture {
     let source: StorageTestCaptureSource
     let defaults: UserDefaults
     let pendingRoot: URL
+    let healthTicker: RecordingHealthTestTicker?
+    let warningAutoConfirmation: AnyCancellable?
 }
 
 @MainActor
 private final class ScreenCapturePublicationCoordinator: RecordingPublicationCoordinating {
+    func recordCaptureStart(_ request: RecordingPublicationRequest) throws {}
+    func recoverStoppedCapture(_ id: UUID) {}
+
     var presentation = RecordingPublicationPresentation(stateText: "Up to date", pendingCount: 0, waitingCount: 0, needsAttentionCount: 0)
     var onPresentationChange: ((RecordingPublicationPresentation) -> Void)?
     var recoveryCenterSnapshot = RecoveryCenterSnapshot(
@@ -1427,7 +1992,7 @@ private final class ScreenCapturePublicationCoordinator: RecordingPublicationCoo
         items: []
     )
     var onRecoveryCenterSnapshotChange: ((RecoveryCenterSnapshot) -> Void)?
-    var onCompleted: ((RecordingPublicationCompleted) -> Void)?
+    var onCompleted: ((RecordingPublicationCompleted) throws -> Void)?
     func enqueue(_: RecordingPublicationRequest) {}
     func resume() {}
     func retryNow() {}
@@ -1437,9 +2002,13 @@ private final class ScreenCapturePublicationCoordinator: RecordingPublicationCoo
 private final class ScreenCaptureDestinationStore: RecordingDestinationStoring {
     let identity = RecordingDestinationIdentity(id: UUID())
     let url: URL
-    init(url: URL) { self.url = url }
+    let state: RecordingDestinationState
+    init(url: URL, state: RecordingDestinationState = .ready) {
+        self.url = url
+        self.state = state
+    }
     var currentIdentity: RecordingDestinationIdentity? { identity }
-    func restore(defaultURL _: URL) -> RecordingDestinationSelection { .init(identity: identity, url: url, state: .ready) }
+    func restore(defaultURL _: URL) -> RecordingDestinationSelection { .init(identity: identity, url: url, state: state) }
     func save(_: URL) throws {}
     func access(identity _: RecordingDestinationIdentity) throws -> RecordingDestinationAccess { .init(url: url, close: {}) }
     func prune(keeping _: Set<RecordingDestinationIdentity>) {}
@@ -1460,12 +2029,16 @@ private final class StorageCapacityTestProvider: VolumeCapacityProviding, @unche
 
     private let lock = NSLock()
     private var results: [Result]
+    private var fallbackResult: Result = .success(6 * 1_024 * 1_024 * 1_024)
     private var blockedSemaphore: DispatchSemaphore?
     private let blockedRequestSemaphore = DispatchSemaphore(value: 0)
     private(set) var queriedURLs: [URL] = []
 
     init(results: [Result]) {
         self.results = results
+        if let last = results.last {
+            fallbackResult = last
+        }
     }
 
     static var normal: StorageCapacityTestProvider {
@@ -1475,7 +2048,13 @@ private final class StorageCapacityTestProvider: VolumeCapacityProviding, @unche
     func availableBytes(onVolumeContaining url: URL) throws -> Int64 {
         lock.lock()
         queriedURLs.append(url)
-        let result = results.removeFirst()
+        let result: Result
+        if results.isEmpty {
+            result = fallbackResult
+        } else {
+            result = results.removeFirst()
+            fallbackResult = result
+        }
         if case .blocked = result {
             let semaphore = DispatchSemaphore(value: 0)
             blockedSemaphore = semaphore
@@ -1532,6 +2111,38 @@ private actor StorageTestTicker {
     }
 }
 
+private final class SilenceTestClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var time: TimeInterval = 0
+    func now() -> TimeInterval { lock.withLock { time } }
+    func set(_ value: Int) { lock.withLock { time = Double(value) } }
+}
+
+private actor RecordingHealthTestTicker {
+    private var continuations: [CheckedContinuation<Void, Never>] = []
+    private var requestedTicks = 0
+
+    func waitForTick() async {
+        requestedTicks += 1
+        await withCheckedContinuation { continuations.append($0) }
+    }
+
+    func waitUntilWaiting(for count: Int) async {
+        while requestedTicks < count {
+            await Task.yield()
+        }
+    }
+
+    func fire() {
+        guard !continuations.isEmpty else { return }
+        continuations.removeFirst().resume()
+    }
+
+    func requestedTickCount() -> Int {
+        requestedTicks
+    }
+}
+
 private actor TeamsScreenTestTicker {
     private var continuations: [CheckedContinuation<Void, Never>] = []
     private var pendingTicks = 0
@@ -1556,6 +2167,8 @@ private actor TeamsScreenTestTicker {
 private final class StorageTestCaptureSource: CaptureSourceProtocol {
     let screenVideoFormat = ScreenVideoFormat(width: 1_600, height: 900, pixelFormat: 0)
     var supportsLiveMicrophoneSwitch = false
+    var emitSignalOnStart = false
+    var pauseNextStart = false
     var pauseMicrophoneSwitches = false
     var microphoneSwitchOutcomes: [MicrophoneSwitchOutcome] = []
     private(set) var microphoneSwitchRequests: [String?] = []
@@ -1570,6 +2183,7 @@ private final class StorageTestCaptureSource: CaptureSourceProtocol {
     var pauseReconnect = false
     var pauseStop = false
     private(set) var videoTargets: [TeamsWindowIdentity?] = []
+    private var onAudio: ((AudioFrameBlock) -> Void)?
     private var onEvent: ((CaptureEvent) -> Void)?
     private var teamsRefreshContinuation: CheckedContinuation<Void, Never>?
     private var teamsRefreshWaiters: [CheckedContinuation<Void, Never>] = []
@@ -1578,6 +2192,8 @@ private final class StorageTestCaptureSource: CaptureSourceProtocol {
     private var reconnectContinuation: CheckedContinuation<Void, Never>?
     private var reconnectWaiters: [CheckedContinuation<Void, Never>] = []
     private var stopContinuation: CheckedContinuation<Void, Never>?
+    private var startContinuation: CheckedContinuation<Void, Never>?
+    private var startWaiters: [CheckedContinuation<Void, Never>] = []
     private var microphoneSwitchContinuations: [
         CheckedContinuation<MicrophoneSwitchOutcome, Never>
     ] = []
@@ -1588,6 +2204,8 @@ private final class StorageTestCaptureSource: CaptureSourceProtocol {
     }
 
     func refreshContent() async throws -> [CaptureApplication] { applications }
+    var processAudio = TeamsProcessAudioActivity.unknown
+    func teamsAudioActivity(processID: pid_t) async -> TeamsProcessAudioActivity { processAudio }
     func refreshTeamsWindows() async throws -> [TeamsWindowSnapshot] {
         teamsRefreshCount += 1
         if pauseNextTeamsRefresh {
@@ -1599,9 +2217,11 @@ private final class StorageTestCaptureSource: CaptureSourceProtocol {
     }
     func reconnect(selection _: ResolvedCaptureSelection) async throws {
         if pauseReconnect {
-            reconnectWaiters.forEach { $0.resume() }
-            reconnectWaiters.removeAll()
-            await withCheckedContinuation { reconnectContinuation = $0 }
+            await withCheckedContinuation { continuation in
+                reconnectContinuation = continuation
+                reconnectWaiters.forEach { $0.resume() }
+                reconnectWaiters.removeAll()
+            }
         }
     }
     func updateVideoTarget(_ target: TeamsWindowIdentity?) async throws -> CaptureFilterRevision {
@@ -1635,12 +2255,24 @@ private final class StorageTestCaptureSource: CaptureSourceProtocol {
     func start(
         selection _: ResolvedCaptureSelection,
         microphoneUID _: String?,
-        onAudio _: @escaping (AudioFrameBlock) -> Void,
+        onAudio: @escaping (AudioFrameBlock) -> Void,
         onVideo _: @escaping (ScreenVideoFrame) -> Void,
         onEvent: @escaping (CaptureEvent) -> Void
     ) async throws {
         startCount += 1
+        self.onAudio = onAudio
         self.onEvent = onEvent
+        if emitSignalOnStart {
+            let samples = Array(repeating: Float(0.25), count: 16)
+            onAudio(try! .stereo(source: .system, startFrame: 0, left: samples, right: samples))
+            onAudio(try! .stereo(source: .microphone, startFrame: 0, left: samples, right: samples))
+        }
+        if pauseNextStart {
+            pauseNextStart = false
+            startWaiters.forEach { $0.resume() }
+            startWaiters.removeAll()
+            await withCheckedContinuation { startContinuation = $0 }
+        }
     }
     func stop() async {
         stopCount += 1
@@ -1675,6 +2307,16 @@ private final class StorageTestCaptureSource: CaptureSourceProtocol {
         await withCheckedContinuation { reconnectWaiters.append($0) }
     }
 
+    func waitForPausedStart() async {
+        if startContinuation != nil { return }
+        await withCheckedContinuation { startWaiters.append($0) }
+    }
+
+    func resumeStart() {
+        startContinuation?.resume()
+        startContinuation = nil
+    }
+
     func resumeReconnect() {
         pauseReconnect = false
         reconnectContinuation?.resume()
@@ -1696,6 +2338,10 @@ private final class StorageTestCaptureSource: CaptureSourceProtocol {
 
     func emit(_ event: CaptureEvent) {
         onEvent?(event)
+    }
+
+    func emit(_ block: AudioFrameBlock) {
+        onAudio?(block)
     }
 }
 

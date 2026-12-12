@@ -21,21 +21,23 @@ final class RecorderVisualStyleTests: XCTestCase {
         XCTAssertEqual(stops[2].blue, 0x63)
     }
 
-    func testSidebarWarningTokenRemainsReadableAcrossEveryGradientStop() {
+    func testSidebarBrandGlyphIsReadableAcrossEveryGradientStop() {
         for background in RecorderVisualStyle.sidebarGradientStops {
             XCTAssertGreaterThanOrEqual(
                 contrastRatio(
-                    RecorderVisualStyle.sidebarWarningText,
+                    .init(red: 255, green: 255, blue: 255),
                     background
                 ),
                 4.5,
-                "Sidebar warning text must remain readable over \(background.hexToken)"
+                "Sidebar waveform must remain readable over \(background.hexToken)"
             )
         }
     }
 
-    func testSidebarUsesLocalDarkSemanticAppearance() {
-        XCTAssertEqual(RecorderSidebar.semanticColorScheme, .dark)
+    func testSidebarIdentifiesTheInstalledAppVersionAndBuild() {
+        XCTAssertEqual(RecorderSidebar.versionLabel(executable: "LocalMeetingRecorder", version: "0.2.0", build: "392"), "0.2.0 · 392")
+        XCTAssertNil(RecorderSidebar.versionLabel(executable: "xctest", version: "27.2", build: "1"))
+        XCTAssertNil(RecorderSidebar.versionLabel(executable: "LocalMeetingRecorder", version: nil, build: "392"))
     }
 
     func testTranscriptAppearanceIsDistinctAcrossSystemSchemes() {

@@ -1,4 +1,5 @@
 import Foundation
+import NaturalLanguage
 
 struct RecordingLibrarySearchDocument: Equatable, Hashable, Sendable {
     static let maximumTranscriptBytes = 4 * 1_024 * 1_024
@@ -88,6 +89,7 @@ struct RecordingLibrarySearchDocument: Equatable, Hashable, Sendable {
 struct RecordingLibraryQuery: Equatable, Sendable {
     let text: String
     let favoritesOnly: Bool
+    private var concepts: [[String]] = []
 
     init(text: String, favoritesOnly: Bool = false) {
         self.text = text.trimmingCharacters(
@@ -96,15 +98,65 @@ struct RecordingLibraryQuery: Equatable, Sendable {
         self.favoritesOnly = favoritesOnly
     }
 
+    /// Resolve concepts once per submitted query on a background executor.
+    /// No meeting text, embeddings or index leaves this Mac.
+    func relatedQuery() async -> Self {
+        let embedding = NLEmbedding.wordEmbedding(for: .english)
+        return includingRelatedTerms { token in
+            guard token.count >= 4, let embedding, embedding.contains(token) else { return [] }
+            return embedding.neighbors(for: token, maximumCount: 4, distanceType: .cosine)
+                .filter { $0.1 <= 0.94 && $0.0.count >= 4 }.map { $0.0 }
+        }
+    }
+
+    func includingRelatedTerms(_ neighbors: (String) -> [String]) -> Self {
+        let words = RecordingLibrarySearchDocument.normalized(text).split(whereSeparator: \.isWhitespace)
+        guard (1...8).contains(words.count) else { return self }
+        var result = self
+        var tokens = words[...]
+        while let word = tokens.popFirst() {
+            var term = String(word)
+            if let next = tokens.first {
+                let phrase = term + " " + next
+                if Self.meetingTerms.contains(where: { $0.contains(phrase) }) {
+                    term = phrase
+                    tokens.removeFirst()
+                }
+            }
+            let alternatives = Self.meetingTerms.first { $0.contains(term) } ?? neighbors(term)
+            result.concepts.append([term] + alternatives.filter { $0 != term })
+        }
+        return result
+    }
+
+    // The English system model has no Chinese neighbours. These meeting
+    // concepts bridge common bilingual searches even without a local model.
+    private static let meetingTerms = [
+        ["migration", "migrate", "cutover", "遷移", "搬遷", "切換"],
+        ["budget", "cost", "pricing", "price", "預算", "成本", "費用", "報價"],
+        ["deadline", "due date", "timeframe", "milestone", "截止", "限期", "死線"],
+        ["timeline", "schedule", "timetable", "時間表", "進度", "日程"],
+        ["delay", "delayed", "postpone", "延期", "延遲"],
+        ["downtime", "outage", "disruption", "中斷", "停機"],
+        ["action", "actions", "follow-up", "follow up", "next steps", "跟進", "待辦"],
+        ["risk", "risks", "concern", "風險", "隱患"],
+        ["approval", "approve", "sign-off", "批准", "審批"],
+        ["contract", "agreement", "合約", "合同"],
+        ["vendor", "supplier", "供應商", "廠商"],
+        ["decision", "decided", "agreed", "決定", "共識"]
+    ]
+
     func filter(_ sessions: [RecordingSession]) -> [RecordingSession] {
         let needle = RecordingLibrarySearchDocument.normalized(text)
         return sessions.filter { session in
             guard !favoritesOnly || session.isFavorite else {
                 return false
             }
-            return needle.isEmpty
-                || session.searchDocument.normalizedText
-                    .contains(needle)
+            let document = session.searchDocument.normalizedText
+            return needle.isEmpty || document.contains(needle)
+                || (!concepts.isEmpty && concepts.allSatisfy { terms in
+                    terms.contains { document.contains($0) }
+                })
         }
     }
 
@@ -114,14 +166,10 @@ struct RecordingLibraryQuery: Equatable, Sendable {
     ) -> String? {
         guard !text.isEmpty else { return nil }
         let transcript = session.searchDocument.transcriptText
-        guard let match = transcript.range(
-            of: text,
-            options: [
-                .caseInsensitive,
-                .diacriticInsensitive,
-                .widthInsensitive
-            ]
-        ) else {
+        let options: String.CompareOptions = [.caseInsensitive, .diacriticInsensitive, .widthInsensitive]
+        let alternatives = concepts.reversed().flatMap { $0 }
+        guard let match = transcript.range(of: text, options: options)
+                ?? alternatives.lazy.compactMap({ transcript.range(of: $0, options: options) }).first else {
             return nil
         }
 

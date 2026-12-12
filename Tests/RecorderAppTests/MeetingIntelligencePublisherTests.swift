@@ -98,8 +98,9 @@ final class MeetingIntelligencePublisherTests: XCTestCase {
         assertGeneratedV2(second.artifact)
     }
 
-    func testManualTitleAndManualClearStoreSuggestionWithoutOverwriting() async throws {
+    func testTeamsTitleManualTitleAndManualClearStoreSuggestionWithoutOverwriting() async throws {
         for metadata in [
+            RecordingSessionMetadata(title: "Scheduled Teams subject", titleOrigin: .teamsMeeting),
             RecordingSessionMetadata(title: "Customer title", titleOrigin: .manual),
             RecordingSessionMetadata(title: nil, titleOrigin: .manual)
         ] {

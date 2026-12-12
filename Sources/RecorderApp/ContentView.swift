@@ -2,11 +2,6 @@ import SwiftUI
 
 struct ContentView: View {
     @ObservedObject private var model: AppModel
-    @ObservedObject private var playbackFeature: PlaybackFeatureModel
-    @State private var autoMeetingPanel:
-        any TeamsAutoMeetingCountdownPresenting
-    @State private var playbackWindow:
-        any PlaybackWindowPresenting
     @State private var navigation = RecorderNavigationState(selection: .record)
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
     private let navigationOverride: Binding<RecorderNavigationState>?
@@ -14,27 +9,9 @@ struct ContentView: View {
     @MainActor
     init(
         model: AppModel,
-        autoMeetingPanelFactory:
-            any TeamsAutoMeetingCountdownPresenterFactory =
-                TeamsAutoMeetingCountdownPanelFactory(),
-        playbackWindowPresenterFactory:
-            any PlaybackWindowPresenterFactory =
-                PlaybackWindowControllerFactory(),
-        // Internal deterministic presentation-test seam. Production passes nil
-        // and ContentView remains the sole owner of its navigation state.
         navigationOverride: Binding<RecorderNavigationState>? = nil
     ) {
         self.model = model
-        _playbackFeature = ObservedObject(
-            wrappedValue: model.playbackFeature
-        )
-        _autoMeetingPanel = State(
-            initialValue: autoMeetingPanelFactory.makePresenter()
-        )
-        _playbackWindow = State(
-            initialValue:
-                playbackWindowPresenterFactory.makePresenter()
-        )
         self.navigationOverride = navigationOverride
     }
 
@@ -44,54 +21,6 @@ struct ContentView: View {
             navigation: workspaceNavigation,
             columnVisibility: $columnVisibility
         )
-        .onChange(
-            of: model.teamsAutoMeetingState,
-            initial: true
-        ) { _, state in
-            if case let .startCountdown(secondsRemaining) = state {
-                autoMeetingPanel.present(
-                    seconds: secondsRemaining,
-                    cancel: model.cancelTeamsAutoMeetingCountdown
-                )
-            } else {
-                autoMeetingPanel.dismiss()
-            }
-        }
-        .onChange(
-            of: playbackFeature.activeSessionID,
-            initial: true
-        ) { _, sessionID in
-            guard sessionID != nil,
-                  let session = playbackFeature.presentation.session else {
-                playbackWindow.dismiss()
-                return
-            }
-            playbackWindow.present(
-                presentation: playbackFeature.presentation,
-                togglePlayback: model.playbackToggle,
-                stopPlayback: {
-                    model.stopPlayback()
-                },
-                seekPlayback: model.seekPlayback,
-                revealRecording: {
-                    model.revealRecording(session)
-                },
-                setVolume: model.setPlaybackVolume,
-                setRate: model.setPlaybackRate
-            )
-        }
-        .onReceive(
-            NotificationCenter.default.publisher(
-                for: NSApplication.willTerminateNotification
-            )
-        ) { _ in
-            autoMeetingPanel.dismiss()
-            playbackWindow.dismiss()
-        }
-        .onDisappear {
-            autoMeetingPanel.dismiss()
-            playbackWindow.dismiss()
-        }
     }
 
     private var workspaceNavigation: Binding<RecorderNavigationState> {
@@ -118,6 +47,20 @@ struct RecorderWorkspaceContent: View {
                 )
         } detail: {
             destinationContent
+                .recorderPageChange(on: navigation.selection)
+                .safeAreaInset(edge: .top, spacing: 0) { PostMeetingInbox(model: model) }
+        }
+        .onPreferenceChange(TranscriptDraftChangedKey.self) { changed in
+            navigation.hasUnsavedTranscript = changed
+        }
+        .alert("Discard transcript changes?", isPresented: Binding(
+            get: { navigation.pendingDestination != nil },
+            set: { if !$0 { navigation.keepEditing() } }
+        )) {
+            Button("Keep Editing", role: .cancel) { navigation.keepEditing() }
+            Button("Discard Changes", role: .destructive) { navigation.discardAndNavigate() }
+        } message: {
+            Text("Save your transcript before leaving Recordings to keep your edits.")
         }
         .navigationSplitViewStyle(.balanced)
         .frame(minWidth: 860, minHeight: 680)
@@ -126,7 +69,7 @@ struct RecorderWorkspaceContent: View {
     private var selection: Binding<RecorderDestination> {
         Binding(
             get: { navigation.selection },
-            set: { navigation.select($0, hasUnsavedChanges: false) }
+            set: { navigation.select($0) }
         )
     }
 
@@ -135,7 +78,7 @@ struct RecorderWorkspaceContent: View {
         switch navigation.selection {
         case .record:
             RecordDashboardView(model: model) {
-                navigation.select(.settings, hasUnsavedChanges: false)
+                navigation.select(.settings)
             }
         case .recordings:
             RecordingsLibraryView(model: model)

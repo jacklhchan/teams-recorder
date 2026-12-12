@@ -1,4 +1,5 @@
 #include "VirtualMicBridge.h"
+#include "../../Sources/VirtualMicBridge/VirtualMicDescriptorBroker.hpp"
 
 #include <algorithm>
 #include <array>
@@ -590,7 +591,7 @@ void testSecondProducerIsRejectedForActiveRegion() {
     CHECK(secondProducer == nullptr);
 }
 
-void testProducerCreateSetsNewSharedMemoryModeToOwnerWriteWorldReadableUnderRestrictiveUmask() {
+void testProducerCreateSetsNewSharedMemoryModeToOwnerOnlyUnderRestrictiveUmask() {
     ScopedBridge bridge(makeUniqueBridgeName("mode-new").c_str());
 
     VMStatus createStatus = VM_STATUS_SYSTEM_ERROR;
@@ -600,15 +601,16 @@ void testProducerCreateSetsNewSharedMemoryModeToOwnerWriteWorldReadableUnderRest
     }
 
     CHECK_STATUS(createStatus, VM_STATUS_OK);
-    expectSharedMemoryMode(bridge.name.c_str(), 0644);
+    expectSharedMemoryMode(bridge.name.c_str(), 0600);
 }
 
 void testProducerCreateRejectsExistingSharedMemoryWithWrongModeWithoutReplacingIt() {
-    const mode_t existingModes[] = {0600, 0666};
+    const mode_t existingModes[] = {0644, 0666};
 
     for (mode_t existingMode : existingModes) {
         ScopedBridge bridge(makeUniqueBridgeName("mode-reuse").c_str());
         cloneAbiValidSharedMemoryWithMode(bridge.name.c_str(), 64U, existingMode);
+        CHECK_STATUS(VMConsumerCreate(bridge.name.c_str(), VM_SAMPLE_RATE, &bridge.consumerA), VM_STATUS_PERMISSION_ERROR);
         expectSharedMemoryMode(bridge.name.c_str(), existingMode);
         const SharedMemoryStat before = sharedMemoryStat(bridge.name.c_str());
 
@@ -859,7 +861,7 @@ void testTruncatedSharedMemoryReturnsAbiMismatchWithoutSignal() {
     int fd = -1;
     {
         ScopedUmask permissive(0);
-        fd = shm_open(name.c_str(), O_RDWR | O_CREAT | O_EXCL, 0644);
+        fd = shm_open(name.c_str(), O_RDWR | O_CREAT | O_EXCL, 0600);
     }
     CHECK(fd >= 0);
     CHECK(ftruncate(fd, 1) == 0);
@@ -896,37 +898,30 @@ void testTruncatedSharedMemoryReturnsAbiMismatchWithoutSignal() {
     CHECK_STATUS(VMSharedMemoryUnlink(name.c_str()), VM_STATUS_OK);
 }
 
+#ifdef VM_BRIDGE_TESTING
 void testDisconnectDuringReadZeroesEntireRequest() {
-    for (uint32_t attempt = 0; attempt < 200U; ++attempt) {
-        ScopedBridge bridge(makeUniqueBridgeName("disconnect-read").c_str());
-        constexpr uint32_t kFrames = 262144U;
-        CHECK_STATUS(VMProducerCreate(bridge.name.c_str(), kFrames, VM_SAMPLE_RATE, &bridge.producer), VM_STATUS_OK);
-        CHECK_STATUS(VMConsumerCreate(bridge.name.c_str(), VM_SAMPLE_RATE, &bridge.consumerA), VM_STATUS_OK);
+    ScopedBridge bridge(makeUniqueBridgeName("disconnect-read").c_str());
+    constexpr uint32_t frames = 32;
+    CHECK_STATUS(VMProducerCreate(bridge.name.c_str(), frames, VM_SAMPLE_RATE, &bridge.producer), VM_STATUS_OK);
+    CHECK_STATUS(VMConsumerCreate(bridge.name.c_str(), VM_SAMPLE_RATE, &bridge.consumerA), VM_STATUS_OK);
+    std::vector<float> input(frames, 0.5F), output(frames, -1.0F);
+    uint32_t written = 0, read = 0;
+    CHECK_STATUS(VMProducerWriteFrames(bridge.producer, input.data(), frames, VM_SAMPLE_RATE, &written), VM_STATUS_OK);
 
-        std::vector<float> input(kFrames, 0.0F);
-        for (uint32_t index = 0; index < kFrames; ++index) {
-            input[index] = static_cast<float>(index + 1U);
-        }
-        uint32_t written = 0;
-        CHECK_STATUS(VMProducerWriteFrames(bridge.producer, input.data(), kFrames, VM_SAMPLE_RATE, &written), VM_STATUS_OK);
-        CHECK(written == kFrames);
-
-        std::vector<float> output(kFrames, -1.0F);
-        uint32_t read = 0;
-        std::atomic<bool> started{false};
-        std::thread reader([&]() {
-            started.store(true, std::memory_order_release);
-            CHECK_STATUS(VMConsumerReadFrames(bridge.consumerA, output.data(), kFrames, VM_SAMPLE_RATE, &read), VM_STATUS_OK);
-        });
-
-        while (!started.load(std::memory_order_acquire)) {
-        }
-        CHECK_STATUS(VMProducerDisconnect(bridge.producer), VM_STATUS_OK);
-        reader.join();
-        CHECK(read == kFrames);
-        expectAllZero(output);
-    }
+    BlockingHookContext barrier;
+    VMBridgeTestSetHook(2U, blockingWriteHook, &barrier);
+    std::thread reader([&]() {
+        CHECK_STATUS(VMConsumerReadFrames(bridge.consumerA, output.data(), frames, VM_SAMPLE_RATE, &read), VM_STATUS_OK);
+    });
+    CHECK(readByte(barrier.ready.readFd) == 1U);
+    CHECK_STATUS(VMProducerDisconnect(bridge.producer), VM_STATUS_OK);
+    writeByte(barrier.resume.writeFd, 1U);
+    reader.join();
+    VMBridgeTestSetHook(2U, nullptr, nullptr);
+    CHECK(read == frames);
+    expectAllZero(output);
 }
+#endif
 
 void testStressDeliversExactOrderedSamplesAcrossWraparound() {
     ScopedBridge bridge(makeUniqueBridgeName("exact-stress").c_str());
@@ -966,7 +961,39 @@ void testStressDeliversExactOrderedSamplesAcrossWraparound() {
 
 } // namespace
 
+void testReadOnlyDescriptorBroker() {
+    const std::string name = makeUniqueBridgeName("fd");
+    const std::string leaf = "test-" + std::to_string(getpid()) + ".sock";
+    const int rw = shm_open(name.c_str(), O_RDWR | O_CREAT | O_EXCL, 0600);
+    CHECK(rw >= 0 && ftruncate(rw, 4096) == 0);
+    const int ro = shm_open(name.c_str(), O_RDONLY, 0);
+    CHECK(ro >= 0 && shm_unlink(name.c_str()) == 0);
+    int lifetime = -1;
+    {
+        vmipc::Broker broker;
+        CHECK(broker.start(dup(ro), geteuid(), geteuid(), leaf.c_str()));
+        const int fd = vmipc::receiveReadDescriptor(geteuid(), &lifetime, leaf.c_str());
+        CHECK(fd >= 0);
+        void *mapping = mmap(nullptr, 4096, PROT_READ, MAP_SHARED, fd, 0);
+        CHECK(mapping != MAP_FAILED);
+        CHECK(munmap(mapping, 4096) == 0);
+        CHECK(mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) == MAP_FAILED);
+        close(fd);
+    }
+    pollfd signal {lifetime, POLLIN, 0};
+    CHECK(poll(&signal, 1, 0) == 1 && signal.revents != 0);
+    close(lifetime);
+    {
+        vmipc::Broker broker;
+        CHECK(broker.start(dup(ro), geteuid(), geteuid() + 1, leaf.c_str()));
+        CHECK(vmipc::receiveReadDescriptor(geteuid(), &lifetime, leaf.c_str()) == -1);
+    }
+    close(ro);
+    close(rw);
+}
+
 int main() {
+    testReadOnlyDescriptorBroker();
     CHECK(vm_c_header_smoke() >= 0);
     testInvalidArgumentsAndSampleRate();
     testEmptyReadZeroFills();
@@ -981,7 +1008,7 @@ int main() {
     testConcurrentStressAndFiniteOutput();
     testConcurrentMuteAndDisconnectPreserveBothTransitions();
     testSecondProducerIsRejectedForActiveRegion();
-    testProducerCreateSetsNewSharedMemoryModeToOwnerWriteWorldReadableUnderRestrictiveUmask();
+    testProducerCreateSetsNewSharedMemoryModeToOwnerOnlyUnderRestrictiveUmask();
     testProducerCreateRejectsExistingSharedMemoryWithWrongModeWithoutReplacingIt();
     testForkInheritedProducerImmediatelyReturnsBusy();
     testForkedProducerConsumerRoundTrip();
@@ -991,7 +1018,9 @@ int main() {
 #endif
     testProducerCrashAllowsRestartAndInvalidatesOldSpeech();
     testTruncatedSharedMemoryReturnsAbiMismatchWithoutSignal();
+#ifdef VM_BRIDGE_TESTING
     testDisconnectDuringReadZeroesEntireRequest();
+#endif
     testStressDeliversExactOrderedSamplesAcrossWraparound();
     return 0;
 }

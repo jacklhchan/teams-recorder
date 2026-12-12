@@ -16,7 +16,8 @@ final class NativeTranscriptionServiceTests: XCTestCase {
                 .success(
                     .init(
                         text: "客户讨论共同內容",
-                        responseFormat: .verboseJSON
+                        responseFormat: .verboseJSON,
+                        segments: [.init(text: "客户讨论共同內容", start: 1, end: 2, noSpeechProbability: 0.95)]
                     )
                 ),
                 .success(
@@ -57,6 +58,15 @@ final class NativeTranscriptionServiceTests: XCTestCase {
             ),
             "客戶討論共同內容\n第二段"
         )
+        let manifestData = try Data(contentsOf: XCTUnwrap(result.manifestURL))
+        let manifest = try XCTUnwrap(JSONSerialization.jsonObject(with: manifestData) as? [String: Any])
+        let quality = try XCTUnwrap(manifest["quality"] as? [String: Any])
+        XCTAssertEqual(quality["mode"] as? String, "advisory")
+        let savedReport = try XCTUnwrap(TranscriptQualityReport.load(from: folder))
+        XCTAssertEqual(savedReport.warningCount, 1)
+        XCTAssertEqual(savedReport.chunks.first?.segments.first?.noSpeechProbability, 0.95)
+        XCTAssertTrue(savedReport.matches("客戶討論共同內容\n第二段"))
+        XCTAssertEqual((quality["chunks"] as? [[String: Any]])?.count, 2)
         XCTAssertEqual(client.requests.count, 2)
         XCTAssertTrue(
             client.requests[1].prompt.contains("客户讨论共同內容")

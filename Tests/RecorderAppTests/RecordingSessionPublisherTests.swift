@@ -1,9 +1,132 @@
+import AVFoundation
+import CryptoKit
 import Darwin
 import Foundation
 import XCTest
 @testable import RecorderApp
 
 final class RecordingSessionPublisherTests: XCTestCase {
+    func testOnlyFinalizedArtifactsArePublishedAndPrivatePartialRemainsInPending() async throws {
+        let fixture = try PublisherFixture()
+        let partial = fixture.sourceFolder.appendingPathComponent("recording.partial.mp4")
+        try Data("unpublished frames".utf8).write(to: partial)
+        let result = try await fixture.publisher.publish(item: fixture.item, destination: fixture.destination)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: partial.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: result.folderURL.appendingPathComponent(partial.lastPathComponent).path))
+        let retried = try await fixture.publisher.publish(item: fixture.item, destination: fixture.destination)
+        XCTAssertEqual(retried.folderURL, result.folderURL)
+    }
+
+    func testRetryRecognizesOlderMarkerWhoseSourceInventoryIncludesPrivatePartial() async throws {
+        let fixture = try PublisherFixture()
+        let result = try await fixture.publisher.publish(item: fixture.item, destination: fixture.destination)
+        let partial = "recording.partial.mp4"
+        try Data("private".utf8).write(to: fixture.sourceFolder.appendingPathComponent(partial))
+        try Data("private".utf8).write(to: result.folderURL.appendingPathComponent(partial))
+        try Data("later notes".utf8).write(to: result.folderURL.appendingPathComponent("notes.txt"))
+        let markerURL = result.folderURL.appendingPathComponent(".lmr-publication-v1.json")
+        var marker = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: markerURL)) as? [String: Any])
+        func digest(_ data: Data) -> String { SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() }
+        let entries: [[String: Any]] = [fixture.recording.lastPathComponent, partial].sorted().map { name in
+            let bytes = Data((name == partial ? "private" : "media").utf8)
+            return ["path": name, "bytes": bytes.count, "sha256": digest(bytes)]
+        }
+        marker["inventoryDigest"] = digest(try JSONSerialization.data(withJSONObject: entries, options: [.sortedKeys]))
+        try JSONSerialization.data(withJSONObject: marker).write(to: markerURL)
+        let retried = try await fixture.publisher.publish(item: fixture.item, destination: fixture.destination)
+        XCTAssertEqual(retried.folderURL, result.folderURL)
+        XCTAssertEqual(fixture.publishedFolders.count, 1)
+    }
+
+    func testUnsupportedDirectorySyncReturnsActionableErrorAndRetainsPending() async throws {
+        let fixture = try PublisherFixture()
+        for failure in Set([EINVAL, ENOTSUP, EOPNOTSUPP, ENOTTY, ENOSYS]) {
+            let publisher = RecordingSessionPublisher(pendingStore: fixture.store, mediaValidator: { _, _ in true }, synchronize: { fd in
+                var info = stat()
+                if fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFDIR { errno = failure; return -1 }
+                return fsync(fd)
+            })
+            await XCTAssertThrowsErrorAsync(try await publisher.publish(item: fixture.item, destination: fixture.destination)) {
+                XCTAssertEqual($0 as? RecordingPublicationError, .directorySyncUnsupported, "errno \(failure)")
+            }
+            XCTAssertTrue(fixture.sourceExists)
+        }
+    }
+
+    func testDescriptorMediaProbeChecksActualPlayableUnlinkedFile() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("recording.wav")
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1))
+        do {
+            let file = try AVAudioFile(forWriting: url, settings: format.settings)
+            let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 16_000))
+            buffer.frameLength = 16_000
+            try file.write(from: buffer)
+        }
+        let fd = open(url.path, O_RDONLY)
+        XCTAssertGreaterThanOrEqual(fd, 0)
+        defer { Darwin.close(fd) }
+        try FileManager.default.removeItem(at: url)
+        try Data([1, 2, 3]).write(to: url)
+        XCTAssertTrue(DescriptorMediaProbe.isPlayable(fd, name: url.lastPathComponent))
+        let invalid = open(url.path, O_RDONLY)
+        defer { Darwin.close(invalid) }
+        XCTAssertFalse(DescriptorMediaProbe.isPlayable(invalid, name: url.lastPathComponent))
+    }
+
+    func testLegacyMarkerWithEditedSidecarsCompletesValidationUsingAdmittedSource() async throws {
+        let fixture = try PublisherFixture()
+        let result = try await fixture.publisher.publish(item: fixture.item, destination: fixture.destination)
+        let markerURL = result.folderURL.appendingPathComponent(".lmr-publication-v1.json")
+        var marker = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: markerURL)) as? [String: Any])
+        marker["version"] = 1
+        marker.removeValue(forKey: "media")
+        marker.removeValue(forKey: "copiedFilesSynced")
+        try JSONSerialization.data(withJSONObject: marker).write(to: markerURL)
+        try Data("edited".utf8).write(to: result.folderURL.appendingPathComponent("recording-info.json"))
+        let retried = try await fixture.publisher.publish(item: fixture.item, destination: fixture.destination)
+        XCTAssertEqual(result.folderURL, retried.folderURL)
+        var item = fixture.item
+        item.publishedFolderName = result.folderURL.lastPathComponent
+        item.publishedRecordingName = result.recordingURL.lastPathComponent
+        _ = try await fixture.publisher.validatePublished(item: item, destination: fixture.destination)
+    }
+
+    func testImmutableValidationRejectsInPlaceWriteDuringMediaValidation() async throws {
+        let fixture = try PublisherFixture()
+        let result = try await fixture.publisher.publish(item: fixture.item, destination: fixture.destination)
+        var item = fixture.item
+        item.publishedFolderName = result.folderURL.lastPathComponent
+        item.publishedRecordingName = result.recordingURL.lastPathComponent
+        let validator = RecordingSessionPublisher(pendingStore: fixture.store, mediaValidator: { _, _ in
+            let fd = open(result.recordingURL.path, O_WRONLY)
+            guard fd >= 0 else { return false }
+            defer { Darwin.close(fd) }
+            _ = Data("other".utf8).withUnsafeBytes { Darwin.write(fd, $0.baseAddress!, $0.count) }
+            return true
+        })
+        await XCTAssertThrowsErrorAsync(try await validator.validatePublished(item: item, destination: fixture.destination)) { _ in }
+        XCTAssertTrue(fixture.sourceExists)
+    }
+
+    func testPublishedMediaSurvivesSidecarEditsAndRejectsSameSizeTampering() async throws {
+        let fixture = try PublisherFixture()
+        let published = try await fixture.publisher.publish(item: fixture.item, destination: fixture.destination)
+        var item = fixture.item
+        item.publishedFolderName = published.folderURL.lastPathComponent
+        item.publishedRecordingName = published.recordingURL.lastPathComponent
+        try Data("edited metadata".utf8).write(to: published.folderURL.appendingPathComponent("recording-info.json"))
+        try Data("new transcript".utf8).write(to: published.folderURL.appendingPathComponent("transcript.txt"))
+        _ = try await fixture.publisher.validatePublished(item: item, destination: fixture.destination)
+        let repeated = try await fixture.publisher.publish(item: fixture.item, destination: fixture.destination)
+        XCTAssertEqual(repeated.folderURL, published.folderURL)
+        let original = try Data(contentsOf: published.recordingURL)
+        try Data(repeating: 0x7f, count: original.count).write(to: published.recordingURL)
+        await XCTAssertThrowsErrorAsync(try await fixture.publisher.validatePublished(item: item, destination: fixture.destination)) { _ in }
+    }
+
     func testZeroByteMediaNeedsAttentionWithoutDestinationCopy() async throws {
         let fixture = try PublisherFixture(media: Data())
 
@@ -303,6 +426,31 @@ final class RecordingSessionPublisherTests: XCTestCase {
         XCTAssertEqual(validations, 1, "The URL/symlink destination must never reach the validator")
     }
 
+    func testCompletedLiveDraftSeedsEditableMinutesTranscriptButCheckpointDoesNot() throws {
+        let fixture = try PublisherFixture()
+        let session = try fixture.store.openSession(for: "meeting")
+        let editable = TranscriptDocumentStore.editableURL(in: fixture.sourceFolder)
+        try fixture.store.saveLiveCaptionDraft("舊草稿", in: session)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: editable.path))
+        try fixture.store.saveLiveCaptionDraft("會議重點", in: session, seedEditableTranscript: true)
+        let snapshot = try SecureTranscriptDocumentReader().readCanonical(in: fixture.sourceFolder, allowLegacy: false)
+        XCTAssertEqual(snapshot.data, Data("會議重點".utf8))
+    }
+
+    func testLiveCaptionDraftPublishesLatestTextAlongsideAudioWithoutReplacingFinalTranscript() async throws {
+        let fixture = try PublisherFixture()
+        let session = try fixture.store.openSession(for: "meeting")
+        let edited = fixture.sourceFolder.appendingPathComponent("transcript.txt")
+        try Data("reviewed minutes".utf8).write(to: edited)
+        try fixture.store.saveReviewedCaptionDraft("我：早晨。", in: session)
+        try fixture.store.saveLiveCaptionDraft("草稿", in: session)
+        try fixture.store.saveLiveCaptionDraft("大家早晨，開始開會。", in: session, seedEditableTranscript: true)
+        let published = try await fixture.publisher.publish(item: fixture.item, destination: fixture.destination)
+        XCTAssertEqual(try String(contentsOf: XCTUnwrap(TranscriptDocumentStore.reviewedDraftURL(in: published.folderURL)), encoding: .utf8), "我：早晨。")
+        XCTAssertEqual(try String(contentsOf: published.folderURL.appendingPathComponent("Live Transcript.txt")), "大家早晨，開始開會。")
+        XCTAssertEqual(try String(contentsOf: published.folderURL.appendingPathComponent("transcript.txt")), "reviewed minutes")
+    }
+
     func testVerifiedPublicationReturnsCanonicalDestinationAndKeepsSource() async throws {
         let fixture = try PublisherFixture()
 
@@ -312,6 +460,72 @@ final class RecordingSessionPublisherTests: XCTestCase {
         XCTAssertEqual(success.recordingURL.deletingLastPathComponent(), success.folderURL)
         XCTAssertEqual(try Data(contentsOf: success.recordingURL), try Data(contentsOf: fixture.recording))
         XCTAssertTrue(fixture.sourceExists)
+    }
+
+    func testMediaSyncFailureRetainsPendingAndRemovesStaging() async throws {
+        let fixture = try PublisherFixture()
+        let publisher = RecordingSessionPublisher(pendingStore: fixture.store, mediaValidator: { _, _ in true }, synchronize: { fd in
+            var attributes = stat()
+            if fstat(fd, &attributes) == 0, (attributes.st_mode & S_IFMT) == S_IFREG { errno = EIO; return -1 }
+            return fsync(fd)
+        })
+        await XCTAssertThrowsErrorAsync(try await publisher.publish(item: fixture.item, destination: fixture.destination)) {
+            XCTAssertEqual($0 as? RecordingPublicationError, .ioFailure("sync"))
+        }
+        XCTAssertTrue(fixture.sourceExists)
+        XCTAssertTrue(fixture.destinationIsEmpty)
+    }
+
+    func testPreviouslyPublishedMarkerRequiresSyncOfExistingMediaBeforeCleanup() async throws {
+        let fixture = try PublisherFixture()
+        let published = try await fixture.publisher.publish(item: fixture.item, destination: fixture.destination)
+        let markerURL = published.folderURL.appendingPathComponent(".lmr-publication-v1.json")
+        var marker = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: markerURL)) as? [String: Any])
+        marker.removeValue(forKey: "copiedFilesSynced")
+        try JSONSerialization.data(withJSONObject: marker).write(to: markerURL)
+        var media = stat()
+        XCTAssertEqual(stat(published.recordingURL.path, &media), 0)
+        let publisher = RecordingSessionPublisher(pendingStore: fixture.store, mediaValidator: { _, _ in true }, synchronize: { fd in
+            var attributes = stat()
+            if fstat(fd, &attributes) == 0, attributes.st_dev == media.st_dev, attributes.st_ino == media.st_ino {
+                errno = EIO
+                return -1
+            }
+            return fsync(fd)
+        })
+        var item = fixture.item
+        item.publishedFolderName = published.folderURL.lastPathComponent
+        item.publishedRecordingName = published.recordingURL.lastPathComponent
+        await XCTAssertThrowsErrorAsync(try await publisher.validatePublished(item: item, destination: fixture.destination)) {
+            XCTAssertEqual($0 as? RecordingPublicationError, .ioFailure("sync"))
+        }
+        XCTAssertTrue(fixture.sourceExists)
+    }
+
+    func testDestinationDirectorySyncFailureRetainsSourceAndRetryUsesSameFolder() async throws {
+        let fixture = try PublisherFixture()
+        var root = stat()
+        XCTAssertEqual(stat(fixture.destinationURL.path, &root), 0)
+        let publisher = RecordingSessionPublisher(pendingStore: fixture.store, mediaValidator: { _, _ in true }, synchronize: { fd in
+            var attributes = stat()
+            if fstat(fd, &attributes) == 0, attributes.st_dev == root.st_dev, attributes.st_ino == root.st_ino { errno = EIO; return -1 }
+            return fsync(fd)
+        })
+        for _ in 0..<2 {
+            await XCTAssertThrowsErrorAsync(try await publisher.publish(item: fixture.item, destination: fixture.destination)) {
+                XCTAssertEqual($0 as? RecordingPublicationError, .ioFailure("sync"))
+            }
+            XCTAssertTrue(fixture.sourceExists)
+            XCTAssertEqual(fixture.publishedFolders.count, 1)
+        }
+        let success = try await fixture.publisher.publish(item: fixture.item, destination: fixture.destination)
+        XCTAssertEqual(fixture.publishedFolders.first?.lastPathComponent, success.folderURL.lastPathComponent)
+        var item = fixture.item
+        item.publishedFolderName = success.folderURL.lastPathComponent
+        item.publishedRecordingName = success.recordingURL.lastPathComponent
+        await XCTAssertThrowsErrorAsync(try await publisher.validatePublished(item: item, destination: fixture.destination)) {
+            XCTAssertEqual($0 as? RecordingPublicationError, .ioFailure("sync"))
+        }
     }
 
     func testRetryAfterPublishedRenameRecomputesInventoryBeforeTrustingMarker() async throws {
@@ -391,6 +605,16 @@ final class RecordingSessionPublisherTests: XCTestCase {
         XCTAssertEqual(opener.callCount, 2)
         XCTAssertTrue(fixture.sourceExists)
         XCTAssertTrue(fixture.destinationIsEmpty)
+
+        // An unrelated destination must remain available while both workers
+        // for this path are still stuck inside the filesystem.
+        let independent = try PublisherFixture(destinationOpenDeadline: .milliseconds(250))
+        do {
+            let success = try await independent.publisher.publish(item: independent.item, destination: independent.destination)
+            XCTAssertEqual(success.itemID, independent.item.id)
+        } catch {
+            XCTFail("An unrelated destination was blocked: \(error)")
+        }
 
         opener.release()
         opener.release()
@@ -492,6 +716,9 @@ final class RecordingSessionPublisherTests: XCTestCase {
         await fulfillment(of: [opener.returned], timeout: 1)
         let descriptor = try XCTUnwrap(opener.returnedDescriptor)
         XCTAssertGreaterThanOrEqual(descriptor, 0, "The late opener must return a real descriptor")
+        for _ in 0..<100 where fcntl(descriptor, F_GETFD) >= 0 {
+            try await Task.sleep(for: .milliseconds(2))
+        }
         XCTAssertEqual(fcntl(descriptor, F_GETFD), -1)
         XCTAssertEqual(errno, EBADF, "The late positive descriptor must be closed by the timed-out request")
         XCTAssertTrue(fixture.destinationIsEmpty)
@@ -643,7 +870,7 @@ private final class LateDescriptorOpener: @unchecked Sendable {
         defer { returned.fulfill() }
         started.fulfill()
         releaseSignal.wait()
-        let opened = Darwin.open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        let opened = openat(parent, name, flags)
         lock.lock()
         descriptor = opened
         lock.unlock()

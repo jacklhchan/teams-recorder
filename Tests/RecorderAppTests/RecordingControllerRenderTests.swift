@@ -5,6 +5,39 @@ import XCTest
 
 @MainActor
 final class RecordingControllerRenderTests: XCTestCase {
+    func testTranscriptCueClickSeeksToExactSeconds() throws {
+        let timeline = PlaybackTimeline.make(sidecar: nil, quality: nil,
+                                              text: "[00:01] First\n[00:08.5] 第二項", duration: 20)
+        var requested: [Double] = []
+        let host = PanelRenderHost(rootView: PlaybackTranscriptSidebar(timeline: timeline, progress: 1.5,
+            seek: { requested.append($0) }), size: .init(width: 340, height: 230))
+        defer { host.close() }
+        try host.click("recorder.playback.cue.1")
+        XCTAssertEqual(requested, [8.5])
+    }
+
+    func testFloatingPanelShowsThumbnailBelowScreenToggleWithoutClipping() throws {
+        let image = NSImage(size: NSSize(width: 240, height: 135), flipped: false) { rect in
+            NSColor.systemBlue.setFill()
+            rect.fill()
+            return true
+        }.cgImage(forProposedRect: nil, context: nil, hints: nil)
+        let presentation = RecordingControllerPresentation.make(
+            snapshot: .init(isRecording: true, isFinalizing: false, startedAt: Date(),
+                            showsTeamsScreenControl: true, screenRequested: true,
+                            screenStatusText: TeamsScreenStatusText.capturing, screenToggleDisabled: false), now: Date())
+        let host = PanelRenderHost(rootView: RecordingControllerPanelContent(
+            presentation: presentation, stop: {}, toggleMicrophoneMute: {}, setScreenRequested: { _ in },
+            systemLevel: .init(), microphoneLevel: .init(), isSystemConnected: true,
+            isMicrophoneConnected: true, isMicrophoneMuted: false, isLocalMicrophoneMuted: false,
+            panelState: .expanded, screenThumbnail: try XCTUnwrap(image)), size: .init(width: 390, height: 350))
+        defer { host.close() }
+        XCTAssertTrue(host.contains("recording-controller-screen-thumbnail.marker"))
+        XCTAssertTrue(host.boundsContain("recording-controller-screen-thumbnail"))
+        XCTAssertTrue(host.boundsContain(RecordingControllerAccessibility.screenToggleID))
+        XCTAssertTrue(host.boundsContain(RecordingControllerAccessibility.stopID))
+    }
+
     func testExpandedPanelKeepsRecordingIndicatorAndUsesCollapseEye() throws {
         let host = PanelRenderHost(
             rootView: RecordingControllerPanelFixture(state: .expanded),
@@ -76,11 +109,11 @@ final class RecordingControllerRenderTests: XCTestCase {
                 isLocalMicrophoneMuted: false,
                 panelState: .expanded
             ),
-            size: .init(width: 390, height: 180)
+            size: .init(width: 390, height: 350)
         )
         defer { host.close() }
 
-        XCTAssertEqual(host.frame.size, .init(width: 390, height: 180))
+        XCTAssertEqual(host.frame.size, .init(width: 390, height: 350))
         XCTAssertTrue(host.contains(RecordingControllerAccessibility.systemWaveformID))
         XCTAssertTrue(host.contains(RecordingControllerAccessibility.microphoneWaveformID))
         XCTAssertTrue(host.boundsContain(RecordingControllerAccessibility.systemWaveformID))
@@ -125,6 +158,86 @@ final class RecordingControllerRenderTests: XCTestCase {
         try host.rawClick(RecordingControllerAccessibility.screenToggleID)
         XCTAssertEqual(stops, 0)
         XCTAssertTrue(screenRequests.isEmpty)
+    }
+
+    func testDisconnectedTeamsOffersReconnectInRecordingPanel() {
+        let presentation = RecordingControllerPresentation.make(snapshot: .init(
+            isRecording: true, isFinalizing: false, startedAt: Date(), showsTeamsScreenControl: false,
+            screenRequested: false, screenStatusText: TeamsScreenStatusText.off, screenToggleDisabled: false,
+            healthWarningText: "Teams disconnected."), now: Date())
+        let host = PanelRenderHost(rootView: RecordingControllerPanelContent(
+            presentation: presentation, stop: {}, toggleMicrophoneMute: {}, setScreenRequested: { _ in },
+            systemLevel: .init(), microphoneLevel: .init(), isSystemConnected: false,
+            isMicrophoneConnected: true, isMicrophoneMuted: true, isLocalMicrophoneMuted: true,
+            panelState: .expanded, reconnect: {}
+        ), size: RecordingControllerPanel.panelSize)
+        defer { host.close() }
+        XCTAssertTrue(host.contains("recording-controller-reconnect.marker"))
+    }
+
+    func testExpandedPanelRendersLiveWarningButCollapsedPanelHidesIt() throws {
+        let warning = "No system-audio signal has been detected for 10 seconds."
+        let presentation = RecordingControllerPresentation.make(
+            snapshot: .init(
+                isRecording: true,
+                isFinalizing: false,
+                startedAt: Date(),
+                showsTeamsScreenControl: false,
+                screenRequested: false,
+                screenStatusText: TeamsScreenStatusText.off,
+                screenToggleDisabled: false,
+                healthWarningText: warning
+            ),
+            now: Date()
+        )
+
+        let expandedHost = PanelRenderHost(
+            rootView: RecordingControllerPanelContent(
+                presentation: presentation,
+                stop: {},
+                toggleMicrophoneMute: {},
+                setScreenRequested: { _ in },
+                systemLevel: .init(),
+                microphoneLevel: .init(),
+                isSystemConnected: true,
+                isMicrophoneConnected: true,
+                isMicrophoneMuted: false,
+                isLocalMicrophoneMuted: false,
+                panelState: .expanded
+            ),
+            size: .init(width: 390, height: 180)
+        )
+        defer { expandedHost.close() }
+        XCTAssertTrue(
+            expandedHost.contains("\(RecorderActionID.recordingLiveWarning).marker")
+        )
+
+        let collapsedHost = PanelRenderHost(
+            rootView: RecordingControllerPanelContent(
+                presentation: presentation,
+                stop: {},
+                toggleMicrophoneMute: {},
+                setScreenRequested: { _ in },
+                systemLevel: .init(),
+                microphoneLevel: .init(),
+                isSystemConnected: true,
+                isMicrophoneConnected: true,
+                isMicrophoneMuted: false,
+                isLocalMicrophoneMuted: false,
+                panelState: .collapsed
+            ),
+            size: .init(width: 132, height: 40)
+        )
+        defer { collapsedHost.close() }
+        XCTAssertFalse(
+            collapsedHost.contains("\(RecorderActionID.recordingLiveWarning).marker")
+        )
+        XCTAssertTrue(
+            collapsedHost.contains(
+                "\(RecordingControllerAccessibility.runningID).marker"
+            )
+        )
+        XCTAssertEqual(collapsedHost.frame.size, .init(width: 132, height: 40))
     }
 
     func testMotionAndTransparencyOverridesAreEmittedByPanelModifiers() {

@@ -85,7 +85,9 @@ final class TranscriptionJobCoordinator: ObservableObject {
 
     func start(
         session: RecordingSession,
-        options: TranscriptionRequestOptions = .init()
+        options: TranscriptionRequestOptions = .init(),
+        onCommittedRevision: ((TranscriptDocumentRevision) -> Void)? = nil,
+        stageInput: (@Sendable () async throws -> TeamsPostMeetingStagedAudio)? = nil
     ) {
         guard !isRunning else {
             publishGlobalStatus("A transcription is already running.")
@@ -129,15 +131,20 @@ final class TranscriptionJobCoordinator: ObservableObject {
         let preparer = audioPreparer
         let service = service
         task = Task { @MainActor [weak self, preparer, service] in
+            var staged: TeamsPostMeetingStagedAudio?
             var prepared: PreparedTranscriptionAudio?
             defer {
+                staged?.cleanup()
                 if let prepared {
                     preparer.cleanup(prepared)
                 }
             }
             do {
                 try Task.checkCancellation()
-                let audio = try await preparer.prepare(for: session)
+                staged = try await stageInput?()
+                try Task.checkCancellation()
+                let input = staged.map { session.withRecordingURL($0.url) } ?? session
+                let audio = try await preparer.prepare(for: input)
                 prepared = audio
                 try Task.checkCancellation()
                 guard self?.isActive(
@@ -229,6 +236,7 @@ final class TranscriptionJobCoordinator: ObservableObject {
                         workspaceFence: attemptWorkspaceFence
                     )
                 }
+                onCommittedRevision?(event.revision)
                 self.onSuccessfulPublication?(event)
                 self.finishSuccess(
                     session: session,

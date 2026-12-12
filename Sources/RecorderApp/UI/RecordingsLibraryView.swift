@@ -7,7 +7,10 @@ struct RecordingsLibraryView: View {
     @ObservedObject private var libraryFeature: LibraryFeatureModel
     @ObservedObject private var transcriptionFeature: TranscriptionFeatureModel
     @ObservedObject private var meetingIntelligenceFeature: MeetingIntelligenceFeatureModel
+    @State private var artifactCache = RecordingRowArtifactCache()
     @State private var searchText = ""
+    @State private var includeRelated = false
+    @State private var expandedQuery: RecordingLibraryQuery?
     @State private var libraryFilter: RecordingLibraryFilter = .all
     @State private var librarySort: RecordingLibrarySort = .newestFirst
     @State private var route: RecordingsPresentationRoute = .list
@@ -28,7 +31,8 @@ struct RecordingsLibraryView: View {
 
     var body: some View {
         let transcription = transcriptionFeature.presentation
-        let query = RecordingLibraryQuery(text: searchText)
+        let literal = RecordingLibraryQuery(text: searchText)
+        let query = includeRelated && expandedQuery?.text == literal.text ? expandedQuery ?? literal : literal
         let librarySnapshot = libraryFeature.snapshot
         let librarySessions = librarySnapshot.sessions
         // Capture exactly one immutable projection for this body evaluation.
@@ -40,6 +44,10 @@ struct RecordingsLibraryView: View {
             isTranscribing: transcription.transcribingSessionID != nil
         )
         let palette = RecordingsPalette(colorScheme: systemColorScheme)
+        let artifacts: (RecordingSession) -> RecordingRowArtifacts = { session in
+            artifactCache.artifacts(in: session.folderURL, revision: librarySnapshot.revision,
+                                    phase: transcription.transcriptionStatesBySessionID[session.id]?.phase)
+        }
         let presentation = RecordingsLibraryPresentation.make(
             sessions: librarySessions,
             query: query,
@@ -47,9 +55,7 @@ struct RecordingsLibraryView: View {
             sort: librarySort,
             now: Date(),
             calendar: .current,
-            hasTranscript: {
-                TranscriptDocumentStore.resolvedURL(in: $0.folderURL) != nil
-            },
+            hasTranscript: { artifacts($0).hasTranscript },
             transcriptionPhase: {
                 transcription.transcriptionStatesBySessionID[$0.id]?.phase
             }
@@ -59,6 +65,7 @@ struct RecordingsLibraryView: View {
             palette: palette,
             presentation: presentation,
             allSessions: librarySessions,
+            artifacts: artifacts,
             outputFolder: model.outputFolder,
             libraryRevision: librarySnapshot.revision,
             query: query,
@@ -118,16 +125,47 @@ struct RecordingsLibraryView: View {
             metadataSession: $metadataSession,
             sessionPendingTrash: $sessionPendingTrash,
             canonicalSessions: { libraryFeature.snapshot.sessions },
-            systemColorScheme: systemColorScheme
+            systemColorScheme: systemColorScheme,
+            dotSharingFeature: model.dotSharingFeature
         )
+        .environment(\.transcriptReviewActions, TranscriptReviewActions(
+            service: model.transcriptReviewService,
+            canProcess: {
+                !model.privacyModeEnabled && !model.recorder.isRecording && !model.recorder.isStopping
+                    && transcriptionFeature.presentation.transcribingSessionID == nil
+            },
+            save: { session, commit in
+                await model.saveReviewedTranscript(commit, for: session)
+            }
+        ))
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if case .list = route {
+                LocalRecordingProgressView(model: model)
+            }
+        }
         .navigationTitle("Recordings")
         .searchable(
             text: $searchText,
             placement: .toolbar,
-            prompt: "Search recordings"
+            prompt: includeRelated ? "Search related terms" : "Search recordings"
         )
+        .task(id: includeRelated ? literal.text : "") {
+            expandedQuery = nil
+            guard includeRelated, !literal.text.isEmpty else { return }
+            do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+            let resolved = await literal.relatedQuery()
+            guard !Task.isCancelled else { return }
+            expandedQuery = resolved
+        }
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
+                Toggle(isOn: $includeRelated) {
+                    Label("Related terms", systemImage: "sparkle.magnifyingglass")
+                }
+                .toggleStyle(.button)
+                .help("Search related words and bilingual meeting terms on this Mac")
+                .accessibilityIdentifier("recorder.library.related-search")
+
                 Button {
                     model.chooseAudioFileForTranscription()
                 } label: {
@@ -194,9 +232,13 @@ struct RecordingsLibraryView: View {
 }
 
 private struct SessionListView: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.recorderReduceMotionOverride) private var reduceMotionOverride
+
     let palette: RecordingsPalette
     let presentation: RecordingsLibraryPresentation
     let allSessions: [RecordingSession]
+    let artifacts: (RecordingSession) -> RecordingRowArtifacts
     let outputFolder: URL
     let libraryRevision: UInt64
     let query: RecordingLibraryQuery
@@ -247,6 +289,7 @@ private struct SessionListView: View {
     @Binding var sessionPendingTrash: RecordingSession?
     let canonicalSessions: () -> [RecordingSession]
     let systemColorScheme: ColorScheme
+    var dotSharingFeature: DotSharingFeatureModel? = nil
 
     private var admission: RecordingsCanonicalActionAdmission {
         .init(currentSessions: canonicalSessions)
@@ -319,8 +362,8 @@ private struct SessionListView: View {
         HStack(spacing: 10) {
             Text(presentation.itemCountText)
                 .font(.headline)
-            Text(presentation.totalDurationText)
-                .font(.subheadline)
+            Label(presentation.totalDurationText, systemImage: "clock")
+                .font(.subheadline.monospacedDigit())
                 .foregroundStyle(.secondary)
             Spacer()
         }
@@ -351,8 +394,11 @@ private struct SessionListView: View {
             )
             Spacer(minLength: 8)
             Menu {
-                Button("Newest first") { librarySort = .newestFirst }
-                Button("Oldest first") { librarySort = .oldestFirst }
+                Picker("Sort order", selection: $librarySort) {
+                    Text("Newest first").tag(RecordingLibrarySort.newestFirst)
+                    Text("Oldest first").tag(RecordingLibrarySort.oldestFirst)
+                }
+                .pickerStyle(.inline)
             } label: {
                 Label(sortTitle, systemImage: "arrow.up.arrow.down")
             }
@@ -376,17 +422,14 @@ private struct SessionListView: View {
         identifier: String,
         actionIdentifier: String? = nil
     ) -> some View {
-        Button(title) { libraryFilter = filter }
-            .buttonStyle(.plain)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
-            .background(
-                libraryFilter == filter
-                    ? RecorderVisualStyle.actionBlue.opacity(0.22)
-                    : Color.clear,
-                in: Capsule()
-            )
-            .overlay(Capsule().stroke(palette.hairline))
+        let selected = libraryFilter == filter
+        return Toggle(title, isOn: Binding(
+            get: { selected },
+            set: { _ in libraryFilter = filter }
+        ))
+            .toggleStyle(.button)
+            .controlSize(.small)
+            .tint(.accentColor)
             .accessibilityIdentifier(
                 actionIdentifier ?? "recorder.library.filter.\(identifier)"
             )
@@ -422,7 +465,9 @@ private struct SessionListView: View {
                     LazyVStack(alignment: .leading, spacing: 4) {
                         ForEach(presentation.sections) { section in
                             Text(section.title)
-                                .font(.headline)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                                .accessibilityAddTraits(.isHeader)
                                 .padding(.horizontal, 16)
                                 .padding(.top, 10)
                                 .padding(.bottom, 4)
@@ -471,10 +516,12 @@ private struct SessionListView: View {
                         RoundedRectangle(cornerRadius: 6)
                             .fill(palette.status)
                         Image(systemName: mediaSymbol(for: session))
-                            .font(.title3)
-                            .foregroundStyle(.secondary)
+                            .font(.title3.weight(.medium))
+                            .symbolRenderingMode(.hierarchical)
+                            .foregroundStyle(selected ? Color.accentColor : .secondary)
+                            .accessibilityHidden(true)
                     }
-                    .frame(width: 54, height: 42)
+                    .frame(width: 42, height: 40)
 
                     VStack(alignment: .leading, spacing: 3) {
                         HStack(spacing: 5) {
@@ -484,7 +531,7 @@ private struct SessionListView: View {
                                     .accessibilityLabel("Favorite")
                             }
                             Text(session.displayName)
-                                .font(.callout.weight(.medium))
+                                .font(.body.weight(.medium))
                                 .lineLimit(1)
                         }
                         Text(
@@ -497,7 +544,9 @@ private struct SessionListView: View {
                             chip(sourceTitle(for: session))
                             chip(mediaTitle(for: session))
                             if session.recoveryState != .none {
-                                chip("Needs attention")
+                                Label("Needs attention", systemImage: "exclamationmark.circle")
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundStyle(.secondary)
                             }
                             if !session.tags.isEmpty {
                                 Text(session.tags.map { "#\($0)" }.joined(separator: "  "))
@@ -551,7 +600,7 @@ private struct SessionListView: View {
             if selected {
                 HStack(spacing: 8) {
                     Spacer()
-                    if hasTranscript(for: session) {
+                    if artifacts(session).hasTranscript {
                         actionButton(
                             "Open Transcript",
                             symbol: "doc.text.fill",
@@ -596,8 +645,13 @@ private struct SessionListView: View {
             transcriptionStatusRow(session: session)
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 7)
-        .background(selected ? RecorderVisualStyle.actionBlue.opacity(0.14) : Color.clear)
+        .padding(.vertical, 8)
+        .background {
+            RoundedRectangle(cornerRadius: 8)
+                .fill(selected ? Color.accentColor.opacity(0.12) : Color.clear)
+                .animation((reduceMotionOverride ?? reduceMotion) ? nil : .easeOut(duration: 0.16), value: selected)
+        }
+        .padding(.horizontal, 6)
         .background(
             selected
                 ? RecorderDestinationAccessibilityMarker(
@@ -629,6 +683,33 @@ private struct SessionListView: View {
                 _ = admission.perform(sessionID: session.id) { metadataSession = $0 }
             }
         ]
+        if artifacts(session).hasLiveDraft {
+            items.append(.init(title: "Show Live Draft in Finder", identifier: "recorder.row.live-draft.\(rowID)") {
+                _ = admission.perform(sessionID: session.id) { canonical in
+                    if let url = TranscriptDocumentStore.liveDraftURL(in: canonical.folderURL) {
+                        NSWorkspace.shared.activateFileViewerSelecting([url])
+                    }
+                }
+            })
+        }
+        if artifacts(session).hasEditedDraft {
+            items.append(.init(title: "顯示人手修訂稿", identifier: "recorder.row.edited-draft.\(rowID)") {
+                _ = admission.perform(sessionID: session.id) { canonical in
+                    if let url = TranscriptDocumentStore.editedDraftURL(in: canonical.folderURL) {
+                        NSWorkspace.shared.activateFileViewerSelecting([url])
+                    }
+                }
+            })
+        }
+        if artifacts(session).hasReviewedDraft {
+            items.append(.init(title: "顯示 AI 校訂稿", identifier: "recorder.row.reviewed-draft.\(rowID)") {
+                _ = admission.perform(sessionID: session.id) { canonical in
+                    if let url = TranscriptDocumentStore.reviewedDraftURL(in: canonical.folderURL) {
+                        NSWorkspace.shared.activateFileViewerSelecting([url])
+                    }
+                }
+            })
+        }
         if transcribingSessionID == session.id {
             items.append(
                 .init(
@@ -664,7 +745,7 @@ private struct SessionListView: View {
             .init(
                 title: "Open Transcript",
                 identifier: "recorder.row.transcript.\(rowID).menu",
-                enabled: hasTranscript(for: session)
+                enabled: artifacts(session).hasTranscript
             ) {
                 performAvailableArtifactAction(
                     .transcript,
@@ -676,7 +757,7 @@ private struct SessionListView: View {
             .init(
                 title: "Open ASR Log",
                 identifier: "recorder.row.log.\(rowID)",
-                enabled: hasTranscriptLog(for: session)
+                enabled: artifacts(session).hasLog
             ) {
                 performAvailableArtifactAction(
                     .transcriptLog,
@@ -807,7 +888,9 @@ private struct SessionListView: View {
                         suggestedTitle: suggestedTitle,
                         save: saveMeetingIntelligenceEdit
                     )
-                }
+                },
+                dotSharingFeature: dotSharingFeature,
+                dotSharingAdmission: { canonicalSessions().contains(where: { $0.id == session.id }) }
             )
             .environment(\.colorScheme, systemColorScheme)
         } else {
@@ -855,14 +938,6 @@ private struct SessionListView: View {
         }
     }
 
-    private func hasTranscript(for session: RecordingSession) -> Bool {
-        TranscriptDocumentStore.resolvedURL(in: session.folderURL) != nil
-    }
-
-    private func hasTranscriptLog(for session: RecordingSession) -> Bool {
-        TranscriptDocumentStore.logURL(in: session.folderURL) != nil
-    }
-
     private func statusText(for session: RecordingSession) -> String {
         if transcribingSessionID == session.id {
             return transcriptionStatus.isEmpty ? "Transcribing..." : transcriptionStatus
@@ -870,19 +945,24 @@ private struct SessionListView: View {
         return transcriptionStatesBySessionID[session.id]?.message ?? (lastTranscriptionStatus.isEmpty ? "Transcription finished" : lastTranscriptionStatus)
     }
 
+    private func statusPhase(for session: RecordingSession) -> TranscriptionState.Phase? {
+        RecordingsLibraryPresentation.statusPhase(persisted: transcriptionStatesBySessionID[session.id]?.phase,
+                                                 isLatest: session.id == lastTranscriptionSessionID, latestFailed: lastTranscriptionDidFail)
+    }
+
     private func statusIcon(for session: RecordingSession) -> String {
-        switch transcriptionStatesBySessionID[session.id]?.phase {
+        switch statusPhase(for: session) {
         case .failed: "exclamationmark.triangle.fill"
         case .cancelled, .interrupted: "pause.circle.fill"
-        default: lastTranscriptionDidFail ? "exclamationmark.triangle.fill" : "checkmark.circle.fill"
+        default: "checkmark.circle.fill"
         }
     }
 
     private func statusColor(for session: RecordingSession) -> Color {
-        switch transcriptionStatesBySessionID[session.id]?.phase {
+        switch statusPhase(for: session) {
         case .failed: .orange
         case .cancelled, .interrupted: .secondary
-        default: lastTranscriptionDidFail ? .orange : .green
+        default: .green
         }
     }
 }

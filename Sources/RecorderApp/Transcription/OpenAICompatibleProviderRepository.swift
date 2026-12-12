@@ -251,10 +251,12 @@ final class OpenAICompatibleProviderRepository: OpenAICompatibleProviderManaging
     }
 
     func hasAPIKey() throws -> Bool {
-        try lock.withLock {
-            guard let profile = try profiles.load() else { return false }
-            return try loadAPIKey(for: profile.providerKind) != nil
+        guard let kind = try lock.withLock({ try profiles.load()?.providerKind }) else {
+            return false
         }
+        // Keychain reads can wait on the security service. Keep that wait out of
+        // the profile lock so a background status check cannot block reloads.
+        return try loadAPIKey(for: kind) != nil
     }
 
     func removeAPIKey() throws {
@@ -269,7 +271,9 @@ final class OpenAICompatibleProviderRepository: OpenAICompatibleProviderManaging
     }
 
     func hasAPIKey(for kind: AIProviderKind) throws -> Bool {
-        try lock.withLock { try loadAPIKey(for: kind) != nil }
+        // Keychain reads can wait on the security service; no profile state is
+        // needed for a kind-specific status check.
+        try loadAPIKey(for: kind) != nil
     }
 
     func removeAPIKey(for kind: AIProviderKind) throws {

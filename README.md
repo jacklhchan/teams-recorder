@@ -184,13 +184,13 @@ Each session creates a folder under the selected output folder:
 ```text
 meeting-YYYY-MM-DD-HHMMSS/
 ├── recording.mp4
-├── recording.m4a             # audio-only recovery fallback, when required
+├── recording.caf             # audio-only recovery fallback, when required
 └── recording-info.json
 ```
 
-`recording.mp4` is the primary completed media file. `recording.m4a` is the
-`recording.m4a` audio-only recovery fallback and is not created for every
-successful recording.
+The recorder normally produces `recording.mp4`. If the video file cannot be
+finalized, the recorder can recover the safety audio as `recording.caf`.
+Earlier versions used `recording.m4a`, which the library still supports.
 
 `recording-info.json` follows
 `contracts/recording-session.schema.json`. It includes a `schemaVersion`,
@@ -216,6 +216,97 @@ date, meeting type, participants, and recording source; transcript matches show
 a bounded snippet. You can filter favorites, play recordings, drag the playback
 slider to seek, stop playback, transcribe with the configured provider, or open
 their folder directly from the app.
+
+## Teams post-meeting transcripts
+
+Under **Settings → Recording → Teams**, turn on **Prepare a transcript after Teams meetings**.
+This applies to Teams auto-recordings started after you enable it. Once the recording has
+been published, Recorder reuses a complete transcript or sends the audio to your saved
+transcription provider with the spoken language selected under Live Transcript. Local Only
+pauses provider transcription and sharing. Pending work resumes when the app reopens.
+
+Set your reusable **Instructions for Your dot** in the same section. Ready meetings appear
+in Recorder, with optional macOS notifications. Review the transcript, edit and reload it
+if needed, or skip the meeting. **Copy and Open Your dot** prepares the full message. Paste
+it into Your dot and press Send. The plugin route requires separate end-to-end verification.
+
+### Codex meeting notes
+
+Choose **Codex…** beside a ready Teams transcript, select **Technical**, **Customer**
+or **Internal**, then choose **Generate with Codex**. To run this automatically for
+future Teams meetings, enable **Automatically prepare meeting notes with Codex**
+under **Settings → Recording → Teams**. This separate opt-in defaults to off.
+
+Recorder uses your signed-in ChatGPT account and Codex CLI (GPT-6.2 Sol, Low) to
+proofread transcript text and prepare minutes, decisions, actions with owners and
+deadlines, and open questions. It sends text in batches, with a 512 KiB limit per
+meeting. No audio goes to Codex. Local Only blocks generation. After interruption
+or failure, retry from the inbox. Each completed draft is a separate Markdown file
+beside the recording. The original transcript stays intact.
+
+Review the draft against the source. Choose **Review for Your dot…** to preview
+the minutes and corrected transcript together, or **Review…** in the inbox to use
+the original. Either choice still requires explicit confirmation for that meeting.
+
+## Teams audio protection and playback
+
+**Settings → Recording → Protect Teams audio** saves separate Teams and microphone
+channels in `speech-tracks.caf` and, when available, a second capture of the selected
+Teams process in `teams-safety.caf`. Allow about 370 MB extra per hour. Microphone
+mute applies to the saved channels. Both streams depend on macOS capture permission.
+The spare can supply audio during primary dropouts while capture is active.
+Optional macOS problem alerts contain only a fixed prompt to check Recorder.
+
+Use **Capture health** during playback to inspect the recording and **Save new M4A…**
+to export a new mix. Click a timed transcript line or bookmark to seek. **Follow**
+keeps the current line visible. Text without reliable timing remains readable.
+In Recordings, **Related terms** expands searches locally.
+
+With Recorder active, use **⇧⌘R** to start or stop, **⇧⌘T** for Live Transcript
+during recording and **⇧⌘L** for Recordings. The menu bar also offers quick controls.
+
+## Live captions and local speech runtimes
+
+In the recording view, choose the **Spoken language** before starting Live Transcript.
+Both Qwen HK engines accept Cantonese (the default), English and Mandarin.
+The app remembers the choice and uses it for both speakers and optional AI review
+throughout that caption session. For Hong Kong Cantonese mixed with English, choose Cantonese.
+
+For meetings that switch languages between turns, try **Auto · 粵 / 普 / EN**.
+**Local vocabulary…** lets you add spelling replacements and optionally remember
+short edits on this Mac. If the caption worker fails, Recorder can use the protected
+tracks to repair short gaps locally as recording ends. Deliberately paused or
+stopped captions are excluded. Check any remaining interruption warning.
+
+Run `scripts/install-live-speaker-model.sh` once after installing the local speech runtime
+to enable meeting-local speaker labels. It installs the checksum-pinned Chinese–English
+CAM++ model into Application Support. During live captions, click a numbered remote
+speaker label to rename that speaker for the meeting. Short or uncertain turns keep
+the generic label. Voice embeddings stay in worker memory and expire with the worker.
+
+The model authors evaluated Cantonese and Cantonese–English speech. See the
+[1.7B model card](https://huggingface.co/koelony/Qwen3-ASR-1.7B-Cantonese-HK) and
+[0.6B model card](https://huggingface.co/koelony/Qwen3-ASR-0.6B-Cantonese-HK).
+
+Optional AI review sends confirmed text and relevant wording context to the AI
+provider selected in Settings when you enable review for that recording. Local
+Only mode stops review requests. Click a corrected word to edit it or discard
+the correction.
+
+The app discovers Python in `Live Speech 1/python/bin` below its Application
+Support folder and uses the corresponding Qwen HK model folder. To use another
+installation, set `RECORDER_CAPTION_PYTHON` to the Python executable and
+`RECORDER_CAPTION_MODEL_17` or `RECORDER_CAPTION_MODEL_06` to the model
+directory containing its matching GGUF files and `bin/llama-server`.
+
+Local forced alignment uses the spoken language saved for your selected provider.
+It checks `Alignment Runtime/bin` under Recorder Application Support, then the
+oMLX app in the user and system Applications folders. The local model lives in
+`Alignment Models/Qwen3-ForcedAligner-0.6B-bf16` under Application Support.
+Override the executable, model directory or MLX site-packages directory with
+`RECORDER_ALIGNMENT_PYTHON`, `RECORDER_ALIGNMENT_MODEL`, or
+`RECORDER_ALIGNMENT_PACKAGES` in the app's launch environment. Supply an
+existing compatible installation for these local features.
 
 ## OpenAI-Compatible Transcription and Meeting Intelligence
 
@@ -316,28 +407,30 @@ FFprobe, or development-only synthetic provider runtime helper.
 
 ## Teams Auto Recording
 
-Teams Auto Recording uses the Microsoft Teams desktop Third-party app API to
-observe authoritative meeting state:
+Under **Settings → Recording → Teams**, enable **Teams Window Auto Mode (Beta)**.
+Select Microsoft Teams or All System Audio and grant the requested macOS audio permissions.
+Recorder checks the desktop app’s windows and local audio activity. When it detects
+a meeting, **Start Now** skips the five-second countdown. Closing or cancelling the
+countdown skips that meeting. Manually stopping an automatic recording also skips
+the remainder of that meeting. Recorder watches for the next one.
 
-1. Enable `Settings > Privacy > Third-party app API` in Teams and complete the
-   `Local Meeting Recorder` pairing request.
-2. Grant macOS Screen & System Audio Recording and microphone permission before
-   enabling automatic recording.
-3. Enable `Teams Auto Recording` in the recorder.
-4. Joining a meeting shows a silent, cancellable five-second countdown.
-   `Cancel` suppresses automatic recording only for the current meeting, until
-   that meeting ends.
-5. Leaving stops only a recording that was started automatically, and only
-   after Teams reports that the meeting has ended continuously for ten seconds.
-   Rejoining during that debounce keeps the recording running.
-6. A Teams API disconnect never stops an active recording.
-7. Screen capture starts off and remains a manual control. It can be enabled
-   during an active recording.
-8. `Teams Mute Sync` is independent of Teams Auto Recording and may remain
-   disabled.
-9. Manual recordings are never auto-stopped. Manually stopping an
-   automatically started recording suppresses automatic restart for the rest of
-   the same meeting.
+Two settings apply to future automatic recordings:
+
+- **Start local Live Transcript with each automatic recording** uses the selected
+  local speech engine and spoken language.
+- **Include audio from before the countdown ends** keeps up to 12 seconds of
+  audio in memory once a meeting candidate is detected. Saved recordings can
+  include the available opening audio. Skipping the meeting discards that buffer.
+
+When available, a Teams meeting subject supplies the initial library title.
+You can rename the recording in the library. Screen capture can be enabled
+manually during a recording.
+
+Recorder keeps recording through an uncertain meeting exit. Under
+**Settings → Recording → Silence reminder**, you can request a reminder after
+5 or 10 minutes of silence on both sources. The reminder lets you keep recording
+or stop. To end recording after an unanswered 60-second warning, enable the
+separate automatic-stop option.
 
 ## Mic Mute
 
@@ -373,7 +466,7 @@ entry, then use the retry button in the recorder.
 
 - Teams mute sync depends on the desktop Third-party app API being present and
   allowed by the signed-in tenant policy.
-- Transcription is post-call and file based, not streaming.
+- The post-call transcription workflow processes saved files. Live Transcript runs during recording.
 - Speaker diarization is not yet included.
 
 ## License

@@ -61,7 +61,9 @@ protocol RecordingPublicationCoordinating: AnyObject {
     var onPresentationChange: ((RecordingPublicationPresentation) -> Void)? { get set }
     var recoveryCenterSnapshot: RecoveryCenterSnapshot { get }
     var onRecoveryCenterSnapshotChange: ((RecoveryCenterSnapshot) -> Void)? { get set }
-    var onCompleted: ((RecordingPublicationCompleted) -> Void)? { get set }
+    var onCompleted: ((RecordingPublicationCompleted) throws -> Void)? { get set }
+    func recordCaptureStart(_ request: RecordingPublicationRequest) throws
+    func recoverStoppedCapture(_ id: UUID)
     func enqueue(_ request: RecordingPublicationRequest)
     func resume()
     func retryNow()
@@ -79,13 +81,14 @@ final class RecordingPublicationCoordinator: RecordingPublicationCoordinating {
     private var items: [RecordingPublicationItem] = []
     private var generation: UInt64 = 0
     private var worker: Task<Void, Never>?
+    private var sleepingGeneration: UInt64?
     private var loaded = false
     private var persistenceFailed = false
     private var deliveredIDs = Set<UUID>()
 
     var onPresentationChange: ((RecordingPublicationPresentation) -> Void)?
     var onRecoveryCenterSnapshotChange: ((RecoveryCenterSnapshot) -> Void)?
-    var onCompleted: ((RecordingPublicationCompleted) -> Void)?
+    var onCompleted: ((RecordingPublicationCompleted) throws -> Void)?
 
     init(manifestStore: any RecordingPublicationManifestStoring, destinationStore: RecordingDestinationStoring, publisher: RecordingSessionPublishing, pendingStore: RecordingPendingStore, retryDelays: [TimeInterval] = [2, 10, 30, 60, 300], sleeper: @escaping @Sendable (TimeInterval) async throws -> Void = { delay in try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000)) }) {
         self.manifestStore = manifestStore
@@ -96,25 +99,79 @@ final class RecordingPublicationCoordinator: RecordingPublicationCoordinating {
         self.sleeper = sleeper
     }
 
-    var presentation: RecordingPublicationPresentation { presentation(for: items) }
+    private var visibleItems: [RecordingPublicationItem] { items.filter { !$0.isActiveCapture } }
+    var presentation: RecordingPublicationPresentation { presentation(for: visibleItems) }
     var recoveryCenterSnapshot: RecoveryCenterSnapshot {
-        .init(presentation: presentation, items: loaded ? items.map(recoveryCenterItem(for:)) : [])
+        .init(presentation: presentation, items: loaded ? visibleItems.map(recoveryCenterItem(for:)) : [])
+    }
+
+    func recordCaptureStart(_ request: RecordingPublicationRequest) throws {
+        guard loadIfNeeded(), request.sourceIdentity != nil, request.sourceRootIdentity != nil,
+              !items.contains(where: { $0.id == request.id }) else {
+            throw RecordingPendingStoreError.unsafeSession
+        }
+        let previous = items
+        // loadOrRebuild may already have listed this newly created, empty
+        // folder if this is the first admission on a new installation.
+        items.removeAll { $0.sessionDirectoryName == request.sessionDirectoryName && $0.failureCategory == "manifestRecovery" }
+        var item = publicationItem(for: request)
+        item.state = .needsAttention
+        item.failureCategory = RecordingPublicationItem.activeCaptureCategory
+        items.append(item)
+        guard persist() else {
+            items = previous
+            throw RecordingPublicationManifestStoreError.writeFailed(EIO)
+        }
+    }
+
+    func recoverStoppedCapture(_ id: UUID) {
+        guard let index = items.firstIndex(where: { $0.id == id && $0.isActiveCapture }),
+              RecordingPublicationManifestStore.resumeInterruptedCapture(&items[index], in: pendingStore) else { return }
+        if persist() { wakeWorker() }
+        publishPresentation()
+    }
+
+    private func publicationItem(for request: RecordingPublicationRequest) -> RecordingPublicationItem {
+        .init(id: request.id, sessionDirectoryName: request.sessionDirectoryName, destinationIdentity: request.destinationIdentity,
+              workspaceFenceRevision: request.workspaceFence.revision, recordingSource: request.source, health: request.health,
+              metadataWarning: request.metadataWarning, sourceIdentity: request.sourceIdentity, sourceRootIdentity: request.sourceRootIdentity,
+              createdAt: Date(), lastAttemptAt: nil, attemptCount: 0, state: .pending, failureCategory: nil)
     }
 
     func enqueue(_ request: RecordingPublicationRequest) {
-        guard loadIfNeeded(), !items.contains(where: { $0.id == request.id }) else { publishPresentation(); return }
-        let item = RecordingPublicationItem(id: request.id, sessionDirectoryName: request.sessionDirectoryName, destinationIdentity: request.destinationIdentity, workspaceFenceRevision: request.workspaceFence.revision, recordingSource: request.source, health: request.health, metadataWarning: request.metadataWarning, sourceIdentity: request.sourceIdentity, sourceRootIdentity: request.sourceRootIdentity, createdAt: Date(), lastAttemptAt: nil, attemptCount: 0, state: .pending, failureCategory: nil)
-        items.append(item)
-        guard persist() else { items.removeLast(); publishPresentation(); return }
-        publishPresentation(); startWorker()
+        guard loadIfNeeded() else { publishPresentation(); return }
+        let item = publicationItem(for: request)
+        if let index = items.firstIndex(where: { $0.id == request.id }) {
+            let active = items[index]
+            guard active.isActiveCapture, active.sessionDirectoryName == item.sessionDirectoryName,
+                  active.destinationIdentity == item.destinationIdentity, active.sourceIdentity == item.sourceIdentity,
+                  active.sourceRootIdentity == item.sourceRootIdentity else { return }
+            items[index] = item
+        } else {
+            // enqueue supersedes discovery for this folder. Missing identities still
+            // take the explicit needs-attention path in drain, before any publication.
+            items.removeAll { $0.sessionDirectoryName == item.sessionDirectoryName && $0.failureCategory == "manifestRecovery" }
+            items.append(item)
+        }
+        // Keep the admitted request visible and retryable even when disk persistence
+        // fails. Do not start publication until a later save succeeds.
+        guard persist() else { publishPresentation(); return }
+        publishPresentation(); wakeWorker()
     }
 
     func resume() { if loadIfNeeded() { startWorker() }; publishPresentation() }
 
     func retryNow() {
         guard loadIfNeeded() else { publishPresentation(); return }
-        generation &+= 1; worker?.cancel(); worker = nil
         let old = items
+        for index in items.indices where canRetryRecoveryMetadata(items[index]) {
+            _ = RecordingPublicationManifestStore.resumeInterruptedCapture(&items[index], in: pendingStore)
+        }
+        for index in items.indices where items[index].failureCategory == "directorySyncUnsupported" {
+            items[index].state = hasPublishedEvidence(items[index]) ? .published : .pending
+            items[index].failureCategory = nil
+            items[index].lastAttemptAt = nil
+        }
         let retryable = items.filter { $0.state == .waitingForDestination || ($0.state == .pending && $0.failureCategory == "transient") || ($0.state == .published && ($0.failureCategory == "destinationUnavailable" || $0.failureCategory == "transient")) }
         let retained = items.filter { item in !retryable.contains(where: { $0.id == item.id }) }
         items = retryable + retained
@@ -127,10 +184,21 @@ final class RecordingPublicationCoordinator: RecordingPublicationCoordinating {
             items[index].lastAttemptAt = nil
         }
         guard persist() else { items = old; publishPresentation(); return }
-        publishPresentation(); startWorker()
+        publishPresentation(); wakeWorker()
     }
 
     func shutdown() { generation &+= 1; worker?.cancel(); worker = nil }
+
+    private func wakeWorker() {
+        // A sleeping retry can be interrupted. A publish or validation already in flight owns its item.
+        if sleepingGeneration == generation {
+            generation &+= 1
+            worker?.cancel()
+            worker = nil
+            sleepingGeneration = nil
+        }
+        startWorker()
+    }
 
     private func startWorker() {
         guard worker == nil else { return }
@@ -140,11 +208,13 @@ final class RecordingPublicationCoordinator: RecordingPublicationCoordinating {
     }
 
     private func drain(generation workerGeneration: UInt64) async {
-        defer { if generation == workerGeneration { worker = nil; publishPresentation() } }
+        defer { if generation == workerGeneration { worker = nil; sleepingGeneration = nil; publishPresentation() } }
         while current(workerGeneration) && !persistenceFailed {
             guard let item = nextEligibleItem() else {
                 guard let delay = nextRetryDelay() else { return }
+                sleepingGeneration = workerGeneration
                 do { try await sleeper(delay) } catch { return }
+                if sleepingGeneration == workerGeneration { sleepingGeneration = nil }
                 continue
             }
             guard item.sourceIdentity != nil, item.sourceRootIdentity != nil else {
@@ -183,8 +253,14 @@ final class RecordingPublicationCoordinator: RecordingPublicationCoordinating {
             }
             if try !pendingStore.isSessionAbsent(named: item.sessionDirectoryName) {
                 let session = try pendingStore.openSession(for: item.sessionDirectoryName)
-                guard session.rootIdentity == .init(device: rootDevice, inode: rootInode),
-                      session.identity == .init(device: sourceDevice, inode: sourceInode) else {
+                let expectedRoot = item.sourceRootIdentity.flatMap {
+                    $0.inode == rootInode ? $0 : nil
+                } ?? .init(device: rootDevice, inode: rootInode)
+                let expectedSource = item.sourceIdentity.flatMap {
+                    $0.inode == sourceInode ? $0 : nil
+                } ?? .init(device: sourceDevice, inode: sourceInode)
+                guard session.rootIdentity.matchesPersisted(expectedRoot),
+                      session.identity.matchesPersisted(expectedSource) else {
                     _ = transition(item.id, to: .needsAttention, category: "sourceReplacement")
                     return
                 }
@@ -192,7 +268,17 @@ final class RecordingPublicationCoordinator: RecordingPublicationCoordinating {
             }
             guard current(workerGeneration) else { return }
             let completed = RecordingPublicationCompleted(itemID: item.id, destinationIdentity: item.destinationIdentity, folderURL: validated.folderURL, recordingURL: validated.folderURL.appendingPathComponent(recording).standardizedFileURL, workspaceFence: .init(revision: item.workspaceFenceRevision), source: item.recordingSource, health: item.health, metadataWarning: item.metadataWarning)
-            if deliveredIDs.insert(item.id).inserted { onCompleted?(completed) }
+            if !deliveredIDs.contains(item.id), let onCompleted {
+                do {
+                    try onCompleted(completed)
+                } catch {
+                    // Publication already succeeded. Keep its manifest entry so the
+                    // consumer can retry this same completion after a write failure.
+                    _ = recordPublishedTransient(item.id)
+                    return
+                }
+                deliveredIDs.insert(item.id)
+            }
             guard current(workerGeneration) else { return }
             let old = items; items.removeAll { $0.id == item.id }
             guard persist() else { items = old; return }
@@ -228,6 +314,7 @@ final class RecordingPublicationCoordinator: RecordingPublicationCoordinating {
         switch publicationError {
         case .some(.destinationUnavailable): return transition(id, to: .waitingForDestination, category: "destinationUnavailable")
         case .some(.invalidSource), .some(.unsafeEntry), .some(.invalidMedia), .some(.verificationMismatch): return transition(id, to: .needsAttention, category: "invalidSource")
+        case .some(.directorySyncUnsupported): return transition(id, to: .needsAttention, category: "directorySyncUnsupported")
         case .some(.destinationCollision): return transition(id, to: .needsAttention, category: "destinationCollision")
         default: return transition(id, to: .pending, category: "transient")
         }
@@ -275,7 +362,7 @@ final class RecordingPublicationCoordinator: RecordingPublicationCoordinating {
     private func retryDelay(for item: RecordingPublicationItem) -> TimeInterval { retryDelays[min(max(item.attemptCount - 1, 0), retryDelays.count - 1)] }
     private func isTerminalPublicationError(_ error: Error) -> Bool {
         switch error as? RecordingPublicationError {
-        case .some(.invalidSource), .some(.unsafeEntry), .some(.invalidMedia), .some(.verificationMismatch), .some(.destinationCollision): return true
+        case .some(.invalidSource), .some(.unsafeEntry), .some(.invalidMedia), .some(.verificationMismatch), .some(.destinationCollision), .some(.directorySyncUnsupported): return true
         default: return false
         }
     }
@@ -298,7 +385,28 @@ final class RecordingPublicationCoordinator: RecordingPublicationCoordinating {
         let text = persistenceFailed ? "Publish failed" : attention > 0 ? "Needs attention" : waiting > 0 ? "Waiting for destination" : pending > 0 ? "Publishing" : "Up to date"
         return .init(stateText: text, pendingCount: pending, waitingCount: waiting, needsAttentionCount: attention)
     }
+    private func canRetryRecoveryMetadata(_ item: RecordingPublicationItem) -> Bool {
+        item.state == .needsAttention && item.failureCategory == "recoveryMetadata"
+            && item.sourceIdentity != nil && item.sourceRootIdentity != nil
+    }
+
     private func recoveryCenterItem(for item: RecordingPublicationItem) -> RecoveryCenterItem {
+        if persistenceFailed {
+            return .init(id: item.id, source: item.recordingSource, createdAt: item.createdAt,
+                         state: .needsAttention,
+                         safeStatusText: "The publication queue could not be saved. Local recording retained.",
+                         canRetry: true)
+        }
+        if canRetryRecoveryMetadata(item) {
+            return .init(id: item.id, source: item.recordingSource, createdAt: item.createdAt,
+                         state: .needsAttention, safeStatusText: "Could not save recovery details. Local recording retained.",
+                         canRetry: true)
+        }
+        if item.failureCategory == "directorySyncUnsupported" {
+            return .init(id: item.id, source: item.recordingSource, createdAt: item.createdAt, state: .needsAttention,
+                         safeStatusText: "The destination cannot confirm durable storage. Local recording retained. Retry when the destination supports directory sync.",
+                         canRetry: true)
+        }
         let needsAttention = item.sourceIdentity == nil || item.sourceRootIdentity == nil || item.state == .needsAttention
         if needsAttention {
             return .init(id: item.id, source: item.recordingSource, createdAt: item.createdAt,

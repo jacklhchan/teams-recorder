@@ -176,6 +176,7 @@ struct NativeOpenAICompatibleTranscriptionService:
         )
         var texts: [String] = []
         var responseFormats: [String] = []
+        var qualityChunks: [TranscriptQualityChunk] = []
         var logEvents: [TranscriptionLogEvent] = [
             .started,
             .preparedChunks(chunks.count)
@@ -209,6 +210,10 @@ struct NativeOpenAICompatibleTranscriptionService:
                     previousText: texts.last
                 )
             )
+            qualityChunks.append(TranscriptQualityChecker.check(
+                text: result.text, segments: result.segments,
+                chunkIndex: offset + 1, start: chunk.start, duration: chunk.duration
+            ))
             texts.append(result.text)
             responseFormats.append(result.responseFormat.rawValue)
             logEvents.append(
@@ -227,7 +232,8 @@ struct NativeOpenAICompatibleTranscriptionService:
                 model: request.snapshot.profile.asrModel,
                 language: request.snapshot.profile.language,
                 chunkCount: chunks.count,
-                responseFormats: responseFormats
+                responseFormats: responseFormats,
+                quality: .init(chunks: qualityChunks, finalText: final)
             ),
             logEvents: logEvents,
             sessionFolder: request.sessionFolder

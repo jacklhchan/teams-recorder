@@ -6,6 +6,13 @@ final class TeamsMeetingWindowResolverTests: XCTestCase {
     private let beforeMeeting = Date(timeIntervalSinceReferenceDate: 1_000)
     private let meetingStarted = Date(timeIntervalSinceReferenceDate: 1_100)
 
+    func testLocalizedNavigationAndPrejoinAreIneligibleForAutomation() {
+        for title in ["行事曆 | Microsoft Teams", "日历 | Microsoft Teams", "聊天 | Microsoft Teams", "加入會議 | Microsoft Teams", "Alex | 聊天 | Microsoft Teams"] {
+            XCTAssertTrue(TeamsMeetingWindowResolver.isUtilityOrPrejoinTitle(title), title)
+        }
+        XCTAssertFalse(TeamsMeetingWindowResolver.isUtilityOrPrejoinTitle("Quarterly review | Microsoft Teams"))
+    }
+
     func testRejectsNonTeamsUtilitySizedAndNonNormalLayerWindows() {
         XCTAssertEqual(TeamsMeetingWindowResolver.rejectionReasons(for: snapshot(title: "Settings")), [.utilityTitle])
         XCTAssertEqual(TeamsMeetingWindowResolver.rejectionReasons(for: snapshot(title: "Notification")), [.utilityTitle])

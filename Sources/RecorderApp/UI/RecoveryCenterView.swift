@@ -2,6 +2,8 @@ import SwiftUI
 
 struct RecoveryCenterView: View {
     @ObservedObject var model: AppModel
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.recorderReduceMotionOverride) private var reduceMotionOverride
 
     private var snapshot: RecoveryCenterSnapshot { model.recoveryCenterSnapshot }
 
@@ -9,6 +11,7 @@ struct RecoveryCenterView: View {
         VStack(alignment: .leading, spacing: 20) {
             Text("Recovery")
                 .font(.largeTitle.bold())
+                .accessibilityAddTraits(.isHeader)
                 .background(
                     RecorderDestinationAccessibilityMarker(
                         identifier: "recorder.recovery.title",
@@ -19,12 +22,12 @@ struct RecoveryCenterView: View {
             if snapshot.items.isEmpty {
                 ContentUnavailableView(
                     "No local recordings need recovery",
-                    systemImage: "tray"
+                    systemImage: "checkmark.circle"
                 )
             } else {
                 retainedCopies
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 20) {
+                    LazyVStack(alignment: .leading, spacing: 16) {
                         ForEach(RecoveryCenterGroup.allCases, id: \.self) { group in
                             let items = snapshot.items.filter { group.contains($0) }
                             if !items.isEmpty {
@@ -38,7 +41,8 @@ struct RecoveryCenterView: View {
 
             actions
         }
-        .padding(16)
+        .padding(20)
+        .animation((reduceMotionOverride ?? reduceMotion) ? nil : .easeOut(duration: 0.18), value: snapshot.items.isEmpty)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .accessibilityIdentifier(RecorderActionID.recoveryCenterRoot)
         .background(
@@ -74,44 +78,50 @@ struct RecoveryCenterView: View {
         _ group: RecoveryCenterGroup,
         items: [RecoveryCenterItem]
     ) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text(group.title)
-                .font(.title3.weight(.semibold))
+        GroupBox {
+            VStack(alignment: .leading, spacing: 0) {
+                ForEach(items) { item in
+                    if item.id != items.first?.id { Divider() }
+                    HStack(alignment: .firstTextBaseline, spacing: 12) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(sourceLabel(for: item.source)).font(.headline)
+                            Text(item.safeStatusText)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        Spacer(minLength: 8)
+                        Text(item.createdAt, format: .dateTime.year().month().day().hour().minute())
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.vertical, 9)
+                    .padding(.horizontal, 4)
+                    .accessibilityElement(children: .combine)
+                    .accessibilityIdentifier(
+                        group == .needsAttention
+                            ? RecorderActionID.recoveryCenterNeedsAttention
+                            : "recorder.recovery.item.\(item.id.uuidString)"
+                    )
+                    .background(
+                        RecorderDestinationAccessibilityMarker(
+                            identifier: group == .needsAttention
+                                ? RecorderActionID.recoveryCenterNeedsAttention
+                                : "recorder.recovery.item.\(item.id.uuidString)",
+                            label: "\(sourceLabel(for: item.source)) \(group.stateLabel) \(item.safeStatusText)"
+                        )
+                    )
+                }
+            }
+        } label: {
+            Label(group.title, systemImage: group.symbol)
+                .font(.headline)
+                .accessibilityAddTraits(.isHeader)
                 .background(
                     RecorderDestinationAccessibilityMarker(
                         identifier: "recorder.recovery.group.\(group.identifier)",
                         label: group.title
                     )
                 )
-            ForEach(items) { item in
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(sourceLabel(for: item.source))
-                        .font(.headline)
-                    Text(item.createdAt, format: .dateTime.year().month().day().hour().minute())
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                    Text(group.stateLabel)
-                        .font(.subheadline)
-                    Text(item.safeStatusText)
-                        .foregroundStyle(.secondary)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(12)
-                .background(.quaternary, in: RoundedRectangle(cornerRadius: 10))
-                .accessibilityIdentifier(
-                    group == .needsAttention
-                        ? RecorderActionID.recoveryCenterNeedsAttention
-                        : "recorder.recovery.item.\(item.id.uuidString)"
-                )
-                .background(
-                    RecorderDestinationAccessibilityMarker(
-                        identifier: group == .needsAttention
-                            ? RecorderActionID.recoveryCenterNeedsAttention
-                            : "recorder.recovery.item.\(item.id.uuidString)",
-                        label: "\(sourceLabel(for: item.source)) \(group.stateLabel) \(item.safeStatusText)"
-                    )
-                )
-            }
         }
     }
 
@@ -119,7 +129,7 @@ struct RecoveryCenterView: View {
     private var actions: some View {
         HStack {
             if snapshot.items.contains(where: \.canRetry) {
-                Button("Retry Now", action: model.retryPendingRecordings)
+                Button("Retry Now", systemImage: "arrow.clockwise", action: model.retryPendingRecordings)
                     .accessibilityIdentifier(RecorderActionID.recoveryCenterRetry)
                     .background(
                         RecorderDestinationAccessibilityMarker(
@@ -128,7 +138,7 @@ struct RecoveryCenterView: View {
                     )
             }
             if snapshot.presentation.retainedLocalCount > 0 {
-                Button("Open Local Copies", action: model.openPendingRecordingsFolder)
+                Button("Open Local Copies", systemImage: "folder", action: model.openPendingRecordingsFolder)
                     .accessibilityIdentifier(RecorderActionID.recoveryCenterOpenLocal)
                     .background(
                         RecorderDestinationAccessibilityMarker(
@@ -137,7 +147,7 @@ struct RecoveryCenterView: View {
                     )
             }
             if model.recordingDestinationState == .needsFolderAccess {
-                Button("Restore Folder Access", action: model.chooseOutputFolder)
+                Button("Restore Folder Access", systemImage: "folder.badge.gearshape", action: model.chooseOutputFolder)
                     .accessibilityIdentifier(RecorderActionID.recoveryCenterRestoreAccess)
                     .background(
                         RecorderDestinationAccessibilityMarker(
@@ -167,6 +177,14 @@ private enum RecoveryCenterGroup: CaseIterable {
         case .publishingOrPending: "Publishing / Pending"
         case .waitingForDestination: "Waiting for destination"
         case .needsAttention: "Needs attention"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .publishingOrPending: "arrow.up.doc"
+        case .waitingForDestination: "clock"
+        case .needsAttention: "exclamationmark.triangle"
         }
     }
 

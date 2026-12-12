@@ -3,6 +3,23 @@ import XCTest
 
 final class TeamsAutoMeetingCoordinatorTests: XCTestCase {
     @MainActor
+    func testStartNowOnlyConsumesAnActiveCountdownOnce() {
+        let coordinator = TeamsAutoMeetingCoordinator()
+        var commands: [TeamsAutoMeetingCommand] = []
+        coordinator.onCommand = { commands.append($0) }
+        coordinator.setEnabled(true)
+        coordinator.startCountdownNow()
+        XCTAssertTrue(commands.isEmpty)
+        coordinator.handleMeetingState(isInMeeting: true)
+        coordinator.startCountdownNow()
+        coordinator.startCountdownNow()
+        coordinator.cancelCountdown()
+        XCTAssertEqual(coordinator.state, .starting)
+        XCTAssertFalse(coordinator.hasPendingTimer)
+        XCTAssertEqual(commands, [.startRecording])
+    }
+
+    @MainActor
     func testConfirmedEndStopsAutomaticRecordingWithoutSecondDebounce() async {
         let ticker = ManualAutoMeetingTicker()
         let coordinator = TeamsAutoMeetingCoordinator(
@@ -17,6 +34,8 @@ final class TeamsAutoMeetingCoordinatorTests: XCTestCase {
         coordinator.automaticStartSucceeded()
 
         coordinator.handleConfirmedMeetingEnd()
+        coordinator.handleConfirmedMeetingEnd()
+        coordinator.handleMeetingState(isInMeeting: false)
 
         XCTAssertEqual(commands, [.startRecording, .stopRecording])
         XCTAssertFalse(coordinator.hasPendingTimer)
@@ -35,6 +54,27 @@ final class TeamsAutoMeetingCoordinatorTests: XCTestCase {
 
         XCTAssertEqual(coordinator.state, .waitingForMeeting)
         XCTAssertEqual(commands, [])
+    }
+
+    @MainActor
+    func testConfirmedEndDuringDebounceSendsOnlyTheUnsuppressedStopOnce() async {
+        for suppress in [false, true] {
+            let ticker = ManualAutoMeetingTicker()
+            let coordinator = TeamsAutoMeetingCoordinator(startCountdownSeconds: 1, tick: { await ticker.waitForTick() })
+            var commands: [TeamsAutoMeetingCommand] = []
+            coordinator.onCommand = { commands.append($0) }
+            coordinator.setEnabled(true)
+            coordinator.handleMeetingState(isInMeeting: true)
+            await ticker.fireAndWaitForAcknowledgement()
+            coordinator.automaticStartSucceeded()
+            coordinator.handleMeetingState(isInMeeting: false)
+            if suppress { coordinator.suppressUntilMeetingEnd() }
+            coordinator.handleConfirmedMeetingEnd()
+            coordinator.handleConfirmedMeetingEnd()
+            coordinator.handleMeetingState(isInMeeting: false)
+            XCTAssertFalse(coordinator.hasPendingTimer)
+            XCTAssertEqual(commands, suppress ? [.startRecording] : [.startRecording, .stopRecording])
+        }
     }
 
     @MainActor
@@ -111,6 +151,77 @@ final class TeamsAutoMeetingCoordinatorTests: XCTestCase {
         XCTAssertEqual(coordinator.state, .waitingForMeeting)
         XCTAssertFalse(coordinator.hasPendingTimer)
         XCTAssertEqual(commands, [])
+    }
+
+    @MainActor
+    func testRearmCurrentMeetingAcceptsStartBlockedOnce() async {
+        let ticker = ManualAutoMeetingTicker()
+        let coordinator = TeamsAutoMeetingCoordinator(
+            startCountdownSeconds: 1,
+            tick: { await ticker.waitForTick() }
+        )
+        var commands: [TeamsAutoMeetingCommand] = []
+        coordinator.onCommand = { commands.append($0) }
+
+        coordinator.setEnabled(true)
+        coordinator.handleMeetingState(isInMeeting: true)
+        await Task.yield()
+        await fire(ticker)
+        coordinator.automaticStartBlocked("Storage is critically low.")
+
+        guard coordinator.rearmCurrentMeeting() else {
+            return XCTFail("Expected blocked meeting to re-arm")
+        }
+        XCTAssertFalse(coordinator.rearmCurrentMeeting())
+        XCTAssertEqual(
+            coordinator.state,
+            .startCountdown(secondsRemaining: 1)
+        )
+
+        await fire(ticker)
+        XCTAssertEqual(coordinator.state, .starting)
+        XCTAssertEqual(commands, [.startRecording, .startRecording])
+    }
+
+    @MainActor
+    func testRearmCurrentMeetingRejectsStartFailedRecordingDisabledAndEndedStates() async {
+        let failedTicker = ManualAutoMeetingTicker()
+        let failed = TeamsAutoMeetingCoordinator(
+            startCountdownSeconds: 1,
+            tick: { await failedTicker.waitForTick() }
+        )
+        failed.setEnabled(true)
+        failed.handleMeetingState(isInMeeting: true)
+        await Task.yield()
+        await fire(failedTicker)
+        failed.automaticStartFailed("failed")
+        XCTAssertFalse(failed.rearmCurrentMeeting())
+
+        let recordingTicker = ManualAutoMeetingTicker()
+        let recording = TeamsAutoMeetingCoordinator(
+            startCountdownSeconds: 1,
+            tick: { await recordingTicker.waitForTick() }
+        )
+        recording.setEnabled(true)
+        recording.handleMeetingState(isInMeeting: true)
+        await Task.yield()
+        await fire(recordingTicker)
+        recording.automaticStartSucceeded()
+        XCTAssertFalse(recording.rearmCurrentMeeting())
+
+        let disabled = TeamsAutoMeetingCoordinator()
+        disabled.setEnabled(true)
+        disabled.handleMeetingState(isInMeeting: true)
+        disabled.cancelCountdown()
+        disabled.setEnabled(false)
+        XCTAssertFalse(disabled.rearmCurrentMeeting())
+
+        let ended = TeamsAutoMeetingCoordinator()
+        ended.setEnabled(true)
+        ended.handleMeetingState(isInMeeting: true)
+        ended.automaticStartBlocked("blocked")
+        ended.handleMeetingState(isInMeeting: false)
+        XCTAssertFalse(ended.rearmCurrentMeeting())
     }
 
     @MainActor

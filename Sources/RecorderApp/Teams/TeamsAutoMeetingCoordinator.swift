@@ -104,7 +104,7 @@ final class TeamsAutoMeetingCoordinator {
 
     func handleMeetingState(isInMeeting: Bool) {
         self.isInMeeting = isInMeeting
-        guard isEnabled else { return }
+        guard isEnabled, automaticStopPhase != .committed else { return }
 
         if isInMeeting {
             switch state {
@@ -142,8 +142,7 @@ final class TeamsAutoMeetingCoordinator {
 
     func handleConfirmedMeetingEnd() {
         isInMeeting = false
-        guard isEnabled else { return }
-
+        guard isEnabled, automaticStopPhase != .committed else { return }
         switch state {
         case .startCountdown:
             invalidateTimer()
@@ -151,8 +150,13 @@ final class TeamsAutoMeetingCoordinator {
         case .starting:
             state = .waitingForMeeting
             onCommand?(.cancelAutomaticStart)
-        case .automaticRecording:
+        case .automaticRecording, .stopCountdown:
+            let suppressStop = suppressesStopCommandUntilEndDebounce
             invalidateTimer()
+            if suppressStop {
+                state = .waitingForMeeting
+                return
+            }
             automaticStopPhase = .committed
             onCommand?(.stopRecording)
         case .suppressedUntilMeetingEnd, .startBlocked, .startFailed:
@@ -160,6 +164,15 @@ final class TeamsAutoMeetingCoordinator {
         default:
             break
         }
+    }
+
+    func startCountdownNow() {
+        guard case .startCountdown = state, isEnabled, isInMeeting else { return }
+        invalidateTimer()
+        let expectedGeneration = generation
+        state = .starting
+        guard generation == expectedGeneration, isEnabled, isInMeeting, state == .starting else { return }
+        onCommand?(.startRecording)
     }
 
     func cancelCountdown() {
@@ -170,9 +183,14 @@ final class TeamsAutoMeetingCoordinator {
 
     @discardableResult
     func rearmCurrentMeeting() -> Bool {
-        guard isEnabled,
-              isInMeeting,
-              state == .suppressedUntilMeetingEnd else {
+        let canRearm: Bool
+        switch state {
+        case .suppressedUntilMeetingEnd, .startBlocked:
+            canRearm = true
+        default:
+            canRearm = false
+        }
+        guard isEnabled, isInMeeting, canRearm else {
             return false
         }
         beginTimer(.start, seconds: startCountdownSeconds)
@@ -274,12 +292,7 @@ final class TeamsAutoMeetingCoordinator {
                     self.timerTask = nil
                     switch kind {
                     case .start:
-                        self.state = .starting
-                        guard self.generation == expectedGeneration,
-                              self.isEnabled,
-                              self.isInMeeting,
-                              self.state == .starting else { return }
-                        self.onCommand?(.startRecording)
+                        self.startCountdownNow()
                     case .stop:
                         if self.suppressesStopCommandUntilEndDebounce {
                             self.suppressesStopCommandUntilEndDebounce = false

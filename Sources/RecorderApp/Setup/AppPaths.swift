@@ -9,6 +9,15 @@ struct AppPaths: Sendable {
         applicationSupportRoot: FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
     )
 
+    // An AppModel constructed by XCTest must never publish fake media into the real recovery queue.
+    static var forAppModel: AppPaths {
+        if ProcessInfo.processInfo.processName == "xctest" || Bundle.allBundles.contains(where: { $0.bundleURL.pathExtension == "xctest" }) {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent("RecorderTest-" + UUID().uuidString, isDirectory: true)
+            return AppPaths(homeDirectory: root, applicationSupportRoot: root)
+        }
+        return .live
+    }
+
     var recordingsDirectory: URL {
         homeDirectory.appendingPathComponent("Downloads", isDirectory: true)
     }

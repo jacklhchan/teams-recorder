@@ -67,7 +67,20 @@ final class VideoGateTests: XCTestCase {
         _ = gate.submitFrame(at: time(960), isComplete: true, sourceAvailable: true, filterRevision: revision(7))
         gate.commitRealFrame(at: time(960))
 
-        XCTAssertEqual(gate.submitFrame(at: time(959), isComplete: true, sourceAvailable: true, filterRevision: revision(6)), [])
+        XCTAssertEqual(gate.submitFrame(at: time(959), isComplete: true, sourceAvailable: true, filterRevision: revision(6)), [.appendClosingBlack(time(1_040))])
+    }
+
+    func testUserDisablingScreenWhenVideoLeadsAudioCommitsBlackOnNextEncodedTick() {
+        var gate = startedGate()
+        _ = gate.setScreenIntent(true, at: time(0))
+        gate.commitRealFrame(at: time(4_800))
+
+        XCTAssertEqual(gate.setScreenIntent(false, at: time(3_840)), [.appendClosingBlack(time(4_880))])
+        gate.commitClosingBlack(at: time(4_880))
+        XCTAssertEqual(gate.recordedScreenIntervals, [
+            RecordedScreenInterval(startSeconds: 0.1, endSeconds: Double(4_880) / 48_000)
+        ])
+        XCTAssertEqual(gate.submitFrame(at: time(5_000), isComplete: true, sourceAvailable: true, filterRevision: revision(7)), [.drop])
     }
 
     func testMidRecordingCloseUsesNextEncodedTickAndKeepsLogicalIntervalEnd() {

@@ -38,7 +38,7 @@ final class TeamsAutoMeetingCountdownRenderTests: XCTestCase {
             let host = CountdownRenderHost(
                 rootView: TeamsAutoMeetingCountdownView(
                     seconds: seconds,
-                    cancel: { cancellations += 1 },
+                    startNow: {}, cancel: { cancellations += 1 },
                     panelState: .expanded
                 )
             )
@@ -57,7 +57,7 @@ final class TeamsAutoMeetingCountdownRenderTests: XCTestCase {
         for (motion, transparency, expectedMotion, expectedGlass) in variants {
             XCTAssertEqual(TeamsAutoMeetingCountdownAccessibility.allIDs, identifiers)
             XCTAssertEqual(TeamsAutoMeetingCountdownAccessibility.cancelLabel, "Cancel automatic recording")
-            let host = CountdownRenderHost(rootView: TeamsAutoMeetingCountdownView(seconds: 8, cancel: {}, panelState: .expanded).environment(\.recorderReduceMotionOverride, motion).environment(\.recorderReduceTransparencyOverride, transparency))
+            let host = CountdownRenderHost(rootView: TeamsAutoMeetingCountdownView(seconds: 8, startNow: {}, cancel: {}, panelState: .expanded).environment(\.recorderReduceMotionOverride, motion).environment(\.recorderReduceTransparencyOverride, transparency))
             defer { host.close() }
             XCTAssertTrue(host.contains(expectedMotion))
             XCTAssertFalse(host.contains(expectedMotion == "recorder.motion.scale" ? "recorder.motion.no-scale" : "recorder.motion.scale"))
@@ -86,7 +86,7 @@ private struct CountdownCollapseHarness: View {
     var body: some View {
         TeamsAutoMeetingCountdownView(
             seconds: 8,
-            cancel: {},
+            startNow: {}, cancel: {},
             panelState: panelState,
             togglePanel: {
                 panelState = panelState == .expanded ? .collapsed : .expanded

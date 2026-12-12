@@ -19,6 +19,17 @@ final class TimestampedAudioMixerTests: XCTestCase {
         XCTAssertGreaterThan(block.left[2], 0.48)
     }
 
+    func testStartingCaptionsMidBlockExcludesEarlierFrames() throws {
+        var mixer = try makeMixer()
+        _ = try mixer.push(stereo(.microphone, startFrame: 0, samples: [1, 1, 1, 1]))
+        var microphone: [Float] = []
+        mixer.captionStartFrame = 2
+        mixer.subtitleAudio = { microphone += $0.microphone }
+        let output = try mixer.push(stereo(.system, startFrame: 0, samples: [0, 0, 0, 0]))
+        XCTAssertEqual(microphone, [1, 1])
+        XCTAssertEqual(output.first?.left.count, 4)
+    }
+
     func testFinalFlushWithoutPendingSamplesDoesNotCreateSilence() throws {
         var mixer = try makeMixer()
 
@@ -35,6 +46,18 @@ final class TimestampedAudioMixerTests: XCTestCase {
         let output = try mixer.push(stereo(.microphone, startFrame: 0, samples: [1, 1, 1, 1]))
 
         XCTAssertEqual(try XCTUnwrap(output.first).left[0], 0.24, accuracy: 0.001)
+    }
+
+    func testMutedPendingFramesStaySilentWhenOtherSourceArrivesAfterUnmute() throws {
+        var mixer = try makeMixer()
+        var microphone: [Float] = []
+        mixer.subtitleAudio = { microphone += $0.microphone }
+        mixer.isMicrophoneMuted = true
+        _ = try mixer.push(stereo(.microphone, startFrame: 0, samples: [1, 1, 1, 1]))
+        mixer.isMicrophoneMuted = false
+        let output = try mixer.push(stereo(.system, startFrame: 0, samples: [0, 0, 0, 0]))
+        XCTAssertEqual(microphone, [0, 0, 0, 0])
+        XCTAssertEqual(output.first?.left, [0, 0, 0, 0])
     }
 
     func testLateBlockCannotRewriteAlreadyEmittedFrames() throws {

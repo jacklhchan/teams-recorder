@@ -13,6 +13,9 @@ struct RecordingPlaybackView: View {
     let setVolume: (Float) -> Void
     let setRate: (Float) -> Void
 
+    @State private var showsHealth = false
+    @State private var transcript: PlaybackTimeline?
+    @State private var showsTranscript = true
     @State private var volume = 1.0
     @State private var selectedRate: Float = 1
 
@@ -23,7 +26,18 @@ struct RecordingPlaybackView: View {
     var body: some View {
         VStack(spacing: 16) {
             metadataHeader
-            mediaStage
+            if let transcript, showsTranscript {
+                GeometryReader { geometry in
+                    HStack(spacing: 16) {
+                        mediaStage.frame(maxWidth: .infinity, maxHeight: .infinity)
+                        PlaybackTranscriptSidebar(timeline: transcript, progress: progress, seek: seekPlayback)
+                            .frame(width: min(380, geometry.size.width * 0.46))
+                    }
+                }
+                .frame(minHeight: 84)
+            } else {
+                mediaStage
+            }
             timeline
             transportControls
             metadataChips
@@ -31,6 +45,11 @@ struct RecordingPlaybackView: View {
         .padding(24)
         .background(Color(nsColor: .windowBackgroundColor))
         .accessibilityIdentifier("recorder.playback.root")
+        .task(id: session.id) {
+            let loaded = await PlaybackTimeline.load(session: session, duration: max(duration, session.duration))
+            guard !Task.isCancelled else { return }
+            transcript = loaded.rows.isEmpty && loaded.plainText.isEmpty ? nil : loaded
+        }
         .overlay {
             keyboardShortcuts
         }
@@ -51,6 +70,14 @@ struct RecordingPlaybackView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
+            if transcript != nil {
+                Toggle(isOn: $showsTranscript) {
+                    Label("Transcript", systemImage: "sidebar.right")
+                }
+                .toggleStyle(.button)
+                .help("Show or hide the playback transcript")
+                .accessibilityIdentifier("recorder.playback.toggle-transcript")
+            }
             Button(action: revealRecording) {
                 Label("Show in Finder", systemImage: "folder")
             }
@@ -258,6 +285,21 @@ struct RecordingPlaybackView: View {
                     systemImage: "exclamationmark.triangle.fill",
                     identifier: "recorder.playback.recoveryChip"
                 )
+            }
+            if FileManager.default.fileExists(atPath: session.folderURL.appendingPathComponent("audio-health.json").path) {
+                Button("Capture health", systemImage: "waveform.path.ecg") { showsHealth = true }
+                    .controlSize(.small)
+                    .popover(isPresented: $showsHealth) {
+                        ScrollView {
+                            VStack(spacing: 14) {
+                                RecordingProtectionTimeline(folder: session.folderURL)
+                                if FileManager.default.fileExists(atPath: session.folderURL.appendingPathComponent("speech-tracks.caf").path) {
+                                    TrackRemixControls(folder: session.folderURL)
+                                }
+                            }.padding(16)
+                        }
+                        .frame(width: 360, height: 340)
+                    }
             }
             Spacer(minLength: 0)
         }

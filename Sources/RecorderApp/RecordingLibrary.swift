@@ -9,6 +9,7 @@ enum RecordingSource: String, Codable, Equatable, Hashable, Sendable {
 enum RecordingTitleOrigin: String, Codable, Equatable, Hashable, Sendable {
     case unset
     case meetingIntelligence
+    case teamsMeeting
     case manual
 }
 
@@ -341,6 +342,23 @@ enum TranscriptionStateStore {
 }
 
 enum TranscriptDocumentStore {
+    static let liveDraftName = "Live Transcript.txt"
+    static let editedDraftName = "Live Transcript - Edited.txt"
+
+    static func editedDraftURL(in folder: URL) -> URL? {
+        firstExisting([editedDraftName], in: folder)
+    }
+
+    static let reviewedDraftName = "Live Transcript - Reviewed.txt"
+
+    static func reviewedDraftURL(in folder: URL) -> URL? {
+        firstExisting([reviewedDraftName, "Live Transcript - Codex.txt"], in: folder)
+    }
+
+    static func liveDraftURL(in folder: URL) -> URL? {
+        firstExisting([liveDraftName], in: folder)
+    }
+
     static let editableFileName = "transcript.txt"
     static let rawFileName = "transcript.raw.txt"
     static let manifestFileName = "transcription.json"

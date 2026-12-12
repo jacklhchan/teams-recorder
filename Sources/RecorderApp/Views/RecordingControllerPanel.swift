@@ -166,6 +166,8 @@ struct RecordingControllerPanelPresenterFactory:
 final class RecordingControllerPanelPresenter: RecordingControllerPresenting {
     private let panel = RecordingControllerPanel()
     private var hostingView: NSHostingView<RecordingControllerView>?
+    private var screenRequested = false
+    private var screenObservation: AnyCancellable?
     private var panelState: FloatingPanelPresentationState = .expanded
 
     var panelFrame: NSRect { panel.frame }
@@ -194,37 +196,56 @@ final class RecordingControllerPanelPresenter: RecordingControllerPresenting {
             rootView: RecordingControllerView(
                 model: model,
                 onPresentationChange: { [weak self] state in
-                    self?.setPresentation(state)
+                    self?.setPresentation(state, animated: true)
                 }
             )
         )
+        hostingView.sizingOptions = []
         hostingView.autoresizingMask = [.width, .height]
         panel.contentView = hostingView
         self.hostingView = hostingView
 
+        screenObservation = model.$isTeamsScreenCaptureRequested.removeDuplicates()
+            .sink { [weak self] requested in
+                guard let self else { return }
+                self.screenRequested = requested
+                self.setPresentation(self.panelState)
+            }
         setPresentation(.expanded)
         panel.positionNearPointer()
-        panel.orderFrontRegardless()
+        panel.orderFront(nil)
     }
 
     func dismiss() {
+        screenObservation = nil
         panel.orderOut(nil)
         hostingView = nil
         panel.contentView = nil
     }
 
-    func setPresentation(_ state: FloatingPanelPresentationState) {
+    func setPresentation(_ state: FloatingPanelPresentationState, animated: Bool = false) {
+        let previous = panel.frame
         panelState = state
+        // Only the expanded controller needs a native title bar and minimize
+        // button. Keep the whole compact island draggable and nonactivating.
+        if state == .collapsed {
+            panel.styleMask.remove(.titled)
+        } else {
+            panel.styleMask.insert(.titled)
+        }
+        panel.isOpaque = false
+        panel.backgroundColor = state == .collapsed ? .clear : .black
         let targetContentSize = state == .expanded
-            ? RecordingControllerPanel.panelSize
+            ? RecordingControllerPanel.expandedSize(screenRequested: screenRequested)
             : FloatingPanelLayout.collapsedSize
         panel.setFrame(
             FloatingPanelLayout.frame(
-                preservingTopRightOf: panel.frame,
+                preservingTopRightOf: previous,
                 targetContentSize: targetContentSize,
                 in: panel
             ),
-            display: true
+            display: true,
+            animate: animated && panel.isVisible && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         )
         panel.contentView?.setFrameSize(targetContentSize)
     }
@@ -239,6 +260,9 @@ final class RecordingControllerPanelPresenter: RecordingControllerPresenting {
 @MainActor
 final class RecordingControllerPanel: NSPanel {
     static let panelSize = NSSize(width: 390, height: 180)
+    static func expandedSize(screenRequested: Bool) -> NSSize {
+        NSSize(width: 390, height: screenRequested ? 350 : 180)
+    }
     private static let screenInset: CGFloat = 16
 
     init() {
@@ -249,12 +273,18 @@ final class RecordingControllerPanel: NSPanel {
             defer: false
         )
         level = .floating
+        appearance = NSAppearance(named: .darkAqua)
+        titlebarAppearsTransparent = true
+        titleVisibility = .hidden
+        hasShadow = true
         isReleasedWhenClosed = false
         hidesOnDeactivate = false
         becomesKeyOnlyIfNeeded = true
-        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        collectionBehavior = [.managed]
         isMovableByWindowBackground = true
     }
+
+    override func animationResizeTime(_ newFrame: NSRect) -> TimeInterval { 0.22 }
 
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
@@ -268,7 +298,7 @@ final class RecordingControllerPanel: NSPanel {
 
         let visibleFrame = screen.visibleFrame
         setFrameOrigin(NSPoint(
-            x: visibleFrame.maxX - frame.width - Self.screenInset,
+            x: visibleFrame.midX - frame.width / 2,
             y: visibleFrame.maxY - frame.height - Self.screenInset
         ))
     }
@@ -318,9 +348,17 @@ struct RecordingControllerView: View {
                 isMicrophoneMuted: recorder.micMuted,
                 isLocalMicrophoneMuted: model.localMicMuted,
                 panelState: panelState,
-                togglePanel: togglePanel
+                togglePanel: togglePanel,
+                screenThumbnail: recorder.screenThumbnail,
+                reconnect: reconnectAction,
+                systemWarning: model.liveRecordingWarnings.first?.code == .systemAudioSilent
             )
         }
+    }
+
+    private var reconnectAction: (() -> Void)? {
+        guard model.canReconnect else { return nil }
+        return { model.reconnectSelectedApplication() }
     }
 
     private var snapshot: RecordingControllerSnapshot {
@@ -332,7 +370,8 @@ struct RecordingControllerView: View {
             screenRequested: model.isTeamsScreenCaptureRequested,
             screenStatusText: model.teamsScreenStatusText,
             screenToggleDisabled:
-                model.isTeamsScreenCaptureToggleDisabled
+                model.isTeamsScreenCaptureToggleDisabled,
+            healthWarningText: model.liveRecordingWarnings.first?.message
         )
     }
 
@@ -356,6 +395,9 @@ struct RecordingControllerPanelContent: View {
     let isLocalMicrophoneMuted: Bool
     let panelState: FloatingPanelPresentationState
     let togglePanel: () -> Void
+    let screenThumbnail: CGImage?
+    let reconnect: (() -> Void)?
+    let systemWarning: Bool
 
     init(
         presentation: RecordingControllerPresentation,
@@ -369,7 +411,10 @@ struct RecordingControllerPanelContent: View {
         isMicrophoneMuted: Bool,
         isLocalMicrophoneMuted: Bool,
         panelState: FloatingPanelPresentationState,
-        togglePanel: @escaping () -> Void = {}
+        togglePanel: @escaping () -> Void = {},
+        screenThumbnail: CGImage? = nil,
+        reconnect: (() -> Void)? = nil,
+        systemWarning: Bool = false
     ) {
         self.presentation = presentation
         self.stop = stop
@@ -383,37 +428,72 @@ struct RecordingControllerPanelContent: View {
         self.isLocalMicrophoneMuted = isLocalMicrophoneMuted
         self.panelState = panelState
         self.togglePanel = togglePanel
+        self.screenThumbnail = screenThumbnail
+        self.reconnect = reconnect
+        self.systemWarning = systemWarning
+    }
+
+    @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
+    @Environment(\.recorderReduceMotionOverride) private var reduceMotionOverride
+    private var reduceMotion: Bool { reduceMotionOverride ?? systemReduceMotion }
+    private var needsAttention: Bool {
+        !isSystemConnected || !isMicrophoneConnected || systemWarning || presentation.healthWarningText != nil
+    }
+    private var recordingStatus: String {
+        if !isSystemConnected { return "Disconnected" }
+        if needsAttention { return "Check audio" }
+        return presentation.title
     }
 
     var body: some View {
-        if panelState == .collapsed {
-            HStack(spacing: 10) {
-                Text("Running")
-                    .accessibilityIdentifier(
-                        RecordingControllerAccessibility.runningID
-                    )
-                    .background(
-                        RecorderPanelRenderLocationMarker(
-                            productionIdentifier:
-                                RecordingControllerAccessibility.runningID
-                        )
-                    )
-                floatingPanelToggleButton
-            }
-            .padding(.horizontal, 12)
-            .frame(width: 132, height: 40)
-            .recorderGlassSurface(.navigation)
-        } else {
-            expandedContent
+        Group {
+            if panelState == .collapsed { compactIsland } else { expandedContent }
         }
+        .environment(\.colorScheme, .dark)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: needsAttention)
+    }
+
+    private var compactIsland: some View {
+        HStack(spacing: 5) {
+            if needsAttention {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
+                    .help(presentation.healthWarningText ?? recordingStatus)
+            } else {
+                Circle().fill(.red).frame(width: 7, height: 7)
+            }
+            Text(presentation.elapsedText.hasPrefix("00:") ? String(presentation.elapsedText.dropFirst(3)) : presentation.elapsedText)
+                .font(.system(size: 11, weight: .medium, design: .rounded))
+                .monospacedDigit()
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+                .accessibilityLabel("\(recordingStatus) \(presentation.elapsedText)")
+                .accessibilityIdentifier(RecordingControllerAccessibility.runningID)
+                .background(RecorderPanelRenderLocationMarker(productionIdentifier: RecordingControllerAccessibility.runningID))
+            VStack(spacing: 2) {
+                WaveformView(samples: isSystemConnected ? Array(systemLevel.samples.suffix(16)) : [],
+                             tint: RecorderVisualStyle.systemAudio)
+                WaveformView(samples: isMicrophoneConnected && !isMicrophoneMuted ? Array(microphoneLevel.samples.suffix(16)) : [],
+                             tint: isMicrophoneMuted ? .orange : RecorderVisualStyle.microphone)
+            }
+            .frame(width: 28, height: 19)
+            .accessibilityHidden(true)
+            .background(RecorderPanelRenderLocationMarker(productionIdentifier: "recording-controller-island-meters"))
+            floatingPanelToggleButton
+        }
+        .padding(.horizontal, 10)
+        .frame(width: 132, height: 40)
+        .background(.black, in: Capsule())
+        .overlay(Capsule().strokeBorder(needsAttention ? Color.orange : Color.white.opacity(0.16)))
+        .help(presentation.healthWarningText ?? "Expand for recording controls")
     }
 
     private var expandedContent: some View {
-        VStack(spacing: 10) {
+        VStack(spacing: 6) {
             HStack(spacing: 10) {
-                Circle()
-                    .fill(.red)
-                    .frame(width: 10, height: 10)
+                Image(systemName: needsAttention ? "exclamationmark.triangle.fill" : "record.circle.fill")
+                    .foregroundStyle(needsAttention ? Color.orange : Color.red)
+                    .frame(width: 14, height: 14)
                     .accessibilityHidden(true)
                     .background(
                         RecorderPanelRenderLocationMarker(
@@ -423,7 +503,11 @@ struct RecordingControllerPanelContent: View {
                         )
                     )
                 floatingPanelToggleButton
-                Text("Running")
+                Text(recordingStatus)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                    .foregroundStyle(needsAttention ? Color.orange : Color.primary)
+                    .help(presentation.healthWarningText ?? "Recording")
                     .font(.headline)
                     .accessibilityIdentifier(
                         RecordingControllerAccessibility.statusID
@@ -442,8 +526,10 @@ struct RecordingControllerPanelContent: View {
                     )
                 Spacer(minLength: 8)
                 Text(presentation.elapsedText)
-                    .font(.system(.body, design: .monospaced))
+                    .font(.system(.body, design: .rounded).weight(.semibold))
                     .monospacedDigit()
+                    .contentTransition(reduceMotion ? .identity : .numericText())
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: presentation.elapsedText)
                     .accessibilityIdentifier(
                         RecordingControllerAccessibility.elapsedID
                     )
@@ -459,7 +545,8 @@ struct RecordingControllerPanelContent: View {
                 .buttonStyle(
                     RecorderMotionButtonStyle(
                         prominence: .prominent,
-                        tint: .red
+                        tint: Color(red: 0.85, green: 0.13, blue: 0.19),
+                        usesGlass: false
                     )
                 )
                 .disabled(presentation.stopDisabled)
@@ -474,7 +561,7 @@ struct RecordingControllerPanelContent: View {
                 )
             }
             .padding(.horizontal, 12)
-            .padding(.vertical, 7)
+            .padding(.vertical, 4)
             .background(
                 .quaternary,
                 in: RoundedRectangle(cornerRadius: 16, style: .continuous)
@@ -506,6 +593,31 @@ struct RecordingControllerPanelContent: View {
                 iconAction: toggleMicrophoneMute,
                 iconIsMuted: isLocalMicrophoneMuted
             )
+
+            if !isSystemConnected, let reconnect {
+                HStack {
+                    Label("Meeting audio disconnected", systemImage: "speaker.slash.fill")
+                        .foregroundStyle(.orange)
+                    Spacer()
+                    Button("Reconnect", action: reconnect)
+                        .controlSize(.small)
+                        .accessibilityIdentifier("recording-controller-reconnect")
+                        .background(RecorderPanelRenderLocationMarker(productionIdentifier: "recording-controller-reconnect"))
+                }
+                .font(.caption)
+            } else if let healthWarningText = presentation.healthWarningText {
+                Text(healthWarningText)
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .lineLimit(2)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .accessibilityIdentifier(RecorderActionID.recordingLiveWarning)
+                    .background(
+                        RecorderPanelRenderLocationMarker(
+                            productionIdentifier: RecorderActionID.recordingLiveWarning
+                        )
+                    )
+            }
 
             HStack(spacing: 10) {
                 Image(systemName: "rectangle.inset.filled")
@@ -556,16 +668,46 @@ struct RecordingControllerPanelContent: View {
                 )
             }
             .padding(.horizontal, 12)
-            .padding(.vertical, 7)
+            .padding(.vertical, 4)
             .background(
                 .quaternary,
                 in: RoundedRectangle(cornerRadius: 16, style: .continuous)
             )
+            if presentation.screenRequested {
+                VStack(spacing: 4) {
+                    Group {
+                        if let screenThumbnail {
+                            Image(decorative: screenThumbnail, scale: 1)
+                                .resizable()
+                                .aspectRatio(contentMode: .fit)
+                        } else {
+                            Text("Waiting for recorded screen preview…")
+                                .font(.caption)
+                                .foregroundStyle(.white)
+                        }
+                    }
+                    .frame(width: 240, height: 135)
+                    .background(.black)
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                    .accessibilityLabel("Recorded screen preview")
+                    .accessibilityIdentifier("recording-controller-screen-thumbnail")
+                    .background(RecorderPanelRenderLocationMarker(
+                        productionIdentifier: "recording-controller-screen-thumbnail"))
+                    Text("Recording preview · updates about every 3 seconds")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
-        .frame(width: 390, height: 180)
-        .recorderGlassSurface(.navigation)
+        .frame(width: 390, height: RecordingControllerPanel.expandedSize(
+            screenRequested: presentation.screenRequested).height)
+        .background { Color.clear.recorderGlassSurface(.navigation) }
+        .background(LinearGradient(colors: [Color(white: 0.10), .black], startPoint: .top, endPoint: .bottom),
+                    in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous)
+            .strokeBorder(needsAttention ? Color.orange : Color.white.opacity(0.12)).allowsHitTesting(false))
     }
 
     private var floatingPanelToggleButton: some View {
@@ -648,7 +790,8 @@ private struct RecordingControllerInputRow: View {
                 .font(.caption.weight(.medium))
                 .lineLimit(1)
                 .frame(width: 84, alignment: .leading)
-            WaveformView(samples: level.samples, tint: tint)
+            WaveformView(samples: isConnected && !isMuted ? level.samples : [],
+                         tint: isConnected && !isMuted ? tint : .secondary)
                 .frame(maxWidth: .infinity)
                 .frame(height: 18)
                 .accessibilityHidden(true)

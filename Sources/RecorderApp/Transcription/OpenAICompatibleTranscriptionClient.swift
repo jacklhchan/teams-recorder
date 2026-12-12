@@ -8,6 +8,7 @@ enum TranscriptionResponseFormat: String, Equatable, Sendable {
 struct ProviderTranscriptionResult: Equatable, Sendable {
     let text: String
     let responseFormat: TranscriptionResponseFormat
+    var segments: [ProviderTranscriptionSegment] = []
 }
 
 enum OpenAICompatibleTranscriptionError:
@@ -337,7 +338,8 @@ struct OpenAICompatibleTranscriptionClient: Sendable {
                 }
                 return .init(
                     text: text,
-                    responseFormat: responseFormat
+                    responseFormat: responseFormat,
+                    segments: payload?.segments ?? []
                 )
             case 401, 403:
                 throw OpenAICompatibleTranscriptionError
@@ -364,6 +366,22 @@ struct OpenAICompatibleTranscriptionClient: Sendable {
 
     private struct TranscriptionPayload: Decodable {
         let text: String
+        let segments: [ProviderTranscriptionSegment]
+
+        private enum CodingKeys: String, CodingKey { case text, segments }
+
+        init(from decoder: Decoder) throws {
+            let values = try decoder.container(keyedBy: CodingKeys.self)
+            text = try values.decode(String.self, forKey: .text)
+            struct OptionalSegment: Decodable {
+                let value: ProviderTranscriptionSegment?
+                init(from decoder: Decoder) throws {
+                    value = try? ProviderTranscriptionSegment(from: decoder)
+                }
+            }
+            segments = (try? values.decode([OptionalSegment].self, forKey: .segments))?
+                .compactMap(\.value) ?? []
+        }
     }
 }
 

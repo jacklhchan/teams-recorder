@@ -54,6 +54,7 @@ jobs:
             -s Tests/ScriptTests \
             -p 'test_*.py' \
             -v
+          python3 -m unittest discover -s Tests/DotBridgeTests -p 'test_*.py' -v
           Tests/PackagingTests/run-tests.sh
           Tests/VirtualMicDriverTests/run-tests.sh
           Tests/VirtualMicDriverTests/run-bundle-tests.sh

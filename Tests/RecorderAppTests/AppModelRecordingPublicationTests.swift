@@ -4,6 +4,384 @@ import XCTest
 
 @MainActor
 final class AppModelRecordingPublicationTests: XCTestCase {
+    func testCodexNotesOffByDefaultForCompletedLocalTranscript() async throws {
+        let f = try AppModelPublicationFixture()
+        defer { f.model.shutdown() }
+        f.model.setPrivacyModeEnabled(false)
+        f.model.setTeamsPostMeetingEnabled(true)
+        XCTAssertFalse(f.model.autoTeamsNotesEnabled)
+        let job = try await f.publishCompletedTranscript()
+        XCTAssertEqual(job.stage, .ready)
+        XCTAssertNil(job.notes)
+    }
+
+    func testNewLocalTranscriptGetsTechnicalNotesWithoutOverwritingOrSharing() async throws {
+        var copies: [String] = []
+        var calls = 0
+        let f = try AppModelPublicationFixture(dot: .init(copyText: { copies.append($0); return true }, openURL: { _ in true }))
+        let model = f.model
+        defer { model.shutdown() }
+        model.setPrivacyModeEnabled(false)
+        model.setTeamsPostMeetingEnabled(true)
+        model.notesGenerator = { source, language, template, _ in
+            XCTAssertEqual(source, "00:05 我：Switch.\n")
+            XCTAssertEqual(template, .technical)
+            calls += 1
+            return "## Decisions\nSynthetic approved decision"
+        }
+        model.teamsNotesTemplate = .technical
+        model.setAutoTeamsNotesEnabled(true)
+        let job = try await f.publishCompletedTranscript()
+        await f.waitForNotes(.saved)
+        XCTAssertEqual(calls, 1)
+        XCTAssertEqual(try model.postMeetingTranscript(job.id), "00:05 我：Switch.\n")
+        let draft = try model.postMeetingNotes(job.id)
+        XCTAssertTrue(draft.contains("Synthetic approved decision"))
+        XCTAssertTrue(copies.isEmpty)
+        let stale = await model.confirmPostMeeting(job.id, expectedTranscript: "old", usingNotes: true)
+        XCTAssertFalse(stale)
+        let accepted = await model.confirmPostMeeting(job.id, expectedTranscript: draft, usingNotes: true)
+        XCTAssertTrue(accepted)
+        XCTAssertTrue(copies.first?.hasSuffix(draft) == true)
+        XCTAssertTrue(model.postMeetingJobs.isEmpty)
+    }
+
+    func testEditedCanonicalWithOldManifestRequiresManualNotes() async throws {
+        let f = try AppModelPublicationFixture()
+        let model = f.model
+        defer { model.shutdown() }
+        model.setPrivacyModeEnabled(false)
+        model.setTeamsPostMeetingEnabled(true)
+        model.setAutoTeamsNotesEnabled(true)
+        var calls = 0
+        model.notesGenerator = { _, _, _, _ in calls += 1; return "Synthetic minutes" }
+        var health = RecordingHealthReport()
+        health.startedAt = Date()
+        let request = RecordingPublicationRequest(id: UUID(), sessionDirectoryName: "meeting-20261203-140005-teams",
+            destinationIdentity: f.destinationStore.identity, workspaceFence: .initial,
+            source: .teamsAutomatic, health: health, metadataWarning: nil)
+        let completion = try f.makeDestinationCompletion(for: request)
+        let original = try TranscriptionArtifactPublisher().publish(rawText: "original raw", finalText: "original",
+            manifest: .init(model: "fixture", language: "en", chunkCount: 1, responseFormats: ["text"]),
+            logEvents: [.completed], sessionFolder: completion.folderURL)
+        let edit = Data("Edited after publication".utf8)
+        try edit.write(to: original.transcriptURL, options: .atomic)
+        f.publication.complete(with: completion)
+        await f.settleInitialLibraryLoad()
+        XCTAssertEqual(model.postMeetingJobs.first?.stage, .ready)
+        XCTAssertNil(model.postMeetingJobs.first?.notes)
+        XCTAssertEqual(calls, 0)
+        model.runTeamsNotes(request.id, template: .technical, expectedDigest: TeamsNotesState.digest(edit))
+        await f.waitForNotes(.saved)
+        XCTAssertEqual(calls, 1)
+    }
+
+    func testAutoNotesDoesNotBackfillOldRecordingsOrSendUnderLocalOnly() async throws {
+        let f = try AppModelPublicationFixture()
+        let model = f.model
+        defer { model.shutdown() }
+        model.setTeamsPostMeetingEnabled(true)
+        let start = Date()
+        var calls = 0
+        model.notesGenerator = { _,_,_,_ in calls += 1; return "Synthetic minutes" }
+        try await Task.sleep(for: .milliseconds(2))
+        model.setAutoTeamsNotesEnabled(true)
+        let job = try await f.publishCompletedTranscript(start: start)
+        await f.settleInitialLibraryLoad()
+        XCTAssertNil(model.postMeetingJobs.first?.notes)
+        model.setPrivacyModeEnabled(true)
+        model.runTeamsNotes(job.id, template: .internalMeeting)
+        await f.settleInitialLibraryLoad()
+        XCTAssertEqual(calls, 0)
+        model.setPrivacyModeEnabled(false)
+        model.runTeamsNotes(job.id, template: .customer)
+        await f.waitForNotes(.saved)
+        XCTAssertEqual(calls, 1)
+        XCTAssertEqual(model.postMeetingJobs.first?.notes?.template, .customer)
+        XCTAssertEqual(model.postMeetingJobs.first?.stage, .ready)
+    }
+
+    func testNotesTimeoutRequiresRetryAndRejectsModifiedDraftOrChangedSource() async throws {
+        let f = try AppModelPublicationFixture()
+        let model = f.model
+        defer { model.shutdown() }
+        model.setPrivacyModeEnabled(false)
+        model.setTeamsPostMeetingEnabled(true)
+        model.setAutoTeamsNotesEnabled(true)
+        var attempts = 0
+        model.notesGenerator = { _,_,_,_ in
+            attempts += 1
+            if attempts == 1 { throw CodexCaptionReviewError.timedOut }
+            return "Synthetic minutes"
+        }
+        let job = try await f.publishCompletedTranscript()
+        await f.waitForNotes(.failed)
+        XCTAssertEqual(attempts, 1)
+        model.runTeamsNotes(job.id, template: .customer)
+        await f.waitForNotes(.saved)
+        XCTAssertEqual(attempts, 2)
+        let file = try XCTUnwrap(model.postMeetingJobs.first?.notes?.url(in: job.folderURL))
+        XCTAssertEqual(try model.postMeetingNotes(job.id), "Synthetic minutes")
+        try Data("External edits".utf8).write(to: file)
+        XCTAssertThrowsError(try model.postMeetingNotes(job.id))
+        try Data("Synthetic minutes".utf8).write(to: file)
+        try Data("Different source".utf8).write(to: job.folderURL.appendingPathComponent("transcript.txt"))
+        XCTAssertThrowsError(try model.postMeetingNotes(job.id))
+        XCTAssertEqual(try model.postMeetingTranscript(job.id), "Different source")
+    }
+
+    func testDisablingAutomaticNotesClearsWaitingConsentBeforePrivacyIsLifted() async throws {
+        let f = try AppModelPublicationFixture()
+        let model = f.model
+        defer { model.shutdown() }
+        model.setPrivacyModeEnabled(false)
+        model.setTeamsPostMeetingEnabled(true)
+        model.setAutoTeamsNotesEnabled(true)
+        model.setPrivacyModeEnabled(true)
+        model.notesGenerator = { _,_,_,_ in XCTFail("Unexpected external request"); return "" }
+        _ = try await f.publishCompletedTranscript()
+        XCTAssertEqual(model.postMeetingJobs.first?.notes?.phase, .queued)
+        model.setAutoTeamsNotesEnabled(false)
+        model.setPrivacyModeEnabled(false)
+        await f.settleInitialLibraryLoad()
+        XCTAssertEqual(model.postMeetingJobs.first?.notes?.phase, .failed)
+        XCTAssertEqual(model.postMeetingJobs.first?.stage, .ready)
+    }
+
+    func testPrivacyToggleCancelsActiveNotesAndIgnoresLateOutput() async throws {
+        let f = try AppModelPublicationFixture()
+        let model = f.model
+        defer { model.shutdown() }
+        model.setPrivacyModeEnabled(false)
+        model.setTeamsPostMeetingEnabled(true)
+        model.setAutoTeamsNotesEnabled(true)
+        var resume: CheckedContinuation<String, Never>?
+        model.notesGenerator = { _,_,_,_ in await withCheckedContinuation { resume = $0 } }
+        let job = try await f.publishCompletedTranscript()
+        await f.waitForNotes(.generating)
+        await f.settleInitialLibraryLoad()
+        XCTAssertNotNil(resume)
+        model.setPrivacyModeEnabled(true)
+        resume?.resume(returning: "Unexpected late draft")
+        await f.waitForNotes(.failed)
+        await f.settleInitialLibraryLoad()
+        XCTAssertThrowsError(try model.postMeetingNotes(job.id))
+        XCTAssertEqual(model.postMeetingJobs.first?.stage, .ready)
+        XCTAssertFalse(try FileManager.default.contentsOfDirectory(atPath: job.folderURL.path).contains { $0.hasSuffix(".md") })
+    }
+
+    func testPostMeetingOnlyAdmitsNewTeamsAndHonoursPrivacyAndSkip() async throws {
+        let fixture = try AppModelPublicationFixture()
+        let model = fixture.model
+        defer { model.shutdown() }
+        XCTAssertFalse(model.teamsPostMeetingEnabled)
+        model.setTeamsPostMeetingEnabled(true)
+        model.setPrivacyModeEnabled(true)
+        let now = Date()
+        var health = RecordingHealthReport()
+        health.startedAt = now
+        model.captions.selectedLanguage = .english
+        let request = RecordingPublicationRequest(id: UUID(), sessionDirectoryName: "meeting-20261203-140000-teams",
+            destinationIdentity: fixture.destinationStore.identity, workspaceFence: .initial,
+            source: .teamsAutomatic, health: health, metadataWarning: nil)
+        let completion = try fixture.makeDestinationCompletion(for: request)
+        fixture.publication.complete(with: completion)
+        fixture.publication.complete(with: completion)
+        await fixture.settleInitialLibraryLoad()
+        let job = try XCTUnwrap(model.postMeetingJobs.first)
+        XCTAssertEqual(model.postMeetingJobs.count, 1)
+        XCTAssertEqual(job.id, request.id)
+        XCTAssertEqual(job.language, .english)
+        XCTAssertEqual(job.stage, .pending)
+        XCTAssertNil(model.transcribingSessionID)
+        XCTAssertThrowsError(try model.postMeetingTranscript(job.id))
+        model.skipPostMeeting(job.id)
+        fixture.publication.complete(with: completion)
+        XCTAssertTrue(model.postMeetingJobs.isEmpty)
+    }
+
+    func testPublishedTeamsTranscribesThenWaitsForExactPerMeetingConfirmation() async throws {
+        var copies: [String] = []
+        let service = PostMeetingFixtureASR()
+        let profile = try OpenAICompatibleProviderProfile.validated(baseURLText: "https://example.invalid/v1",
+            asrModel: "fixture", llmModel: "fixture", language: "en", prompt: "")
+        let fixture = try AppModelPublicationFixture(provider: RecordingProviderRepository(profile: profile, hasAPIKey: true),
+            service: service, dot: .init(copyText: { copies.append($0); return true }, openURL: { _ in true }))
+        let model = fixture.model
+        defer { model.shutdown() }
+        model.setPrivacyModeEnabled(false)
+        model.setTeamsPostMeetingEnabled(true)
+        model.captions.selectedLanguage = .mandarin
+        model.setAutoTeamsNotesEnabled(true)
+        model.notesGenerator = { source, _, _, _ in
+            XCTAssertTrue(source.contains("fixture zh"))
+            return "Synthetic minutes"
+        }
+        var health = RecordingHealthReport()
+        health.startedAt = Date()
+        let request = RecordingPublicationRequest(id: UUID(), sessionDirectoryName: "meeting-20261203-140005-teams",
+            destinationIdentity: fixture.destinationStore.identity, workspaceFence: .initial,
+            source: .teamsAutomatic, health: health, metadataWarning: nil)
+        let completion = try fixture.makeDestinationCompletion(for: request)
+        fixture.publication.complete(with: completion)
+        for _ in 0..<200 where model.postMeetingJobs.first?.stage != .ready {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(model.postMeetingJobs.first?.stage, .ready, model.statusMessage)
+        let transcript = try model.postMeetingTranscript(request.id)
+        XCTAssertTrue(transcript.contains("fixture zh"))
+        await fixture.waitForNotes(.saved)
+        XCTAssertEqual(model.postMeetingJobs.first?.notes?.phase, .saved)
+        XCTAssertTrue(copies.isEmpty)
+        let stale = await model.confirmPostMeeting(request.id, expectedTranscript: "earlier draft")
+        XCTAssertFalse(stale)
+        model.setPrivacyModeEnabled(true)
+        let blocked = await model.confirmPostMeeting(request.id, expectedTranscript: transcript)
+        XCTAssertFalse(blocked)
+        XCTAssertTrue(copies.isEmpty)
+        model.setPrivacyModeEnabled(false)
+        let accepted = await model.confirmPostMeeting(request.id, expectedTranscript: transcript)
+        XCTAssertTrue(accepted, model.statusMessage)
+        XCTAssertEqual(copies.count, 1)
+        XCTAssertTrue(copies.first?.hasSuffix(transcript) == true)
+        XCTAssertTrue(copies.first?.contains(model.housekeepingInstructions) == true)
+        fixture.publication.complete(with: completion)
+        XCTAssertTrue(model.postMeetingJobs.isEmpty)
+    }
+
+    func testLostWriterOutputRecoversAdmittedCaptureWithoutRestart() async throws {
+        let fixture = try AppModelPublicationFixture()
+        XCTAssertEqual(fixture.model.startRecordingFromControl(), .accepted)
+        await fixture.waitForRecorderStart()
+        let id = try XCTUnwrap(fixture.publication.admissions.single)
+        // The fixture writer finalizes to this file. A directory makes its write fail.
+        let folder = try XCTUnwrap(fixture.engine.outputFolder)
+        try FileManager.default.createDirectory(at: folder.appendingPathComponent("recording.m4a"), withIntermediateDirectories: false)
+        await fixture.model.finishRecording(playAfterStop: false)
+        XCTAssertEqual(fixture.publication.recovered, [id])
+        XCTAssertTrue(fixture.publication.requests.isEmpty)
+        XCTAssertTrue(fixture.model.statusMessage.contains("Recovery Center"))
+    }
+
+    func testFatalCaptureStopPublishesExactlyOnceWithOriginalDestination() async throws {
+        let fixture = try AppModelPublicationFixture()
+        _ = fixture.model.startRecordingFromControl()
+        await fixture.waitForRecorderStart()
+        let capturedIdentity = try XCTUnwrap(fixture.model.recordingDestinationIdentity)
+        fixture.model.setOutputFolder(fixture.otherDestination)
+        fixture.captureSource.onEvent?(.streamFailed)
+        await fixture.waitForRecorderStop()
+        let request = try XCTUnwrap(fixture.publication.requests.single)
+        XCTAssertEqual(request.sessionDirectoryName, fixture.localResultFolderName)
+        XCTAssertEqual(request.health.streamFailures, 1)
+        XCTAssertEqual(request.destinationIdentity, capturedIdentity)
+        XCTAssertEqual(request.workspaceFence, .initial)
+        await fixture.model.finishRecording(playAfterStop: false)
+        XCTAssertEqual(fixture.publication.requests.count, 1)
+    }
+
+    func testQuitProtectionTracksRecordingFinalizationAndRetainedCopies() async throws {
+        let fixture = try AppModelPublicationFixture()
+        XCTAssertEqual(fixture.model.terminationState, .ready)
+        XCTAssertEqual(fixture.model.startRecordingFromControl(), .accepted)
+        await fixture.waitForRecorderStart()
+        XCTAssertEqual(fixture.model.terminationState, .recording)
+        fixture.model.startOrStop()
+        XCTAssertTrue(fixture.model.isFinalizingRecording)
+        XCTAssertEqual(fixture.model.terminationState, .finalizing)
+        await fixture.waitForRecorderStop()
+        fixture.publication.emitPresentation(.init(stateText: "Publishing", pendingCount: 1, waitingCount: 0, needsAttentionCount: 0))
+        XCTAssertEqual(fixture.model.terminationState, .ready)
+        fixture.publication.emitPresentation(.init(stateText: "Needs attention", pendingCount: 0, waitingCount: 0, needsAttentionCount: 1))
+        XCTAssertEqual(fixture.model.recordingPublicationPresentation.retainedLocalCount, 1)
+        XCTAssertEqual(fixture.model.terminationState, .ready)
+    }
+
+    func testPlainLanguageStatusShowsSavedLocallyAfterFinalization() async throws {
+        let fixture = try AppModelPublicationFixture()
+
+        XCTAssertEqual(fixture.model.startRecordingFromControl(), .accepted)
+        await fixture.waitForRecorderStart()
+        fixture.model.startOrStop()
+        await fixture.waitForRecorderStop()
+
+        XCTAssertEqual(fixture.model.statusMessage, "Saved locally")
+    }
+
+    func testManifestFailureIsShownEvenWhenNoItemsCouldBeLoaded() throws {
+        let fixture = try AppModelPublicationFixture()
+        fixture.publication.emitPresentation(.init(stateText: "Publish failed", pendingCount: 0, waitingCount: 0, needsAttentionCount: 0))
+        XCTAssertEqual(fixture.model.statusMessage, "Saved locally — publication queue could not be saved; needs attention")
+    }
+
+    func testPlainLanguageStatusShowsSafeDestinationLabelWhilePublishing() throws {
+        let fixture = try AppModelPublicationFixture()
+
+        fixture.publication.emitPresentation(.init(
+            stateText: "Publishing raw-path-sentinel raw-error-sentinel",
+            pendingCount: 1,
+            waitingCount: 0,
+            needsAttentionCount: 0
+        ))
+
+        XCTAssertEqual(fixture.model.statusMessage, "Publishing to OneDrive")
+    }
+
+    func testPlainLanguageStatusShowsPublishedAfterVerifiedCompletion() async throws {
+        let fixture = try AppModelPublicationFixture()
+        _ = fixture.model.startRecordingFromControl()
+        await fixture.waitForRecorderStart()
+        fixture.model.startOrStop()
+        await fixture.waitForRecorderStop()
+
+        let request = try XCTUnwrap(fixture.publication.requests.single)
+        fixture.publication.complete(with: try fixture.makeDestinationCompletion(for: request))
+
+        XCTAssertEqual(fixture.model.statusMessage, "Published")
+    }
+
+    func testPlainLanguageStatusDistinguishesWaitingAndNeedsAttention() throws {
+        let fixture = try AppModelPublicationFixture()
+
+        fixture.publication.emitPresentation(.init(
+            stateText: "Waiting for destination",
+            pendingCount: 0,
+            waitingCount: 1,
+            needsAttentionCount: 0
+        ))
+        XCTAssertEqual(
+            fixture.model.statusMessage,
+            "Saved locally — waiting for destination"
+        )
+
+        fixture.publication.emitPresentation(.init(
+            stateText: "Needs attention",
+            pendingCount: 0,
+            waitingCount: 0,
+            needsAttentionCount: 1
+        ))
+        XCTAssertEqual(
+            fixture.model.statusMessage,
+            "Saved locally — needs attention"
+        )
+    }
+
+    func testPlainLanguageStatusExcludesHealthRawErrorAndPathSentinels() throws {
+        let fixture = try AppModelPublicationFixture()
+
+        fixture.publication.emitPresentation(.init(
+            stateText: "Publishing raw-health-error-sentinel raw-path-sentinel",
+            pendingCount: 1,
+            waitingCount: 0,
+            needsAttentionCount: 0
+        ))
+
+        XCTAssertEqual(fixture.model.statusMessage, "Publishing to OneDrive")
+        XCTAssertFalse(fixture.model.statusMessage.contains("raw-health-error-sentinel"))
+        XCTAssertFalse(fixture.model.statusMessage.contains("raw-path-sentinel"))
+        XCTAssertFalse(fixture.model.statusMessage.contains("raw-device-uid-sentinel"))
+    }
+
     func testCoordinatorRecoverySnapshotIsProjectedWithoutPendingStoreRead() throws {
         let fixture = try AppModelPublicationFixture()
         let snapshot = RecoveryCenterSnapshot(
@@ -113,7 +491,7 @@ final class AppModelRecordingPublicationTests: XCTestCase {
         XCTAssertEqual(request.sourceIdentity, admitted.identity)
         XCTAssertEqual(request.sourceRootIdentity, admitted.rootIdentity)
         XCTAssertTrue(fixture.library.sessions.isEmpty)
-        XCTAssertEqual(fixture.model.statusMessage, "Recording saved locally; publishing")
+        XCTAssertEqual(fixture.model.statusMessage, "Saved locally")
     }
 
     func testCurrentPublishedCompletionFinalizesDestinationWithCapturedFence() async throws {
@@ -269,6 +647,7 @@ private final class AppModelPublicationFixture {
     let pendingRoot: URL
     let pendingStore: RecordingPendingStore
     let engine: RecordingEngine
+    let captureSource = PublicationCaptureSource()
     let publication = PublicationCoordinatorSpy()
     let destinationStore: PublicationDestinationStore
     let library: LibraryFeatureModel
@@ -277,7 +656,10 @@ private final class AppModelPublicationFixture {
 
     init(
         destinationState: RecordingDestinationState = .ready,
-        initialOutputFolder: Bool = false
+        initialOutputFolder: Bool = false,
+        provider: (any OpenAICompatibleProviderManaging)? = nil,
+        service: (any TranscriptionServicing)? = nil,
+        dot: DotManualSharingClient? = nil
     ) throws {
         root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         destination = root.appendingPathComponent("OneDrive", isDirectory: true)
@@ -289,7 +671,7 @@ private final class AppModelPublicationFixture {
         pendingStore = RecordingPendingStore(root: pendingRoot)
         metadataCounter = PublicationMetadataCounter()
         destinationStore = PublicationDestinationStore(url: destination, state: destinationState)
-        engine = RecordingEngine(captureSource: PublicationCaptureSource(), writerFactory: { PublicationWriter(outputURL: $0) }, mixerBlockFrames: 4)
+        engine = RecordingEngine(captureSource: captureSource, writerFactory: { PublicationWriter(outputURL: $0) }, mixerBlockFrames: 4)
         library = LibraryFeatureModel(
             sessionLoader: { RecordingSessionStore.load(from: $0) },
             sessionReloader: { RecordingSessionStore.session(for: $0.folderURL, recordingURL: $0.recordingURL) },
@@ -305,6 +687,8 @@ private final class AppModelPublicationFixture {
             trashHandler: { _ in true }
         )
         model = AppModel(
+            defaults: UserDefaults(suiteName: UUID().uuidString)!,
+            providerRepository: provider,
             appPaths: paths,
             recorder: engine,
             recordingDestinationStore: destinationStore,
@@ -315,10 +699,12 @@ private final class AppModelPublicationFixture {
             defaultInputDeviceID: { 1 },
             performStartupWork: false,
             initialOutputFolder: initialOutputFolder ? otherDestination : nil,
+            transcriptionService: service,
             libraryFeature: library,
             recordingSourceMetadataUpdater: { [metadataCounter] _, _, _ in
                 metadataCounter.value += 1
-            }
+            },
+            dotManualSharingClient: dot
         )
         model.systemAudioPermission = .granted
         model.microphonePermission = .granted
@@ -338,13 +724,38 @@ private final class AppModelPublicationFixture {
     deinit { try? FileManager.default.removeItem(at: root) }
     var localResultFolderName: String { engine.outputFolder!.lastPathComponent }
 
-    func waitForRecorderStart() async { await waitUntil { self.engine.isRecording } }
+    func waitForRecorderStart() async {
+        // Publication tests exercise an admitted recording, not cancellation
+        // during the gap between the engine's start and AppModel registration.
+        await waitUntil { self.engine.isRecording && !self.model.isCaptureLifecycleWorking }
+    }
     func waitForRecorderStop() async { await waitUntil { !self.engine.isRecording && !self.publication.requests.isEmpty } }
     func waitForStoppedWithoutPublication() async { await waitUntil { !self.engine.isRecording } }
     func waitForLibraryFinalization() async { await waitUntil { !self.library.sessions.isEmpty } }
 
     func settleInitialLibraryLoad() async {
         for _ in 0 ..< 20 { await Task.yield() }
+    }
+
+    func publishCompletedTranscript(start: Date = Date()) async throws -> TeamsPostMeetingJob {
+        var health = RecordingHealthReport()
+        health.startedAt = start
+        let request = RecordingPublicationRequest(id: UUID(), sessionDirectoryName: "meeting-20261203-140005-teams",
+            destinationIdentity: destinationStore.identity, workspaceFence: .initial,
+            source: .teamsAutomatic, health: health, metadataWarning: nil)
+        let completion = try makeDestinationCompletion(for: request)
+        let store = RecordingPendingStore(root: destination)
+        let session = try store.openSession(for: completion.folderURL.lastPathComponent)
+        let text = "00:05 我：Switch.\n"
+        try store.saveLiveCaptionDraft(text, in: session, seedEditableTranscript: true)
+        try TeamsPostMeetingTranscriptSource.markCompletedLive(editableText: text, in: session)
+        publication.complete(with: completion)
+        await waitUntil { self.model.postMeetingJobs.first?.stage == .ready }
+        return try XCTUnwrap(model.postMeetingJobs.first)
+    }
+
+    func waitForNotes(_ phase: TeamsNotesPhase) async {
+        await waitUntil { self.model.postMeetingJobs.first?.notes?.phase == phase }
     }
 
     func makeDestinationCompletion(for request: RecordingPublicationRequest) throws -> RecordingPublicationCompleted {
@@ -376,6 +787,11 @@ private final class AppModelPublicationFixture {
 
 @MainActor
 private final class PublicationCoordinatorSpy: RecordingPublicationCoordinating {
+    private(set) var admissions: [UUID] = []
+    private(set) var recovered: [UUID] = []
+    func recordCaptureStart(_ request: RecordingPublicationRequest) throws { admissions.append(request.id) }
+    func recoverStoppedCapture(_ id: UUID) { recovered.append(id) }
+
     var presentation = RecordingPublicationPresentation(stateText: "Up to date", pendingCount: 0, waitingCount: 0, needsAttentionCount: 0)
     var onPresentationChange: ((RecordingPublicationPresentation) -> Void)?
     var recoveryCenterSnapshot = RecoveryCenterSnapshot(
@@ -383,14 +799,20 @@ private final class PublicationCoordinatorSpy: RecordingPublicationCoordinating 
         items: []
     )
     var onRecoveryCenterSnapshotChange: ((RecoveryCenterSnapshot) -> Void)?
-    var onCompleted: ((RecordingPublicationCompleted) -> Void)?
+    var onCompleted: ((RecordingPublicationCompleted) throws -> Void)?
     private(set) var requests: [RecordingPublicationRequest] = []
     private(set) var retryNowCalls = 0
     func enqueue(_ request: RecordingPublicationRequest) { requests.append(request) }
     func resume() {}
     func retryNow() { retryNowCalls += 1 }
     func shutdown() {}
-    func complete(with completion: RecordingPublicationCompleted) { onCompleted?(completion) }
+    func complete(with completion: RecordingPublicationCompleted, file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertNoThrow(try onCompleted?(completion), file: file, line: line)
+    }
+    func emitPresentation(_ presentation: RecordingPublicationPresentation) {
+        self.presentation = presentation
+        onPresentationChange?(presentation)
+    }
     func emitRecoveryCenterSnapshot(_ snapshot: RecoveryCenterSnapshot) {
         recoveryCenterSnapshot = snapshot
         onRecoveryCenterSnapshotChange?(snapshot)
@@ -422,12 +844,13 @@ private final class PublicationMetadataCounter {
 }
 
 private final class PublicationCaptureSource: CaptureSourceProtocol {
+    var onEvent: ((CaptureEvent) -> Void)?
     let screenVideoFormat = ScreenVideoFormat(width: 1, height: 1, pixelFormat: 0)
     func refreshContent() async throws -> [CaptureApplication] { [] }
     func refreshTeamsWindows() async throws -> [TeamsWindowSnapshot] { [] }
     func reconnect(selection _: ResolvedCaptureSelection) async throws {}
     func updateVideoTarget(_: TeamsWindowIdentity?) async throws -> CaptureFilterRevision { .init(sessionGeneration: 0, revision: 0) }
-    func start(selection _: ResolvedCaptureSelection, microphoneUID _: String?, onAudio _: @escaping (AudioFrameBlock) -> Void, onVideo _: @escaping (ScreenVideoFrame) -> Void, onEvent _: @escaping (CaptureEvent) -> Void) async throws {}
+    func start(selection _: ResolvedCaptureSelection, microphoneUID _: String?, onAudio _: @escaping (AudioFrameBlock) -> Void, onVideo _: @escaping (ScreenVideoFrame) -> Void, onEvent: @escaping (CaptureEvent) -> Void) async throws { self.onEvent = onEvent }
     func stop() async {}
 }
 
@@ -440,4 +863,19 @@ private final class PublicationWriter: MixedAudioWriting {
 
 private extension Array {
     var single: Element? { count == 1 ? first : nil }
+}
+
+
+private struct PostMeetingFixtureASR: TranscriptionServicing {
+    func transcribe(_ request: TranscriptionServiceRequest,
+                    onProgress: @escaping @Sendable (TranscriptionServiceProgress) -> Void) async throws -> TranscriptionServiceResult {
+        let language = request.snapshot.profile.language
+        let text = "fixture " + language
+        let artifacts = try TranscriptionArtifactPublisher().publish(rawText: text, finalText: text,
+            manifest: .init(model: "fixture", language: language, chunkCount: 1, responseFormats: ["text"]),
+            logEvents: [.completed], sessionFolder: request.sessionFolder)
+        return .init(transcriptURL: artifacts.transcriptURL, rawTranscriptURL: artifacts.rawTranscriptURL,
+                     manifestURL: artifacts.manifestURL, logURL: artifacts.logURL,
+                     committedTranscriptRevision: artifacts.committedTranscriptRevision)
+    }
 }

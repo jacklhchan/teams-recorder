@@ -3,6 +3,11 @@ import XCTest
 @testable import RecorderApp
 
 final class AppPathsTests: XCTestCase {
+    func testDefaultTestModelsUseSeparatePendingRootsOutsideRealAppSupport() {
+        XCTAssertNotEqual(AppPaths.forAppModel.pendingRecordingsDirectory, AppPaths.live.pendingRecordingsDirectory)
+        XCTAssertNotEqual(AppPaths.forAppModel.pendingRecordingsDirectory, AppPaths.forAppModel.pendingRecordingsDirectory)
+    }
+
     func testAppPathsOwnPendingRecordingsAndManifestUnderAppSupport() {
         let root = URL(fileURLWithPath: "/Users/test/Library/Application Support", isDirectory: true)
         let paths = AppPaths(

@@ -10,6 +10,7 @@ struct RecorderSettingsView: View {
             settingsRail
             Divider()
             selectedSectionContent
+                .recorderPageChange(on: selectedSection)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .navigationTitle("Settings")
@@ -30,6 +31,7 @@ struct RecorderSettingsView: View {
     private var settingsRail: some View {
         List(RecorderSettingsSection.allCases, selection: $selectedSection) { section in
             Label(section.title, systemImage: section.systemImage)
+                .padding(.vertical, 3)
                 .tag(section)
                 .contentShape(Rectangle())
                 .accessibilityIdentifier(
@@ -43,7 +45,7 @@ struct RecorderSettingsView: View {
                 ).allowsHitTesting(false))
         }
         .listStyle(.sidebar)
-        .frame(minWidth: 176, idealWidth: 210, maxWidth: 240)
+        .frame(minWidth: 158, idealWidth: 176, maxWidth: 198)
     }
 
     @ViewBuilder
@@ -57,6 +59,11 @@ struct RecorderSettingsView: View {
             sectionSurface(.transcription) { transcriptionSectionContent }
         case .aiProvider:
             sectionSurface(.aiProvider) {
+                SettingsGroup("即時字幕校訂") {
+                    CaptionReviewSourcePicker(captions: model.captions)
+                    Text("Codex 會沿用你現有嘅登入，用 GPT-6.2 Sol（Low）校訂。每次錄音開啟校訂後，先會送出已確認字幕同相關詞彙。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 AIProviderSettingsView(model: model.aiProviderSettingsModel)
                     .accessibilityIdentifier("recorder.settings.transcription-section")
                     .background(RecorderSettingsAccessibilityMarker(
@@ -65,6 +72,8 @@ struct RecorderSettingsView: View {
             }
         case .storageShortcuts:
             sectionSurface(.storageShortcuts) { storageAndShortcutsSectionContent }
+        case .yourDot:
+            sectionSurface(.yourDot) { DotSharingSettingsView(feature: model.dotSharingFeature) }
         }
     }
 
@@ -73,9 +82,17 @@ struct RecorderSettingsView: View {
         @ViewBuilder content: () -> Content
     ) -> some View {
         ScrollView {
-            content()
-                .frame(maxWidth: .infinity, alignment: .topLeading)
-                .padding(24)
+            VStack(alignment: .leading, spacing: 16) {
+                if section != .yourDot {
+                    Label(section.title, systemImage: section.systemImage)
+                        .labelStyle(.titleAndIcon)
+                        .font(.title2.weight(.semibold))
+                        .accessibilityAddTraits(.isHeader)
+                }
+                content()
+            }
+            .frame(maxWidth: .infinity, alignment: .topLeading)
+            .padding(20)
         }
         .background(RecorderDestinationAccessibilityMarker(
             identifier: "recorder.settings.section.\(section.rawValue)"
@@ -88,7 +105,7 @@ struct RecorderSettingsView: View {
 
     private var audioSectionContent: some View {
         VStack(alignment: .leading, spacing: 20) {
-            Section("Capture") {
+            SettingsGroup("Capture") {
                 PermissionStatusView(
                     systemPermission: model.systemAudioPermission,
                     microphonePermission: model.microphonePermission,
@@ -106,7 +123,7 @@ struct RecorderSettingsView: View {
                 )
             )
 
-            Section("Audio Integration") {
+            SettingsGroup("Audio Integration") {
                 Grid(alignment: .leading, horizontalSpacing: 18, verticalSpacing: 12) {
                     GridRow {
                         Label("Virtual Mic", systemImage: "person.wave.2").font(.headline)
@@ -145,11 +162,11 @@ struct RecorderSettingsView: View {
 
     private var recordingSectionContent: some View {
         VStack(alignment: .leading, spacing: 20) {
-            Section("Capture") {
+            SettingsGroup("Capture") {
                 CaptureSourceControlsView(model: model, content: .recording)
             }
 
-            Section("Teams") {
+            SettingsGroup("Teams") {
                 VStack(alignment: .leading, spacing: 16) {
                     if model.showsTeamsScreenCaptureControls {
                         Grid(alignment: .leading, horizontalSpacing: 18, verticalSpacing: 12) {
@@ -168,9 +185,52 @@ struct RecorderSettingsView: View {
                         )
                         TeamsAutoMeetingStateView(
                             presentation: autoMeetingPresentation,
+                            startNow: model.startTeamsCountdownNow,
                             cancel: model.cancelTeamsAutoMeetingCountdown,
                             rearm: { _ = model.rearmTeamsAutoMeeting() }
                         )
+                    }
+                    Divider()
+                    Toggle("Start local Live Transcript with each automatic recording", isOn: Binding(
+                        get: { model.teamsAutoLiveTranscriptEnabled }, set: model.setTeamsAutoLiveTranscriptEnabled
+                    ))
+                    .accessibilityIdentifier("teams-auto-live-transcript")
+                    .background(RecorderSettingsAccessibilityMarker(identifier: "teams-auto-live-transcript"))
+                    LiveTranscriptLanguageSetting(captions: model.captions)
+                    Toggle(isOn: Binding(get: { model.teamsPreRollEnabled }, set: model.setTeamsPreRollEnabled)) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Include audio from before the countdown ends")
+                            Text("Once Teams is detected, keep up to 12 seconds of the selected audio sources in memory. Skipping discards this audio.")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                    .accessibilityIdentifier("teams-audio-pre-roll")
+                    .background(RecorderSettingsAccessibilityMarker(identifier: "teams-audio-pre-roll"))
+                    Divider()
+                    PostMeetingSettingsControls(model: model)
+                }
+            }
+
+            SettingsGroup("Audio protection") {
+                RecordingProtectionSettings(recorder: model.recorder)
+            }
+
+            SettingsGroup("Silence reminder") {
+                VStack(alignment: .leading, spacing: 10) {
+                    Toggle("Remind me when both audio sources are silent", isOn: $model.silenceReminderEnabled)
+                        .accessibilityIdentifier("recording-silence-reminder")
+                        .background(RecorderSettingsAccessibilityMarker(identifier: "recording-silence-reminder"))
+                    if model.silenceReminderEnabled {
+                        Picker("Remind after", selection: $model.silenceReminderMinutes) {
+                            Text("5 minutes").tag(5)
+                            Text("10 minutes").tag(10)
+                        }
+                        .accessibilityIdentifier("recording-silence-minutes")
+                        .background(RecorderSettingsAccessibilityMarker(identifier: "recording-silence-minutes"))
+                        .fixedSize()
+                        Toggle("Stop recording if I don’t respond within 60 seconds", isOn: $model.silenceAutoStopEnabled)
+                            .accessibilityIdentifier("recording-silence-auto-stop")
+                            .background(RecorderSettingsAccessibilityMarker(identifier: "recording-silence-auto-stop"))
                     }
                 }
             }
@@ -179,7 +239,7 @@ struct RecorderSettingsView: View {
 
     private var transcriptionSectionContent: some View {
         VStack(alignment: .leading, spacing: 20) {
-            Section("Privacy") {
+            SettingsGroup("Privacy") {
                 VStack(alignment: .leading, spacing: 8) {
                     Toggle(
                         "Privacy Mode (Local Only)",
@@ -207,9 +267,7 @@ struct RecorderSettingsView: View {
                 }
             }
 
-            VStack(alignment: .leading, spacing: 8) {
-                Label("Transcription Profile", systemImage: "text.bubble")
-                    .font(.headline)
+            SettingsGroup("Transcription Profile") {
                 Text("Transcription uses the provider selected in AI Provider.")
                     .foregroundStyle(.secondary)
                 Text(model.aiProviderSettingsModel.selectedProviderKind == .hktGenAI
@@ -235,7 +293,7 @@ struct RecorderSettingsView: View {
     private var storageAndShortcutsSectionContent: some View {
         let publication = model.recordingPublicationPresentation
         return VStack(alignment: .leading, spacing: 12) {
-            Section("Local Control") {
+            SettingsGroup("Local Control") {
                 Toggle(
                     "Allow local recorder control",
                     isOn: Binding(
@@ -262,7 +320,7 @@ struct RecorderSettingsView: View {
                         label: localRecorderControlStatusText
                     ))
             }
-            Section("Local Artifact Safety") {
+            SettingsGroup("Local Artifact Safety") {
                 Toggle(
                     "Use owner-only permissions for new local artifacts",
                     isOn: Binding(
@@ -320,7 +378,7 @@ struct RecorderSettingsView: View {
                         : "Generated transcription and meeting-intelligence diagnostic content is not persisted; empty compatibility files may remain."
                 ))
             }
-            Section("Data Retention") {
+            SettingsGroup("Data Retention") {
                 VStack(alignment: .leading, spacing: 8) {
                     Toggle(
                         "Enable bounded diagnostic retention",
@@ -589,7 +647,27 @@ private struct PermissionStatusView: View {
     }
 }
 
-private struct CaptureSourceControlsView: View {
+private struct SettingsGroup<Content: View>: View {
+    let title: LocalizedStringKey
+    @ViewBuilder let content: () -> Content
+
+    init(_ title: LocalizedStringKey, @ViewBuilder content: @escaping () -> Content) {
+        self.title = title
+        self.content = content
+    }
+
+    var body: some View {
+        GroupBox {
+            VStack(alignment: .leading, spacing: 10, content: content)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(6)
+        } label: {
+            Text(title).font(.headline).accessibilityAddTraits(.isHeader)
+        }
+    }
+}
+
+struct CaptureSourceControlsView: View {
     enum Content: Equatable {
         case audio
         case recording
@@ -624,8 +702,10 @@ private struct CaptureSourceControlsView: View {
                     Text("Selected App").tag(CaptureMode.selectedApplication)
                 }
                 .pickerStyle(.segmented)
+                .labelsHidden()
+                .accessibilityLabel("Capture")
                 .accessibilityIdentifier("capture-mode-picker")
-                .frame(minWidth: 380)
+                .frame(maxWidth: 320, alignment: .leading)
                 .background(
                     RecorderSettingsAccessibilityMarker(
                         identifier: "capture-mode-picker"
@@ -651,7 +731,7 @@ private struct CaptureSourceControlsView: View {
                             .lineLimit(1)
                             .truncationMode(.middle)
                     }
-                    .frame(minWidth: 330, alignment: .leading)
+                    .frame(idealWidth: 240, maxWidth: 320, alignment: .leading)
                     .accessibilityIdentifier("recorder.settings.capture-application-picker")
                     .background(
                         RecorderSettingsAccessibilityMarker(
@@ -729,7 +809,7 @@ private struct CaptureSourceControlsView: View {
     private var microphoneStatusText: String {
         model.isMicrophoneSwitchPending
             ? "Switching microphone…"
-            : (model.selectedMicDevice?.channelText ?? "Unavailable")
+            : (model.microphoneSwitchMessage ?? model.selectedMicDevice?.channelText ?? "Unavailable")
     }
 
     private var filteredApplications: [CaptureApplication] {
@@ -773,6 +853,7 @@ private struct TeamsAutoMeetingDetailView: View {
 
 private struct TeamsAutoMeetingStateView: View {
     let presentation: TeamsAutoMeetingPresentation
+    let startNow: () -> Void
     let cancel: () -> Void
     let rearm: () -> Void
 
@@ -788,6 +869,8 @@ private struct TeamsAutoMeetingStateView: View {
                     )
                 )
             if presentation.showsCancel {
+                Button("Start Now", action: startNow)
+                    .accessibilityIdentifier("teams-auto-recording-start-now")
                 Button(action: cancel) { Image(systemName: "xmark") }
                     .buttonStyle(.bordered)
                     .help("Cancel automatic recording")
@@ -866,6 +949,30 @@ private struct VirtualMicStateView: View {
 extension AudioDevice {
     var channelText: String {
         "\(channelCount) channel\(channelCount == 1 ? "" : "s")"
+    }
+}
+
+private struct LiveTranscriptLanguageSetting: View {
+    @ObservedObject var captions: MeetingCaptions
+
+    var body: some View {
+        Picker("Live Transcript spoken language", selection: $captions.liveLanguageCode) {
+            Text("Auto · 粵 / 普 / EN").tag("auto")
+            ForEach(MeetingLanguage.allCases, id: \.self) { language in
+                Text(language.displayName).tag(language.rawValue)
+            }
+        }
+        .fixedSize()
+        .accessibilityIdentifier("live-transcript-language")
+        .background(RecorderSettingsAccessibilityMarker(identifier: "live-transcript-language"))
+        if captions.mixedLanguage {
+            Text("Auto detects speech per utterance on this Mac. Provider fallback uses \(captions.selectedLanguage.displayName).")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+        Toggle("Group remote speakers locally when the speaker model is available", isOn: $captions.groupSpeakers)
+        Text("Applies on next start. Short or overlapping speech can remain unassigned.")
+            .font(.caption).foregroundStyle(.secondary)
+        CaptionAliasSettings(captions: captions)
     }
 }
 

@@ -10,6 +10,22 @@ final class RecordingsLibraryPresentationTests: XCTestCase {
         return calendar
     }()
 
+    func testArtifactAvailabilityRefreshesWithLibraryAndJobStateAndFailureStaysScoped() throws {
+        let cache = RecordingRowArtifactCache()
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        XCTAssertFalse(cache.artifacts(in: root, revision: 1, phase: nil).hasTranscript)
+        try TranscriptDocumentStore.save("test", in: root)
+        XCTAssertFalse(cache.artifacts(in: root, revision: 1, phase: nil).hasTranscript)
+        XCTAssertTrue(cache.artifacts(in: root, revision: 1, phase: .completed).hasTranscript)
+        try Data().write(to: root.appendingPathComponent(TranscriptDocumentStore.logFileName))
+        XCTAssertTrue(cache.artifacts(in: root, revision: 2, phase: .completed).hasLog)
+        XCTAssertEqual(RecordingsLibraryPresentation.statusPhase(persisted: .completed, isLatest: false, latestFailed: true), .completed)
+        XCTAssertNil(RecordingsLibraryPresentation.statusPhase(persisted: nil, isLatest: false, latestFailed: true))
+        XCTAssertEqual(RecordingsLibraryPresentation.statusPhase(persisted: nil, isLatest: true, latestFailed: true), .failed)
+    }
+
     func testNewestProjectionGroupsTodayYesterdayAndPriorMonth() throws {
         let fixture = try makeFixture()
 

@@ -449,8 +449,9 @@ final class MeetingIntelligenceFeatureModelTests: XCTestCase {
         await gate.release()
         await fulfillment(of: [finished, published], timeout: 1)
         await fixture.waitForIdle()
-        host.renderWaitingForStatusTransition()
+        try await host.waitForRemoval(of: RecorderActionID.meetingIntelligenceCancel)
 
+        XCTAssertTrue(host.contains(RecorderActionID.meetingIntelligenceRegenerate))
         XCTAssertTrue(host.contains(RecorderActionID.meetingIntelligenceSummary))
         XCTAssertTrue(host.contains(RecorderActionID.meetingIntelligenceSuggestedTitle))
         XCTAssertTrue(host.containsText("Generated title"))
@@ -841,7 +842,9 @@ private final class FeatureObservedTranscriptHost {
         hostingView.frame = frame
         window = NSWindow(contentRect: frame, styleMask: [.titled, .closable], backing: .buffered, defer: false)
         window.contentView = hostingView
-        window.makeKeyAndOrderFront(nil)
+        window.alphaValue = 0
+        window.setFrameOrigin(.init(x: -10_000, y: -10_000))
+        window.orderBack(nil)
         render()
     }
 
@@ -851,12 +854,15 @@ private final class FeatureObservedTranscriptHost {
         hostingView.layoutSubtreeIfNeeded()
     }
 
-    func renderWaitingForStatusTransition() {
-        render()
-        let duration = RecorderMotionPolicy.make(reduceMotion: false).statusDuration
-        RunLoop.main.run(until: Date().addingTimeInterval(duration + 0.05))
-        window.layoutIfNeeded()
-        hostingView.layoutSubtreeIfNeeded()
+    func waitForRemoval(of identifier: String) async throws {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while contains(identifier), ContinuousClock.now < deadline {
+            // The outgoing view is removed in the SwiftUI animation completion.
+            // Yield the main actor so the next-frame transaction can run.
+            try await Task.sleep(for: .milliseconds(10))
+            window.layoutIfNeeded()
+            hostingView.layoutSubtreeIfNeeded()
+        }
     }
 
     func contains(_ identifier: String) -> Bool {

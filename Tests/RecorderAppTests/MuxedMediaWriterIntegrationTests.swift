@@ -1,9 +1,104 @@
 @preconcurrency import AVFoundation
 import CoreVideo
+import Darwin
 import XCTest
 @testable import RecorderApp
 
 final class MuxedMediaWriterIntegrationTests: XCTestCase {
+    func testTeamsEnumerationMissDoesNotSilenceRestOfMP4WithMutedMic() async throws {
+        let fixture = try makeFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.folder) }
+        let writer = try MuxedMediaWriter(url: fixture.url, profile: fixture.profile)
+        try await appendVideo(writer, color: 0, at: .zero)
+        var state = SelectedApplicationSessionState(application: .init(
+            processID: 42, bundleIdentifier: "com.microsoft.teams2", name: "Teams"))
+        var mixer = try TimestampedAudioMixer(sampleRate: 48_000, blockFrames: 4_800)
+        mixer.isMicrophoneMuted = true
+        let tone = (0..<4_800).map { Float(sin(Double($0) * .pi / 50)) * 0.4 }
+        let mic = [Float](repeating: 0.1, count: tone.count)
+        for i in 0..<10 {
+            let snapshot = try XCTUnwrap(state.livenessSnapshot)
+            if state.observeLiveness(for: snapshot, listed: i != 3, process: .original) != nil {
+                mixer.setSystemSourceConnected(false)
+            }
+            let start = Int64(i * tone.count)
+            let system = try AudioFrameBlock.stereo(source: .system, startFrame: start, left: tone, right: tone)
+            let microphone = try AudioFrameBlock.stereo(source: .microphone, startFrame: start, left: mic, right: mic)
+            for block in mixer.push(system) + mixer.push(microphone) {
+                try writer.appendAudio(.init(block: block, presentationTime: time(block.startFrame)))
+            }
+        }
+        try await appendVideo(writer, color: 0, at: time(43_200))
+        try await writer.finish(at: time(48_000))
+        let asset = AVURLAsset(url: fixture.url)
+        let tracks = try await asset.loadTracks(withMediaType: .audio)
+        let reader = try AVAssetReader(asset: asset)
+        let output = AVAssetReaderTrackOutput(track: try XCTUnwrap(tracks.first), outputSettings: [
+            AVFormatIDKey: kAudioFormatLinearPCM, AVLinearPCMIsFloatKey: true,
+            AVLinearPCMBitDepthKey: 32, AVLinearPCMIsNonInterleaved: false
+        ])
+        reader.add(output)
+        XCTAssertTrue(reader.startReading())
+        var audible = Set<Int>()
+        while let sample = output.copyNextSampleBuffer() {
+            let data = try XCTUnwrap(sample.dataBuffer)
+            var pcm = [Float](repeating: 0, count: data.dataLength / 4)
+            XCTAssertEqual(CMBlockBufferCopyDataBytes(data, atOffset: 0, dataLength: data.dataLength,
+                                                      destination: &pcm), noErr)
+            // AVAssetReader batches multiple AAC frames in a single buffer.
+            let first = Int((sample.presentationTimeStamp.seconds * 48_000).rounded())
+            for channelIndex in stride(from: 0, to: pcm.count, by: 2) where abs(pcm[channelIndex]) > 0.05 {
+                audible.insert((first + channelIndex / 2) / 4_800)
+            }
+        }
+        XCTAssertEqual(reader.status, .completed)
+        XCTAssertEqual(audible.intersection(0..<10), Set(0..<10))
+    }
+
+    // Real AVFoundation regression: measure this test process, not other running apps.
+    func testRealWriterAcceptsFullOpeningPrefixAndLiveAudio() async throws {
+        let fixture = try makeFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.folder) }
+        let writer = try MuxedMediaWriter(url: fixture.url, profile: fixture.profile)
+        let count = TeamsOpeningAudioBuffer.maximumFrames
+        var prefix = audioBlock(start: 0, frames: count, value: 0.1).block
+        prefix.isOpeningAudio = true
+        try await appendVideo(writer, color: 0, at: .zero)
+        try writer.appendAudio(.init(block: prefix, presentationTime: .zero))
+        try writer.appendAudio(audioBlock(start: Int64(count), frames: 4_800, value: 0.2))
+        try await appendVideo(writer, color: 0, at: time(Int64(count)))
+        try await writer.finish(at: time(Int64(count + 4_800)))
+        let inspection = try await inspect(fixture.url)
+        XCTAssertLessThan(try XCTUnwrap(inspection.audio.first).seconds, 0.1)
+        XCTAssertEqual(inspection.audioEnd.seconds, 12.1, accuracy: 0.03)
+    }
+
+    func testRealWriterDoesNotSpinBetweenAudioBatches() async throws {
+        let fixture = try makeFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.folder) }
+        let writer = try MuxedMediaWriter(url: fixture.url, profile: fixture.profile)
+        try await appendVideo(writer, color: 0, at: .zero)
+        try writer.appendAudio(audioBlock(start: 0, frames: 4_800, value: 0.1))
+        try await Task.sleep(for: .milliseconds(200))
+        func cpuSeconds() -> Double {
+            var usage = rusage()
+            getrusage(RUSAGE_SELF, &usage)
+            return Double(usage.ru_utime.tv_sec + usage.ru_stime.tv_sec)
+                + Double(usage.ru_utime.tv_usec + usage.ru_stime.tv_usec) / 1_000_000
+        }
+        let start = cpuSeconds()
+        try await Task.sleep(for: .milliseconds(600))
+        let cpu = cpuSeconds() - start
+        print("Writer inter-batch CPU seconds: \(cpu)")
+        // Generous headroom for asynchronous encoder work; a busy loop uses ~0.6 s.
+        XCTAssertLessThan(cpu, 0.20, "Writer must sleep while waiting for new audio")
+        try writer.appendAudio(audioBlock(start: 4_800, frames: 4_800, value: -0.1))
+        try await appendVideo(writer, color: 0, at: time(4_800))
+        try await writer.finish(at: time(9_600))
+        let inspected = try await inspect(fixture.url)
+        XCTAssertFalse(inspected.video.isEmpty)
+    }
+
     func testProductionDimensionsFrameRateAndBitratesAreStable() {
         let profile = MuxedMediaProfile.production(pixelFormat: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
         XCTAssertEqual(profile.width, 1_600)
@@ -53,6 +148,16 @@ final class MuxedMediaWriterIntegrationTests: XCTestCase {
                 .criticalVideoAppendFailed
             )
         }
+    }
+
+    func testCriticalVideoWaitsForTransientEncoderBackpressureWithoutDropping() throws {
+        let backend = FakeBackend(readiness: true, videoResults: [true], videoReadiness: [false, false, true])
+        let writer = try MuxedMediaWriter(backend: backend)
+        let frame = try pixelBuffer(width: 1_600, height: 900, color: 0)
+
+        try writer.appendCriticalVideo(frame, at: time(2_400))
+        XCTAssertEqual(backend.videoAppendCalls, 1)
+        XCTAssertEqual(backend.cancelCalls, 0)
     }
 
     func testFinishExtendsSessionPastFutureCriticalFrameByOneEncodedTick() async throws {
@@ -229,6 +334,35 @@ final class MuxedMediaWriterIntegrationTests: XCTestCase {
         XCTAssertTrue(inspected.video.allSatisfy { $0.colorClass == .black })
     }
 
+    func testDisableDuringVideoLeadTurnsEncodedMP4BlackAtNextTick() async throws {
+        let fixture = try makeFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.folder) }
+        let writer = try MuxedMediaWriter(url: fixture.url, profile: fixture.profile)
+        let revision = CaptureFilterRevision(sessionGeneration: 1, revision: 1)
+        var gate = VideoGate(activeFilterRevision: revision)
+        _ = gate.start(at: .zero)
+        try await appendVideo(writer, color: 0, at: .zero)
+        try writer.appendAudio(audioBlock(start: 0, frames: 3_840, value: 0.1))
+        _ = gate.setScreenIntent(true, at: .zero)
+        let videoTime = time(4_800)
+        XCTAssertEqual(gate.submitFrame(at: videoTime, isComplete: true, sourceAvailable: true, filterRevision: revision), [.appendReal(videoTime)])
+        try await appendVideo(writer, color: 100, at: videoTime)
+        gate.commitRealFrame(at: videoTime)
+
+        for case let .appendClosingBlack(pts) in gate.setScreenIntent(false, at: time(3_840)) {
+            try writer.appendCriticalVideo(try pixelBuffer(width: 1_600, height: 900, color: 0), at: pts)
+            gate.commitClosingBlack(at: pts)
+        }
+        try writer.appendAudio(audioBlock(start: 3_840, frames: 15_360, value: 0.1))
+        try await writer.finish(at: time(19_200))
+        // Closing black is critical and intentionally bypasses normal 10 fps cadence.
+        let video = try await readVideo(url: fixture.url, timeRange: nil)
+        XCTAssertEqual(video.map(\.colorClass), [.black, .real, .black])
+        XCTAssertEqual(CMTimeCompare(try XCTUnwrap(video.last).pts, time(4_880)), 0)
+        let audio = try await readAudio(url: fixture.url)
+        XCTAssertGreaterThan(try XCTUnwrap(audio.last), time(4_880))
+    }
+
     func testDisabledAtStopContainsRealThenFinalBlack() async throws {
         let fixture = try makeFixture()
         defer { try? FileManager.default.removeItem(at: fixture.folder) }
@@ -379,6 +513,7 @@ final class MuxedMediaWriterIntegrationTests: XCTestCase {
         let video: [(pts: CMTime, colorClass: ColorClass)]
         let seekVideo: [(pts: CMTime, colorClass: ColorClass)]
         let audio: [CMTime]
+        let audioEnd: CMTime
         let dimensions: CGSize
         let avEndDifference: Double
     }
@@ -419,6 +554,7 @@ final class MuxedMediaWriterIntegrationTests: XCTestCase {
             video: allVideo,
             seekVideo: videoSamples,
             audio: allAudio,
+            audioEnd: audioEnd,
             dimensions: CGSize(width: Int(CMVideoFormatDescriptionGetDimensions(vd).width), height: Int(CMVideoFormatDescriptionGetDimensions(vd).height)),
             avEndDifference: avEndDifference
         )
@@ -563,6 +699,8 @@ private final class FakeBackend: MuxedMediaWriterBackend, @unchecked Sendable {
     private var ready: Bool
     private var appendResults: [Bool]
     private var videoResults: [Bool]
+    private var videoReadiness: [Bool]
+    private(set) var videoAppendCalls = 0
     private let failureOnAppendFalse: String?
     var failureDescription: String?
     var outputURL: URL? { nil }
@@ -576,12 +714,14 @@ private final class FakeBackend: MuxedMediaWriterBackend, @unchecked Sendable {
         readiness: Bool,
         appendResults: [Bool] = [],
         videoResults: [Bool] = [],
+        videoReadiness: [Bool] = [],
         failureDescription: String? = nil,
         failureOnAppendFalse: String? = nil
     ) {
         ready = readiness
         self.appendResults = appendResults
         self.videoResults = videoResults
+        self.videoReadiness = videoReadiness
         self.failureDescription = failureDescription
         self.failureOnAppendFalse = failureOnAppendFalse
     }
@@ -590,6 +730,12 @@ private final class FakeBackend: MuxedMediaWriterBackend, @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return ready
+    }
+
+    var isVideoReady: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return videoReadiness.isEmpty ? true : videoReadiness.removeFirst()
     }
 
     func installReadinessHandler(on queue: DispatchQueue, _ handler: @escaping () -> Void) {
@@ -613,6 +759,7 @@ private final class FakeBackend: MuxedMediaWriterBackend, @unchecked Sendable {
     func appendVideo(_ pixelBuffer: CVPixelBuffer, at time: CMTime) -> Bool {
         lock.lock()
         defer { lock.unlock() }
+        videoAppendCalls += 1
         return videoResults.isEmpty ? true : videoResults.removeFirst()
     }
     func endSession(at time: CMTime) {

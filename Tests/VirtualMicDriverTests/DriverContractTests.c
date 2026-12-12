@@ -1,6 +1,8 @@
 #include <CoreAudio/AudioServerPlugIn.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <math.h>
+#include <dispatch/dispatch.h>
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -16,6 +18,15 @@ void *LocalRecorderVirtualMic_Create(
 
 static int gFailures = 0;
 static AudioServerPlugInDriverRef gDriver = NULL;
+
+void LocalRecorderVirtualMic_TestSetConsoleUser(uid_t uid);
+void LocalRecorderVirtualMic_TestSetAttachHook(void (*hook)(UInt32));
+
+static OSStatus startRegisteredClient(AudioObjectID device, UInt32 clientID) {
+    AudioServerPlugInClientInfo info = {.mClientID = clientID, .mProcessID = getpid()};
+    OSStatus status = (*gDriver)->AddDeviceClient(gDriver, device, &info);
+    return status ? status : (*gDriver)->StartIO(gDriver, device, clientID);
+}
 
 #define REQUIRE(condition)                                                       \
     do {                                                                         \
@@ -318,7 +329,7 @@ static void testFactoryAndIdentity(void) {
     requireStringProperty(
         deviceID,
         kAudioDevicePropertyModelUID,
-        "local.meeting.recorder.virtual-mic.model.v1"
+        "local.meeting.recorder.virtual-mic.model.v2"
     );
 
     UInt32 transport = 0;
@@ -479,7 +490,7 @@ static void testReadInputProducesFreshSilence(void) {
     ) == noErr);
     REQUIRE(!willDo);
 
-    REQUIRE((*gDriver)->StartIO(gDriver, deviceID, 1) == noErr);
+    REQUIRE(startRegisteredClient(deviceID, 1) == noErr);
 
     Float32 frames[128];
     for (size_t index = 0; index < 128; ++index) {
@@ -547,8 +558,8 @@ static void testEachHALClientReadsTheSamePublishedMicrophoneFrames(void) {
 
     AudioObjectID deviceID = publishedDevice();
     AudioObjectID streamID = publishedInputStream(deviceID);
-    REQUIRE((*gDriver)->StartIO(gDriver, deviceID, 101) == noErr);
-    REQUIRE((*gDriver)->StartIO(gDriver, deviceID, 202) == noErr);
+    REQUIRE(startRegisteredClient(deviceID, 101) == noErr);
+    REQUIRE(startRegisteredClient(deviceID, 202) == noErr);
 
     const Float32 speech[] = {0.125F, -0.25F, 0.5F, -0.75F};
     UInt32 framesWritten = 0;
@@ -637,6 +648,14 @@ static void testEachHALClientReadsTheSamePublishedMicrophoneFrames(void) {
     ) == noErr);
     REQUIRE(memcmp(unmutedFrames, freshSpeech, sizeof(freshSpeech)) == 0);
 
+    LocalRecorderVirtualMic_TestSetConsoleUser(geteuid()+1);
+    REQUIRE(VMProducerWriteFrames(producer, freshSpeech, 4, VM_SAMPLE_RATE, &framesWritten) == VM_STATUS_OK);
+    Float32 switched[4] = {7, 7, 7, 7};
+    const Float32 silence[4] = {0};
+    REQUIRE((*gDriver)->DoIOOperation(gDriver, deviceID, streamID, 101, kAudioServerPlugInIOOperationReadInput,
+                                      4, &cycleInfo, switched, NULL) == noErr);
+    REQUIRE(memcmp(switched, silence, sizeof(silence)) == 0);
+    LocalRecorderVirtualMic_TestSetConsoleUser(geteuid());
     REQUIRE((*gDriver)->StopIO(gDriver, deviceID, 202) == noErr);
     REQUIRE((*gDriver)->StopIO(gDriver, deviceID, 101) == noErr);
     VMProducerDestroy(producer);
@@ -649,7 +668,7 @@ static void testActiveClientAttachesWhenProducerStartsLater(void) {
     AudioObjectID deviceID = publishedDevice();
     AudioObjectID streamID = publishedInputStream(deviceID);
     AudioServerPlugInIOCycleInfo cycleInfo = {0};
-    REQUIRE((*gDriver)->StartIO(gDriver, deviceID, 303) == noErr);
+    REQUIRE(startRegisteredClient(deviceID, 303) == noErr);
 
     Float32 initialFrames[4] = {9, 9, 9, 9};
     REQUIRE((*gDriver)->DoIOOperation(
@@ -712,6 +731,53 @@ static void testActiveClientAttachesWhenProducerStartsLater(void) {
     REQUIRE((*gDriver)->StopIO(gDriver, deviceID, 303) == noErr);
     VMProducerDestroy(producer);
     REQUIRE(VMSharedMemoryUnlink(VM_DEFAULT_SHARED_MEMORY_NAME) == VM_STATUS_OK);
+}
+
+static dispatch_semaphore_t attachStarted;
+static dispatch_semaphore_t resumeAttach;
+static dispatch_semaphore_t attachResumed;
+static atomic_bool pauseOneAttach;
+
+// Hold one ordinary reconnect at its control-plane boundary. StopIO and another
+// client's StartIO must complete while the broker request remains in flight.
+static void pauseReconnect(UInt32 clientID) {
+    if (clientID == 404 && atomic_exchange(&pauseOneAttach, false)) {
+        dispatch_semaphore_signal(attachStarted);
+        dispatch_semaphore_wait(resumeAttach, DISPATCH_TIME_FOREVER);
+        dispatch_semaphore_signal(attachResumed);
+    }
+}
+
+static void testClientLifecycleCanAdvanceDuringReconnect(void) {
+    const AudioObjectID device = publishedDevice();
+    REQUIRE(startRegisteredClient(device, 404) == noErr);
+    attachStarted = dispatch_semaphore_create(0);
+    resumeAttach = dispatch_semaphore_create(0);
+    attachResumed = dispatch_semaphore_create(0);
+    dispatch_semaphore_t progressed = dispatch_semaphore_create(0);
+    dispatch_semaphore_t finished = dispatch_semaphore_create(0);
+    atomic_store(&pauseOneAttach, true);
+    LocalRecorderVirtualMic_TestSetAttachHook(pauseReconnect);
+    REQUIRE(dispatch_semaphore_wait(attachStarted, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        REQUIRE((*gDriver)->StopIO(gDriver, device, 404) == noErr);
+        REQUIRE(startRegisteredClient(device, 405) == noErr);
+        dispatch_semaphore_signal(progressed);
+        REQUIRE((*gDriver)->StopIO(gDriver, device, 405) == noErr);
+        dispatch_semaphore_signal(finished);
+    });
+    long waitResult = dispatch_semaphore_wait(progressed, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC));
+    LocalRecorderVirtualMic_TestSetAttachHook(NULL);
+    dispatch_semaphore_signal(resumeAttach);
+    REQUIRE(waitResult == 0);
+    dispatch_semaphore_wait(finished, DISPATCH_TIME_FOREVER);
+    dispatch_release(progressed);
+    dispatch_release(finished);
+    if (dispatch_semaphore_wait(attachResumed, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0) {
+        dispatch_release(attachStarted);
+        dispatch_release(resumeAttach);
+        dispatch_release(attachResumed);
+    }
 }
 
 static void testFixedFormatRejectsMutation(void) {
@@ -803,7 +869,7 @@ static void testClockCatchesUpWithoutResetForExtraClient(void) {
     ) == noErr);
     REQUIRE(period > 0);
 
-    REQUIRE((*gDriver)->StartIO(gDriver, deviceID, 10) == noErr);
+    REQUIRE(startRegisteredClient(deviceID, 10) == noErr);
     Float64 firstSampleTime = 0;
     UInt64 firstHostTime = 0;
     UInt64 seed = 0;
@@ -830,7 +896,7 @@ static void testClockCatchesUpWithoutResetForExtraClient(void) {
     REQUIRE(caughtUpSampleTime >= firstSampleTime + (2.0 * period));
     REQUIRE(caughtUpHostTime > firstHostTime);
 
-    REQUIRE((*gDriver)->StartIO(gDriver, deviceID, 11) == noErr);
+    REQUIRE(startRegisteredClient(deviceID, 11) == noErr);
     Float64 extraClientSampleTime = 0;
     UInt64 extraClientHostTime = 0;
     REQUIRE((*gDriver)->GetZeroTimeStamp(
@@ -856,6 +922,7 @@ int main(void) {
         testReadInputProducesFreshSilence();
         testEachHALClientReadsTheSamePublishedMicrophoneFrames();
         testActiveClientAttachesWhenProducerStartsLater();
+        testClientLifecycleCanAdvanceDuringReconnect();
         testFixedFormatRejectsMutation();
         testClockCatchesUpWithoutResetForExtraClient();
     }

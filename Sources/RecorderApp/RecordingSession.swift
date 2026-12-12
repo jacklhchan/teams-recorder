@@ -70,6 +70,11 @@ struct RecordingSession: Identifiable, Hashable, Sendable {
         ByteCountFormatter.string(fromByteCount: fileSize, countStyle: .file)
     }
 
+    func withRecordingURL(_ url: URL) -> RecordingSession {
+        .init(id: id, folderURL: folderURL, recordingURL: url, createdAt: createdAt,
+              duration: duration, fileSize: fileSize, metadata: metadata, searchDocument: searchDocument)
+    }
+
     func replacingSearchDocument(
         _ searchDocument: RecordingLibrarySearchDocument
     ) -> RecordingSession {

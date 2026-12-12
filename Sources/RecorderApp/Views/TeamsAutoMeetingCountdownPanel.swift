@@ -7,12 +7,14 @@ enum TeamsAutoMeetingCountdownAccessibility {
     static let panelToggleID = "teams-auto-countdown-panel-toggle"
     static let secondsID = "teams-auto-countdown-seconds"
     static let recordingIndicatorID = "teams-auto-countdown-recording-indicator"
+    static let startID = "teams-auto-countdown-start-now"
     static let cancelID = "teams-auto-countdown-cancel"
     static let allIDs = [
         panelID,
         secondsID,
         recordingIndicatorID,
         panelToggleID,
+        startID,
         cancelID
     ]
     static let cancelLabel = "Cancel automatic recording"
@@ -89,7 +91,7 @@ struct TeamsAutoMeetingPresentation: Equatable {
                 detail: message,
                 systemImage: "exclamationmark.triangle.fill",
                 showsCancel: false,
-                showsRearmNow: false
+                showsRearmNow: true
             )
         case .startFailed(let message):
             .init(
@@ -107,7 +109,7 @@ struct TeamsAutoMeetingPresentation: Equatable {
 final class TeamsAutoMeetingPresentationEpisode {
     private enum State {
         case idle
-        case armed(@MainActor () -> Void)
+        case armed(startNow: @MainActor () -> Void, cancel: @MainActor () -> Void)
         case consumed
     }
 
@@ -115,22 +117,29 @@ final class TeamsAutoMeetingPresentationEpisode {
 
     @discardableResult
     func present(
+        startNow: @escaping @MainActor () -> Void,
         cancel: @escaping @MainActor () -> Void
     ) -> Bool {
         switch state {
         case .idle:
-            state = .armed(cancel)
+            state = .armed(startNow: startNow, cancel: cancel)
             return true
         case .armed:
-            state = .armed(cancel)
+            state = .armed(startNow: startNow, cancel: cancel)
             return false
         case .consumed:
             return false
         }
     }
 
+    func consumeStartNow() {
+        guard case .armed(let action, _) = state else { return }
+        state = .consumed
+        action()
+    }
+
     func consumeCancel() {
-        guard case .armed(let action) = state else { return }
+        guard case .armed(_, let action) = state else { return }
         state = .consumed
         action()
     }
@@ -144,6 +153,7 @@ final class TeamsAutoMeetingPresentationEpisode {
 protocol TeamsAutoMeetingCountdownPresenting: AnyObject {
     func present(
         seconds: Int,
+        startNow: @escaping @MainActor () -> Void,
         cancel: @escaping @MainActor () -> Void
     )
     func dismiss()
@@ -209,9 +219,10 @@ final class TeamsAutoMeetingCountdownPanelController:
 
     func present(
         seconds: Int,
+        startNow: @escaping @MainActor () -> Void,
         cancel: @escaping @MainActor () -> Void
     ) {
-        let isNewEpisode = episode.present(cancel: cancel)
+        let isNewEpisode = episode.present(startNow: startNow, cancel: cancel)
         if isNewEpisode { panelState = .expanded }
         render(seconds: seconds)
         applyPanelState()
@@ -235,6 +246,7 @@ final class TeamsAutoMeetingCountdownPanelController:
         let hostingView = NSHostingView(
             rootView: TeamsAutoMeetingCountdownView(
                 seconds: seconds,
+                startNow: { [weak self] in self?.episode.consumeStartNow() },
                 cancel: { [weak self] in
                     self?.episode.consumeCancel()
                 },
@@ -293,6 +305,7 @@ final class TeamsAutoMeetingCountdownPanelController:
 
 struct TeamsAutoMeetingCountdownView: View {
     let seconds: Int
+    let startNow: @MainActor () -> Void
     let cancel: @MainActor () -> Void
     let panelState: FloatingPanelPresentationState
     let togglePanel: @MainActor () -> Void
@@ -300,11 +313,13 @@ struct TeamsAutoMeetingCountdownView: View {
     @MainActor
     init(
         seconds: Int,
+        startNow: @escaping @MainActor () -> Void,
         cancel: @escaping @MainActor () -> Void,
         panelState: FloatingPanelPresentationState = .expanded,
         togglePanel: @escaping @MainActor () -> Void = {}
     ) {
         self.seconds = seconds
+        self.startNow = startNow
         self.cancel = cancel
         self.panelState = panelState
         self.togglePanel = togglePanel
@@ -377,6 +392,13 @@ struct TeamsAutoMeetingCountdownView: View {
                                 TeamsAutoMeetingCountdownAccessibility.secondsID
                         )
                     )
+                Button("Start Now", action: startNow)
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .accessibilityIdentifier(TeamsAutoMeetingCountdownAccessibility.startID)
+                    .background(RecorderPanelRenderLocationMarker(
+                        productionIdentifier: TeamsAutoMeetingCountdownAccessibility.startID
+                    ))
             }
 
             Spacer(minLength: 8)

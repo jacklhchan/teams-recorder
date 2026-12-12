@@ -53,6 +53,33 @@ struct TeamsScreenCaptureControlsView: View {
             .accessibilityLabel("Choose Teams window")
             .accessibilityIdentifier("teams-screen-window-menu")
         }
+        if model.isTeamsScreenCaptureRequested {
+            GridRow {
+                Color.clear.frame(width: 0, height: 0)
+                VStack(alignment: .leading, spacing: 4) {
+                    if let thumbnail = model.teamsScreenThumbnail {
+                        Image(decorative: thumbnail, scale: 1)
+                            .resizable()
+                            .aspectRatio(contentMode: .fit)
+                            .frame(width: 240, height: 135)
+                            .background(.black)
+                            .clipShape(RoundedRectangle(cornerRadius: 6))
+                            .accessibilityLabel("Current recorded Teams window preview")
+                            .accessibilityIdentifier("teams-screen-thumbnail")
+                        Text("Recording preview · updates about every 3 seconds")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Label("Waiting for recorded screen preview…", systemImage: "rectangle.dashed")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .frame(width: 240, height: 135)
+                            .accessibilityIdentifier("teams-screen-thumbnail-waiting")
+                    }
+                }
+                .gridCellColumns(2)
+            }
+        }
     }
 
     private var selectedWindowTitle: String {

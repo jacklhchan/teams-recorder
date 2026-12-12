@@ -8,30 +8,39 @@ struct RecordingHealthView: View {
             report: model.lastHealthReport
         )
 
-        VStack(alignment: .leading, spacing: 16) {
-            Text("Recording Health")
-                .font(.largeTitle.weight(.semibold))
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                Text("Recording Health")
+                    .font(.largeTitle.weight(.semibold))
 
-            switch presentation.status {
-            case .unavailable:
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("No completed recording health report yet.")
-                        .font(.headline)
-                    Text("Finish a recording to review capture results.")
-                        .foregroundStyle(.secondary)
+                if !model.recorder.audioHistory.isEmpty {
+                    GroupBox { RecordingProtectionTimeline(entries: model.recorder.audioHistory).padding(10) }
                 }
-                .accessibilityIdentifier("recorder.health.empty")
-                .background(
-                    RecorderDestinationAccessibilityMarker(
-                        identifier: "recorder.health.empty",
-                        label: "No completed recording health report yet. Finish a recording to review capture results."
-                    )
-                )
-            case .good, .attention:
-                report(presentation)
+                GroupBox {
+                    VStack(alignment: .leading, spacing: 14) {
+                        switch presentation.status {
+                        case .unavailable:
+                            Label("No completed recording health report yet.", systemImage: "waveform.path.ecg")
+                                .font(.headline)
+                            Text("Finish a recording to review capture results.")
+                                .foregroundStyle(.secondary)
+                                .accessibilityIdentifier("recorder.health.empty")
+                                .background(
+                                    RecorderDestinationAccessibilityMarker(
+                                        identifier: "recorder.health.empty",
+                                        label: "No completed recording health report yet. Finish a recording to review capture results."
+                                    )
+                                )
+                        case .good, .attention:
+                            report(presentation)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(10)
+                }
             }
+            .padding(20)
         }
-        .padding(16)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(
             RecorderDestinationAccessibilityMarker(
@@ -96,7 +105,11 @@ struct RecordingHealthView: View {
                 Text("Capture Counters")
                     .font(.headline)
                 ForEach(presentation.counters, id: \.identifier) { counter in
-                    Text("\(counter.count) \(counter.label)")
+                    LabeledContent(counter.label) {
+                        Text(verbatim: String(counter.count))
+                            .monospacedDigit()
+                            .foregroundStyle(.primary)
+                    }
                         .accessibilityIdentifier(
                             "recorder.health.counter.\(counter.identifier)"
                         )

@@ -41,6 +41,32 @@ final class TeamsLocalMeetingDetectorTests: XCTestCase {
         XCTAssertNil(detector.observe(.resolved(.waiting)).meetingTransition)
     }
 
+    func testScreenSharingWindowLossNeverEndsActiveRecordingAndRecovers() {
+        var detector = detectedDetector()
+        for _ in 0..<120 {
+            XCTAssertNil(detector.observe(.resolved(.waiting), isRecording: true).meetingTransition)
+        }
+        XCTAssertEqual(detector.state, .windowUnavailable)
+        XCTAssertNil(detector.observe(.resolved(.ready(match(id: 8))), isRecording: true).meetingTransition)
+        XCTAssertEqual(detector.state, .detected(.high))
+    }
+
+    func testMutedHiddenAndUnknownScansCannotStopAConfirmedCall() {
+        var detector = detectedDetector(endObservations: 2)
+        let hidden = TeamsWindowSnapshot(identity: match(id: 7).window.identity, title: "Weekly Sync",
+                                         frame: match(id: 7).window.frame, isOnScreen: false, layer: 0)
+        let calendar = TeamsWindowSnapshot(identity: match(id: 8).window.identity, title: "行事曆 | Microsoft Teams",
+                                           frame: match(id: 8).window.frame, isOnScreen: true, layer: 0)
+        for _ in 0..<3 {
+            XCTAssertNil(detector.observeScan(.resolved(.waiting, windows: [hidden, calendar], audio: .idle), isRecording: true).meetingTransition)
+            XCTAssertNil(detector.observeScan(.resolved(.waiting, windows: [calendar], audio: .unknown), isRecording: true).meetingTransition)
+        }
+        XCTAssertNil(detector.observeScan(.resolved(.waiting, windows: [calendar], audio: .idle), isRecording: true).meetingTransition)
+        XCTAssertNil(detector.observeScan(.unknown, isRecording: true).meetingTransition)
+        XCTAssertNil(detector.observeScan(.resolved(.waiting, windows: [calendar], audio: .idle), isRecording: true).meetingTransition)
+        XCTAssertEqual(detector.observeScan(.resolved(.waiting, windows: [calendar], audio: .idle), isRecording: true).meetingTransition, false)
+    }
+
     func testResetReturnsToWaitingWithoutEmittingTransition() {
         var detector = detectedDetector()
 

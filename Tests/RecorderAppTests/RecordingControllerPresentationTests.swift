@@ -121,6 +121,18 @@ final class RecordingControllerPresentationTests: XCTestCase {
         XCTAssertFalse(presentation.screenToggleDisabled)
     }
 
+    func testExpandedPresentationCarriesOneSafeLiveHealthWarning() {
+        let presentation = makePresentation(
+            isRecording: true,
+            healthWarningText: "No microphone signal has been detected for 10 seconds."
+        )
+
+        XCTAssertEqual(
+            presentation.healthWarningText,
+            "No microphone signal has been detected for 10 seconds."
+        )
+    }
+
     func testLifecycleGateExposesOnlyTheActiveOperation() {
         var gate = CaptureLifecycleGate()
         XCTAssertNil(gate.activeOperation)
@@ -142,6 +154,7 @@ final class RecordingControllerPresentationTests: XCTestCase {
         screenRequested: Bool = false,
         screenStatusText: String = TeamsScreenStatusText.off,
         screenToggleDisabled: Bool = false,
+        healthWarningText: String? = nil,
         now: Date = Date(timeIntervalSince1970: 0)
     ) -> RecordingControllerPresentation {
         RecordingControllerPresentation.make(
@@ -152,7 +165,8 @@ final class RecordingControllerPresentationTests: XCTestCase {
                 showsTeamsScreenControl: showsTeamsScreenControl,
                 screenRequested: screenRequested,
                 screenStatusText: screenStatusText,
-                screenToggleDisabled: screenToggleDisabled
+                screenToggleDisabled: screenToggleDisabled,
+                healthWarningText: healthWarningText
             ),
             now: now
         )

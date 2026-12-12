@@ -1,7 +1,9 @@
+import CoreAudio
 import Foundation
 
 enum VirtualMicInstallationState: Equatable {
     case absent
+    case upgradeRequired
     case installedNeedsReboot
     case ready
     case removalNeedsReboot
@@ -30,10 +32,16 @@ struct VirtualMicStatusPresentation: Equatable {
                 detail: "Local Recorder Virtual Mic",
                 tone: .neutral
             )
+        case .upgradeRequired:
+            return .init(
+                title: "Driver update required",
+                detail: "Install the updated virtual mic driver, then restart your Mac",
+                tone: .warning
+            )
         case .installedNeedsReboot:
             return .init(
                 title: "Restart required",
-                detail: "Virtual microphone installed",
+                detail: "Restart your Mac to load the updated virtual mic driver",
                 tone: .warning
             )
         case .removalNeedsReboot:
@@ -76,35 +84,28 @@ struct VirtualMicInstallation {
     )
     static let deviceUID = "local.meeting.recorder.virtual-mic.v1"
 
+    static let secureModelUID = "local.meeting.recorder.virtual-mic.model.v2"
+    private static let minimumDriverBuild = 2
+
     static func currentState(
-        fileExists: (String) -> Bool = {
-            FileManager.default.fileExists(atPath: $0)
-        },
-        inputDeviceUIDs: () -> [String] = {
-            AudioDeviceManager.inputDevices().map(\.uid)
-        }
+        at url: URL = driverURL,
+        inputDevices: () -> [AudioDevice] = AudioDeviceManager.inputDevices,
+        modelUID: (AudioDeviceID) -> String? = AudioDeviceManager.modelUID
     ) -> VirtualMicInstallationState {
-        state(
-            bundleExists: fileExists(driverURL.path),
-            enumeratedDeviceUIDs: inputDeviceUIDs()
-        )
-    }
-
-    static func state(
-        bundleExists: Bool,
-        enumeratedDeviceUIDs: [String]
-    ) -> VirtualMicInstallationState {
-        let isEnumerated = enumeratedDeviceUIDs.contains(deviceUID)
-
-        switch (bundleExists, isEnumerated) {
-        case (false, false):
-            return .absent
-        case (true, false):
-            return .installedNeedsReboot
-        case (true, true):
-            return .ready
-        case (false, true):
-            return .removalNeedsReboot
+        let loaded = inputDevices().first { $0.uid == deviceUID }
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            return loaded == nil ? .absent : .removalNeedsReboot
         }
+        // Read the installed file directly. Bundle caches Info.plist across a
+        // driver replacement while Core Audio may still advertise the old model.
+        let plist = url.appendingPathComponent("Contents/Info.plist")
+        guard let data = try? Data(contentsOf: plist),
+              let info = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+              let version = info["CFBundleVersion"] as? String,
+              let build = Int(version), build >= minimumDriverBuild else {
+            return .upgradeRequired
+        }
+        guard let loaded, modelUID(loaded.id) == secureModelUID else { return .installedNeedsReboot }
+        return .ready
     }
 }

@@ -54,6 +54,7 @@ xcrun clang++ \
     "$DRIVER_OBJECT" \
     "$BRIDGE_OBJECT" \
     -Wl,-exported_symbol,_LocalRecorderVirtualMic_Create \
+    -framework SystemConfiguration \
     -framework CoreAudio \
     -framework CoreFoundation \
     -o "$EXECUTABLE"

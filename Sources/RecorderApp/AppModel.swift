@@ -16,6 +16,7 @@ enum RecorderControlActionOutcome: Equatable {
 }
 
 private struct ActiveRecordingPublicationContext {
+    let id: UUID
     let destinationIdentity: RecordingDestinationIdentity
     let workspaceFence: WorkspacePublicationFence
     let retainedSession: RecordingPendingSession
@@ -55,6 +56,7 @@ final class AppModel: ObservableObject {
     @Published var selectedMicDevice: AudioDevice?
     @Published private(set) var selectedMicrophoneUID: String?
     @Published private(set) var isMicrophoneSwitchPending = false
+    @Published private(set) var microphoneSwitchMessage: String?
     private var microphoneSwitchGeneration: UInt64 = 0
     @Published var availableCaptureApplications: [CaptureApplication] = []
     @Published var captureSelection = CaptureSelection()
@@ -83,10 +85,14 @@ final class AppModel: ObservableObject {
     @Published private(set) var isImportingAudioForTranscription = false
     @Published private(set) var transcriptionRequestDraft: TranscriptionRequestDraft?
     @Published var lastHealthReport: RecordingHealthReport?
-    @Published private(set) var lastRecordingSavedAsM4A = false
+    @Published private(set) var lastRecordingSavedAsAudioFallback = false
     @Published var isRunningTestRecording = false
     @Published private(set) var inputMuteControlAvailable = false
     @Published private(set) var virtualMicInstallationState: VirtualMicInstallationState = .absent
+    @Published private(set) var teamsAutoLiveTranscriptEnabled: Bool
+    private var recognizedTeamsMeetingSubject: String?
+    @Published private(set) var teamsPreRollEnabled: Bool
+    private var openingWindow: TeamsWindowIdentity?
     @Published private(set) var teamsAutoMeetingEnabled: Bool
     @Published private(set) var teamsAutoMeetingState: TeamsAutoMeetingState
     @Published private(set) var teamsLocalMeetingDetectionState:
@@ -96,15 +102,69 @@ final class AppModel: ObservableObject {
     @Published private(set) var isScreenCaptureAllowedByStorage = true
     @Published private(set) var screenCaptureStorageRestrictionReason: String?
     @Published private(set) var storageWarningMessage: String?
+    @Published private(set) var recordingPreflightState: RecordingPreflightState = .idle
+    @Published private(set) var activeRecordingReadinessWarnings: [RecordingReadinessIssue] = []
+    @Published private(set) var liveRecordingWarnings: [RecordingLiveHealthWarning] = []
+    @Published var silenceReminderEnabled: Bool {
+        didSet {
+            guard oldValue != silenceReminderEnabled else { return }
+            defaults.set(silenceReminderEnabled, forKey: "silenceReminderEnabled")
+            resetSilenceMonitoring()
+        }
+    }
+    @Published var silenceReminderMinutes: Int {
+        didSet {
+            guard oldValue != silenceReminderMinutes else { return }
+            silenceReminderMinutes = silenceReminderMinutes == 10 ? 10 : 5
+            defaults.set(silenceReminderMinutes, forKey: "silenceReminderMinutes")
+            resetSilenceMonitoring()
+        }
+    }
+    @Published var silenceAutoStopEnabled: Bool {
+        didSet {
+            guard oldValue != silenceAutoStopEnabled else { return }
+            defaults.set(silenceAutoStopEnabled, forKey: "silenceAutoStopEnabled")
+            resetSilenceMonitoring()
+        }
+    }
+    @Published private(set) var silenceReminder: RecordingSilenceReminder?
+    private var silenceMonitor = RecordingSilenceMonitor()
+    var isSilenceReminderVisible: ((RecordingSilenceReminder) -> Bool)?
+
     @Published private(set) var isTeamsScreenCaptureRequested = false
     @Published private(set) var teamsManualWindowIdentity: TeamsWindowIdentity?
     @Published private(set) var teamsScreenCaptureCandidates: [TeamsWindowDescriptor] = []
 
+    @Published private(set) var teamsPostMeetingEnabled: Bool
+    @Published private(set) var postMeetingJobs: [TeamsPostMeetingJob] = []
+    @Published var housekeepingInstructions: String {
+        didSet { defaults.set(housekeepingInstructions, forKey: "teamsHousekeepingInstructions") }
+    }
+    @Published private(set) var autoTeamsNotesEnabled = false
+    @Published var teamsNotesTemplate = TeamsNotesTemplate.internalMeeting {
+        didSet { defaults.set(teamsNotesTemplate.rawValue, forKey: "teamsNotesTemplate") }
+    }
+    @Published private(set) var notesRunningID: UUID?
+    private var notesTask: Task<Void, Never>?
+    var notesGenerator: TeamsNotesGenerator = { source, language, template, privacy in
+        var runner = try CodexCaptionReviewer.installed()
+        runner.timeout = .seconds(120)
+        return try await runner.meetingNotes(source, language: language, template: template, privacy: privacy)
+    }
+    private let postMeetingQueue: TeamsPostMeetingQueue
+    private var postMeetingRunning: TeamsPostMeetingJob?
+    private var postMeetingCommittedRevision: TranscriptDocumentRevision?
+    private var postMeetingTask: Task<Void, Never>?
+    private var confirmingPostMeeting: Set<UUID> = []
+
+    let captions: MeetingCaptions
     let recorder: RecordingEngine
     let privacyModePolicy: PrivacyModePolicy
+    let dotSharingFeature: DotSharingFeatureModel
     private let recordingDataLifecyclePolicyStore: RecordingDataLifecyclePolicyStore
     private let recordingRetentionAggregateStore: RecordingRetentionAggregateStore
     let localRecorderControlPolicy: LocalRecorderControlPolicy
+    let transcriptReviewService: TranscriptReviewService
     let aiProviderSettingsModel: AIProviderSettingsModel
     private let recordingSessionCoordinator:
         RecordingSessionCoordinator
@@ -127,6 +187,13 @@ final class AppModel: ObservableObject {
 
     var isCaptureLifecycleWorking: Bool {
         recordingSessionCoordinator.isWorking
+    }
+
+    var isRecordingPreflightWorking: Bool {
+        if case .checking = recordingPreflightState {
+            return true
+        }
+        return recordingPreflightTask != nil
     }
 
     var pendingRecordingsFolderURL: URL {
@@ -203,6 +270,7 @@ final class AppModel: ObservableObject {
     private let volumeCapacityProvider: any VolumeCapacityProviding
     private let storagePolicy: RecordingStoragePolicy
     private let storageMonitorTick: @Sendable () async -> Void
+    private let recordingHealthTick: @Sendable () async -> Void
     private let testRecordingDelay: @Sendable () async -> Void
     private let teamsScreenRefreshTick: @Sendable () async -> Void
     private let teamsScreenDisconnectCleanupScheduler: (
@@ -248,9 +316,17 @@ final class AppModel: ObservableObject {
     private var inputMuteHandlingInstalled = false
     private var storageMonitorTask: Task<Void, Never>?
     private var storageMonitorGeneration: UInt64 = 0
+    private let recordingPreflightCoordinator = RecordingPreflightCoordinator()
+    private var recordingPreflightTask: Task<Void, Never>?
+    private var recordingPreflightGeneration: UInt64 = 0
+    private var recordingHealthTask: Task<Void, Never>?
+    private var recordingHealthGeneration: UInt64 = 0
+    private var recordingLiveHealthTracker = RecordingLiveHealthTracker()
     private var testRecordingStopTask: Task<Void, Never>?
     private var teamsScreenRefreshTask: Task<Void, Never>?
     private var teamsScreenRefreshGeneration: UInt64 = 0
+    // UI refreshes can overlap the timer within the same monitoring generation.
+    private var teamsScanRevision: UInt64 = 0
     private var teamsScreenCaptureIntentGeneration: UInt64 = 0
     private var teamsLocalMeetingDetector = TeamsLocalMeetingDetector()
     private var workspacePublicationFence: WorkspacePublicationFence = .initial
@@ -263,7 +339,7 @@ final class AppModel: ObservableObject {
         privacyModePolicy: PrivacyModePolicy? = nil,
         localRecorderControlPolicy: LocalRecorderControlPolicy? = nil,
         providerRepository: (any OpenAICompatibleProviderManaging)? = nil,
-        appPaths: AppPaths = .live,
+        appPaths: AppPaths = .forAppModel,
         recorder: RecordingEngine? = nil,
         recordingDestinationStore: (any RecordingDestinationStoring)? = nil,
         recordingPublicationCoordinator: (any RecordingPublicationCoordinating)? = nil,
@@ -307,6 +383,9 @@ final class AppModel: ObservableObject {
         storageMonitorTick: @escaping @Sendable () async -> Void = {
             try? await Task.sleep(for: .seconds(15))
         },
+        recordingHealthTick: @escaping @Sendable () async -> Void = {
+            try? await Task.sleep(for: .seconds(1))
+        },
         testRecordingDelay: @escaping @Sendable () async -> Void = {
             try? await Task.sleep(for: .seconds(10))
         },
@@ -344,11 +423,17 @@ final class AppModel: ObservableObject {
                     .updateRecordingSourceMetadata(source, in: session)
             }
         },
-        teamsAutoMeetingCoordinator: TeamsAutoMeetingCoordinator? = nil
+        teamsAutoMeetingCoordinator: TeamsAutoMeetingCoordinator? = nil,
+        dotManualSharingClient: DotManualSharingClient? = nil
     ) {
         let activePrivacyModePolicy = privacyModePolicy
             ?? PrivacyModePolicy(defaults: defaults)
         self.privacyModePolicy = activePrivacyModePolicy
+        dotSharingFeature = DotSharingFeatureModel(
+            store: .init(root: appPaths.appSupportDirectory.appendingPathComponent("Your dot", isDirectory: true)),
+            privacyPolicy: activePrivacyModePolicy,
+            manualSharingClient: dotManualSharingClient
+        )
         privacyModeEnabled = activePrivacyModePolicy.isEnabled
         let activeLifecyclePolicyStore = RecordingDataLifecyclePolicyStore(defaults: defaults)
         recordingDataLifecyclePolicyStore = activeLifecyclePolicyStore
@@ -437,17 +522,39 @@ final class AppModel: ObservableObject {
         let autoCoordinator = teamsAutoMeetingCoordinator
             ?? TeamsAutoMeetingCoordinator()
         self.recorder = activeRecorder
+        activeRecorder.protectTeamsAudio = defaults.object(forKey: "teamsAudioProtection") as? Bool ?? true
         recordingSessionCoordinator = RecordingSessionCoordinator()
         self.teamsAutoMeetingCoordinator = autoCoordinator
         self.inputDevices = inputDevices
         self.defaultInputDeviceID = defaultInputDeviceID
         self.defaults = defaults
+        silenceReminderEnabled = defaults.bool(forKey: "silenceReminderEnabled")
+        silenceReminderMinutes = defaults.integer(forKey: "silenceReminderMinutes") == 10 ? 10 : 5
+        silenceAutoStopEnabled = defaults.bool(forKey: "silenceAutoStopEnabled")
+        teamsPostMeetingEnabled = defaults.bool(forKey: "teamsPostMeetingEnabled")
+        autoTeamsNotesEnabled = defaults.bool(forKey: "teamsPostMeetingEnabled") && defaults.bool(forKey: "teamsAutoNotesEnabled")
+        teamsNotesTemplate = defaults.string(forKey: "teamsNotesTemplate").flatMap(TeamsNotesTemplate.init(rawValue:)) ?? .internalMeeting
+        housekeepingInstructions = defaults.string(forKey: "teamsHousekeepingInstructions")
+            ?? "整理會議重點、已作決定、待辦事項、負責人、限期及未解決問題。未有提及的資料請留空。"
+        postMeetingQueue = TeamsPostMeetingQueue(storeURL: appPaths.appSupportDirectory
+            .appendingPathComponent("Teams Post Meeting/queue.json"))
         self.recordingSourceMetadataUpdater = recordingSourceMetadataUpdater
         let activeProviderRepository = providerRepository
             ?? OpenAICompatibleProviderRepository(
                 profiles: OpenAICompatibleProviderProfileStore(defaults: defaults),
                 secureStore: KeychainSecureValueStore()
             )
+        let activeReviewService = TranscriptReviewService(
+            repository: activeProviderRepository, privacy: activePrivacyModePolicy
+        )
+        transcriptReviewService = activeReviewService
+        captions = MeetingCaptions(runtimeRoot: appPaths.appSupportDirectory.appendingPathComponent("Live Speech 1"), preferences: defaults, prepareReview: { source, language in
+            if source == .codex {
+                return try CodexCaptionReviewer.makeReviewer(privacy: activePrivacyModePolicy, language: language)
+            }
+            let snapshot = try activeReviewService.snapshot()
+            return CaptionRevisionProvider().reviewer(snapshot: snapshot, privacy: activePrivacyModePolicy, language: language)
+        })
         aiProviderSettingsModel = AIProviderSettingsModel(
             repository: activeProviderRepository,
             thirdPartyProcessingAdmission: activePrivacyModePolicy,
@@ -579,6 +686,8 @@ final class AppModel: ObservableObject {
             }
         }
         self.appPaths = appPaths
+        teamsAutoLiveTranscriptEnabled = defaults.bool(forKey: "teamsAutoLiveTranscriptEnabled")
+        teamsPreRollEnabled = defaults.bool(forKey: "teamsPreRollEnabled")
         teamsAutoMeetingEnabled = defaults.bool(
             forKey: Self.teamsAutoMeetingEnabledKey
         )
@@ -588,6 +697,7 @@ final class AppModel: ObservableObject {
         self.volumeCapacityProvider = volumeCapacityProvider
         self.storagePolicy = storagePolicy
         self.storageMonitorTick = storageMonitorTick
+        self.recordingHealthTick = recordingHealthTick
         self.testRecordingDelay = testRecordingDelay
         self.teamsScreenRefreshTick = teamsScreenRefreshTick
         self.teamsScreenDisconnectCleanupScheduler =
@@ -619,7 +729,11 @@ final class AppModel: ObservableObject {
                 if self.privacyModeEnabled != enabled {
                     self.privacyModeEnabled = enabled
                 }
+                self.captions.setPrivacyMode(enabled)
+                self.dotSharingFeature.synchronizePrivacyMode(enabled: enabled)
+                self.schedulePostMeetingWork()
                 guard enabled else { return }
+                if let id = self.notesRunningID { self.cancelTeamsNotes(id) }
                 self.transcriptionFeature.cancelForPrivacyMode()
                 self.meetingIntelligenceFeature.cancelThirdPartyProcessingForPrivacyMode()
                 self.aiProviderSettingsModel.cancelForPrivacyMode()
@@ -628,6 +742,12 @@ final class AppModel: ObservableObject {
         self.playbackFeature.onStatusMessage = { [weak self] message in
             self?.statusMessage = message
         }
+        self.recorder.$screenThumbnail.dropFirst()
+            .sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &cancellables)
+        self.recorder.$isStopping.dropFirst()
+            .sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &cancellables)
         recordingSessionCoordinator.objectWillChange
             .sink { [weak self] in
                 self?.objectWillChange.send()
@@ -635,6 +755,7 @@ final class AppModel: ObservableObject {
             .store(in: &cancellables)
         self.transcriptionFeature.onStatusMessage = { [weak self] message in
             self?.statusMessage = message
+            self?.schedulePostMeetingWork()
         }
         let retainedFeatureBoundaries = PRBFeatureBoundaries(
             library: self.libraryFeature,
@@ -686,19 +807,24 @@ final class AppModel: ObservableObject {
             self?.recoveryCenterSnapshot = snapshot
         }
         self.recordingPublicationCoordinator.onCompleted = { [weak self] completion in
-            self?.acceptRecordingPublicationCompletion(completion)
+            try self?.acceptRecordingPublicationCompletion(completion)
+        }
+        activeRecorder.onUnexpectedStopRequested = { [weak self] event in
+            let reason: RecordingStopReason = event == .streamStoppedByUser ? .requested : .captureEnded
+            self?.stopCaptureLifecycle(playAfterStop: false, reason: reason)
         }
         autoCoordinator.onStateChange = { [weak self] state in
             self?.teamsAutoMeetingState = state
+            switch state {
+            case .startCountdown, .starting: break
+            default: self?.clearTeamsOpeningAudio()
+            }
         }
         autoCoordinator.onCommand = { [weak self] command in
             guard let self else { return }
             switch command {
             case .startRecording:
-                self.beginRecording(
-                    ownership: .teamsAutomatic,
-                    requestPermissions: false
-                )
+                self.beginAutomaticRecordingPreflight()
             case .cancelAutomaticStart:
                 self.cancelPendingAutomaticRecordingStart()
             case .stopRecording:
@@ -707,7 +833,7 @@ final class AppModel: ObservableObject {
                 }
                 self.stopCaptureLifecycle(
                     playAfterStop: false,
-                    automaticMeetingEnd: true
+                    reason: .meetingEnded
                 )
             case .transferRecordingToManual:
                 if self.recordingOwnership == .teamsAutomatic {
@@ -720,6 +846,9 @@ final class AppModel: ObservableObject {
         observeRecorderRecordingState()
         refreshDevices()
         guard performStartupWork else { return }
+        refreshPostMeetingJobs()
+        schedulePostMeetingWork()
+        dotSharingFeature.start()
         installTeamsApplicationLifecycleMonitoring()
         do {
             try LegacyTeamsIntegrationCleaner(
@@ -847,6 +976,8 @@ final class AppModel: ObservableObject {
 
     deinit {
         storageMonitorTask?.cancel()
+        recordingPreflightTask?.cancel()
+        recordingHealthTask?.cancel()
         testRecordingStopTask?.cancel()
         teamsScreenRefreshTask?.cancel()
         inputMuteController.uninstall()
@@ -972,8 +1103,23 @@ final class AppModel: ObservableObject {
     }
 
     func shutdown() {
+        clearTeamsOpeningAudio()
         guard !isShutDown else { return }
         isShutDown = true
+        postMeetingTask?.cancel()
+        if let id = notesRunningID { cancelTeamsNotes(id) }
+        if !recorder.isRecording && !recorder.isStopping { captureLifecycleTask?.cancel() }
+        testRecordingStopTask?.cancel()
+        invalidateStorageMonitoring()
+        if inputMuteHandlingInstalled {
+            inputMuteController.uninstall()
+            inputMuteHandlingInstalled = false
+        }
+        hotKeyManager.unregister()
+        captions.shutdown()
+        invalidateRecordingPreflight()
+        stopRecordingHealthMonitoring()
+        activeRecordingReadinessWarnings = []
         invalidateTeamsScreenRefresh()
         teamsApplicationLifecycleCancellables.removeAll()
         recordingPublicationCoordinator.shutdown()
@@ -985,6 +1131,7 @@ final class AppModel: ObservableObject {
     }
 
     func refreshDevices() {
+        let previousSelectedMicrophoneUID = selectedMicDevice?.uid
         devices = inputDevices()
         virtualMicInstallationState = virtualMicStateProvider()
         if let selectedMicrophoneUID {
@@ -992,6 +1139,10 @@ final class AppModel: ObservableObject {
         } else if selectedMicDevice == nil {
             let defaultID = defaultInputDeviceID()
             selectedMicDevice = devices.first { $0.id == defaultID }
+        }
+        if previousSelectedMicrophoneUID != selectedMicDevice?.uid {
+            clearTeamsOpeningAudio()
+            invalidateRecordingPreflight()
         }
     }
 
@@ -1007,14 +1158,18 @@ final class AppModel: ObservableObject {
             do {
                 let applications = try await recorder.refreshCaptureApplications()
                 guard recordingSessionCoordinator.accepts(token) else { return }
-                let previousTeamsProcessID = selectedTeamsApplication?.processID
+                let previousTeamsProcessID = teamsDetectionApplication?.processID
+                let previousResolvedSelection = resolvedCaptureSelection
                 availableCaptureApplications = applications
                 resolvedCaptureSelection = CaptureConnectionProjection.resolveAfterRefresh(
                     selection: captureSelection,
                     applications: applications,
                     connectionState: captureConnectionState
                 )
-                if previousTeamsProcessID != selectedTeamsApplication?.processID {
+                if previousResolvedSelection != resolvedCaptureSelection {
+                    invalidateRecordingPreflight()
+                }
+                if previousTeamsProcessID != teamsDetectionApplication?.processID {
                     handleTeamsScreenSourceChange()
                 }
                 if !recorder.isRecording {
@@ -1029,6 +1184,7 @@ final class AppModel: ObservableObject {
 
     func selectCaptureMode(_ mode: CaptureMode) {
         guard sourceControlsEnabled else { return }
+        invalidateRecordingPreflight()
         captureSelection.mode = mode
         captureConnectionState = .connected
         resolvedCaptureSelection = CaptureSelectionResolver.resolve(
@@ -1042,6 +1198,7 @@ final class AppModel: ObservableObject {
 
     func selectCaptureApplication(bundleIdentifier: String) {
         guard sourceControlsEnabled else { return }
+        invalidateRecordingPreflight()
         captureSelection.selectedBundleIdentifier = bundleIdentifier
         captureConnectionState = .connected
         resolvedCaptureSelection = CaptureSelectionResolver.resolve(
@@ -1057,7 +1214,7 @@ final class AppModel: ObservableObject {
     func selectMicrophone(_ device: AudioDevice?) {
         if recorder.isRecording {
             guard recorder.supportsLiveMicrophoneSwitch,
-                  !isCaptureLifecycleWorking else {
+                  !isCaptureLifecycleWorking, device != nil else {
                 return
             }
             if let device,
@@ -1068,40 +1225,73 @@ final class AppModel: ObservableObject {
             microphoneSwitchGeneration &+= 1
             let generation = microphoneSwitchGeneration
             isMicrophoneSwitchPending = true
+            microphoneSwitchMessage = nil
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 let outcome = await recorder.switchMicrophone(to: device?.uid)
                 guard generation == self.microphoneSwitchGeneration else { return }
                 self.isMicrophoneSwitchPending = false
-                if case .switched(_, let currentUID) = outcome,
-                   currentUID == device?.uid {
+                switch outcome {
+                case .switched(_, let currentUID), .unchanged(let currentUID):
+                    guard currentUID == device?.uid else {
+                        self.microphoneSwitchMessage = "Microphone switch could not be confirmed. Check the input meter."
+                        return
+                    }
                     self.selectedMicDevice = device
-                    self.selectedMicrophoneUID = device?.uid
-                    self.capturePersistence.saveMicrophoneUID(device?.uid)
-                } else if case .failed = outcome {
+                    self.selectedMicrophoneUID = currentUID
+                    self.capturePersistence.saveMicrophoneUID(currentUID)
+                    self.microphoneSwitchMessage = "Microphone changed. Check the input meter before continuing."
+                case .configurationUncertain:
+                    self.selectedMicDevice = nil
+                    self.selectedMicrophoneUID = nil
+                    self.microphoneSwitchMessage = "Microphone could not be restored. Select an input again and check the meter; the recording is still running."
+                case .failed:
+                    self.adoptConfirmedMicrophoneAfterFailedSwitch()
+                    self.microphoneSwitchMessage = "Microphone switch failed. Check the previous input's meter."
                     self.statusMessage = "Microphone switch failed"
-                } else if case .unavailable = outcome {
+                case .unavailable:
+                    self.adoptConfirmedMicrophoneAfterFailedSwitch()
+                    self.microphoneSwitchMessage = "Selected microphone is unavailable or sent no audio. Check the previous input's meter."
                     self.statusMessage = "Selected microphone is unavailable"
-                } else if case .switched = outcome {
-                    self.statusMessage = "Microphone switch failed"
+                case .superseded:
+                    break
                 }
             }
             return
         }
         guard sourceControlsEnabled else { return }
+        microphoneSwitchMessage = nil
+        invalidateRecordingPreflight()
+        clearTeamsOpeningAudio()
         selectedMicDevice = device
         selectedMicrophoneUID = device?.uid
         capturePersistence.saveMicrophoneUID(selectedMicrophoneUID)
         refreshCaptureApplications()
     }
 
+    private func adoptConfirmedMicrophoneAfterFailedSwitch() {
+        let uid = recorder.continuitySnapshot.microphoneUID
+        guard let uid, let device = devices.first(where: { $0.uid == uid }) else { return }
+        selectedMicDevice = device
+        selectedMicrophoneUID = uid
+        capturePersistence.saveMicrophoneUID(uid)
+    }
+
     var sourceControlsEnabled: Bool {
         !recorder.isRecording && !isCaptureLifecycleWorking
     }
 
+    var terminationState: RecorderTerminationState {
+        RecorderTerminationState.make(
+            isRecording: recorder.isRecording,
+            isFinalizing: isFinalizingRecording,
+            isStarting: recordingLifecycleOperation == .start || recordingLifecycleOperation == .test
+        )
+    }
+
     var microphoneSelectionEnabled: Bool {
         if recorder.isRecording {
-            return recorder.supportsLiveMicrophoneSwitch && !isMicrophoneSwitchPending
+            return recorder.supportsLiveMicrophoneSwitch && !isMicrophoneSwitchPending && !isCaptureLifecycleWorking && !recorder.isStopping
         }
         return sourceControlsEnabled
     }
@@ -1111,7 +1301,7 @@ final class AppModel: ObservableObject {
             permission: systemAudioPermission,
             selection: captureSelection,
             resolvedSelection: resolvedCaptureSelection,
-            microphoneAvailable: microphonePermission == .granted && selectedMicDevice != nil
+            microphonePermissionGranted: microphonePermission == .granted
         )
     }
 
@@ -1139,7 +1329,7 @@ final class AppModel: ObservableObject {
         switch resolvedCaptureSelection {
         case .allSystemAudio: "All System Audio"
         case .application(let app): app.name
-        case .disconnected: "App audio disconnected"
+        case .disconnected(let bundleID): bundleID.isEmpty ? "Selected App" : bundleID
         }
     }
 
@@ -1148,8 +1338,7 @@ final class AppModel: ObservableObject {
     }
 
     var isFinalizingRecording: Bool {
-        recorder.isRecording &&
-            recordingSessionCoordinator.activeOperation == .stop
+        recorder.isStopping || recordingSessionCoordinator.activeOperation == .stop
     }
 
     var isTeamsScreenCaptureToggleDisabled: Bool {
@@ -1164,6 +1353,8 @@ final class AppModel: ObservableObject {
         default: return false
         }
     }
+
+    var teamsScreenThumbnail: CGImage? { recorder.screenThumbnail }
 
     var teamsScreenStatusText: String {
         if !isScreenCaptureAllowedByStorage { return TeamsScreenStatusText.unavailable }
@@ -1252,27 +1443,40 @@ final class AppModel: ObservableObject {
     }
 
     func refreshTeamsScreenCaptureNow() async {
-        guard let selectedTeamsApplication else { return }
-        let generation = teamsScreenRefreshGeneration
+        teamsScanRevision &+= 1
+        let scan = teamsScanRevision
+        guard let detectionApp = teamsDetectionApplication else {
+            clearTeamsOpeningAudio()
+            return
+        }
         let outcome = await recorder.refreshTeamsWindows(
-            selectedTeamsProcessID: selectedTeamsApplication.processID,
+            selectedTeamsProcessID: detectionApp.processID,
             mode: .localDetection,
+            includeAudioActivity: teamsAutoMeetingEnabled,
             manualOverride: teamsManualWindowIdentity
         )
-        guard generation == teamsScreenRefreshGeneration else { return }
+        guard scan == teamsScanRevision else { return }
         if teamsAutoMeetingEnabled {
-            let observation: TeamsLocalMeetingObservation
-            switch outcome {
-            case .resolved(let resolution):
-                observation = .resolved(resolution)
-            case .unknown:
-                observation = .unknown
+            let suppressed = teamsAutoMeetingState == .suppressedUntilMeetingEnd && !recorder.isRecording
+            let update = teamsLocalMeetingDetector.observeScan(outcome, isRecording: recorder.isRecording,
+                                                               isSuppressed: suppressed)
+            // A Teams window title belongs to a meeting only after local confirmation.
+            if case .detected(.high) = update.state,
+               case let .resolved(.ready(match), _, audio) = outcome,
+               audio == .duplex || TeamsMeetingWindowResolver.hasExplicitCallTitle(match.window.title) {
+                recognizedTeamsMeetingSubject = TeamsMeetingWindowResolver.meetingSubject(match.window.title)
+            } else {
+                recognizedTeamsMeetingSubject = nil
             }
-            applyLocalMeetingUpdate(
-                teamsLocalMeetingDetector.observe(observation)
-            )
+            if suppressed, update.meetingTransition == false {
+                // The previous meeting's window (including a manual selection) may still exist offscreen.
+                teamsManualWindowIdentity = nil
+                recorder.resetTeamsWindowResolution()
+            }
+            applyLocalMeetingUpdate(update)
+            await updateTeamsOpeningAudio(outcome, detection: update.state, scan: scan)
         }
-        guard generation == teamsScreenRefreshGeneration else { return }
+        guard scan == teamsScanRevision else { return }
         reconcileTeamsManualWindowIdentity()
         refreshTeamsScreenCandidateProjection()
     }
@@ -1300,7 +1504,28 @@ final class AppModel: ObservableObject {
         return application
     }
 
+    private var allowsTeamsAutomaticCapture: Bool {
+        switch resolvedCaptureSelection {
+        case .allSystemAudio: return captureSelection.mode == .allSystemAudio
+        case .application(let app): return app.bundleIdentifier == "com.microsoft.teams2"
+        case .disconnected: return false
+        }
+    }
+
+    private static let teamsSourceUnavailableMessage = "Select Microsoft Teams or All System Audio to record a Teams meeting."
+
+    private var teamsDetectionApplication: CaptureApplication? {
+        switch resolvedCaptureSelection {
+        case .application: return selectedTeamsApplication
+        case .allSystemAudio:
+            return availableCaptureApplications.first { $0.bundleIdentifier == "com.microsoft.teams2" }
+        case .disconnected: return nil
+        }
+    }
+
     private func handleTeamsScreenSourceChange() {
+        recognizedTeamsMeetingSubject = nil
+        clearTeamsOpeningAudio()
         invalidateTeamsScreenRefresh()
         invalidateTeamsScreenCaptureIntent()
         isTeamsScreenCaptureRequested = false
@@ -1308,7 +1533,10 @@ final class AppModel: ObservableObject {
         teamsManualWindowIdentity = nil
         teamsScreenCaptureCandidates = []
         recorder.resetTeamsWindowResolution()
-        guard selectedTeamsApplication != nil else { return }
+        guard teamsDetectionApplication != nil else {
+            teamsAutoMeetingCoordinator.handleMeetingState(isInMeeting: false)
+            return
+        }
         restartTeamsScreenRefreshIfNeeded()
         Task { @MainActor [weak self] in
             await self?.refreshTeamsScreenCaptureNow()
@@ -1327,7 +1555,7 @@ final class AppModel: ObservableObject {
 
     private func restartTeamsScreenRefreshIfNeeded() {
         invalidateTeamsScreenRefresh()
-        guard selectedTeamsApplication != nil,
+        guard teamsDetectionApplication != nil,
               teamsAutoMeetingEnabled || recorder.isRecording
                 || isTeamsScreenCaptureRequested else { return }
         let generation = teamsScreenRefreshGeneration
@@ -1375,13 +1603,17 @@ final class AppModel: ObservableObject {
         isTerminated: Bool
     ) {
         if isTerminated,
-           selectedTeamsApplication?.processID == processID {
+           teamsDetectionApplication?.processID == processID {
+            clearTeamsOpeningAudio()
+            invalidateTeamsScreenRefresh()
+            teamsLocalMeetingDetectionState = teamsLocalMeetingDetector.reset().state
             teamsAutoMeetingCoordinator.handleConfirmedMeetingEnd()
         }
         refreshCaptureApplications()
     }
 
     private func invalidateTeamsScreenRefresh() {
+        teamsScanRevision &+= 1
         teamsScreenRefreshGeneration &+= 1
         teamsScreenRefreshTask?.cancel()
         teamsScreenRefreshTask = nil
@@ -1389,6 +1621,7 @@ final class AppModel: ObservableObject {
 
     func reconnectSelectedApplication() {
         guard canReconnect else { return }
+        invalidateRecordingPreflight()
         beginCaptureLifecycle(.reconnect, allowedWhileRecording: true) { [self] token in
             do {
                 let applications = try await recorder.refreshCaptureApplications()
@@ -1426,9 +1659,360 @@ final class AppModel: ObservableObject {
         if takeOverPendingAutomaticRecordingStart() {
             return
         }
+        beginManualRecordingPreflight()
+    }
 
-        teamsAutoMeetingCoordinator.manualRecordingStarted()
-        beginRecording(ownership: .manual, requestPermissions: true)
+    private func beginAutomaticRecordingPreflight() {
+        guard !isShutDown else { return }
+        if !allowsTeamsAutomaticCapture {
+            teamsAutoMeetingCoordinator.automaticStartBlocked(Self.teamsSourceUnavailableMessage)
+            return
+        }
+        invalidateRecordingPreflight()
+        activeRecordingReadinessWarnings = []
+        recordingPreflightGeneration &+= 1
+        let generation = recordingPreflightGeneration
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let resolution = await self.recordingPreflightCoordinator.evaluate(
+                kind: .teamsAutomatic
+            ) { [self] request in
+                if !Task.isCancelled, generation == self.recordingPreflightGeneration {
+                    self.recordingPreflightState = .checking(request)
+                }
+                return await self.loadRecordingReadinessSnapshot(kind: request.kind)
+            }
+            guard !Task.isCancelled,
+                  generation == self.recordingPreflightGeneration else {
+                return
+            }
+            switch resolution {
+            case .ready:
+                self.startAutomaticPreflightApprovedRecording(
+                    warnings: []
+                )
+            case let .warning(_, issues):
+                self.startAutomaticPreflightApprovedRecording(
+                    warnings: issues
+                )
+            case let .blocked(request, issues):
+                self.recordingPreflightState = .blocked(request, issues)
+                let message = self.preflightBlockedStatusMessage(for: issues)
+                self.statusMessage = message
+                self.teamsAutoMeetingCoordinator.automaticStartBlocked(message)
+            case .stale:
+                break
+            }
+            if generation == self.recordingPreflightGeneration {
+                self.recordingPreflightTask = nil
+            }
+        }
+        recordingPreflightTask = task
+    }
+
+    private func beginManualRecordingPreflight() {
+        guard !isShutDown else { return }
+        invalidateRecordingPreflight()
+        activeRecordingReadinessWarnings = []
+        recordingPreflightGeneration &+= 1
+        let generation = recordingPreflightGeneration
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.requestPermissionsFromExplicitAction()
+            guard !Task.isCancelled,
+                  generation == self.recordingPreflightGeneration else {
+                return
+            }
+
+            let resolution = await self.recordingPreflightCoordinator.evaluate(
+                kind: .manual
+            ) { [self] request in
+                if !Task.isCancelled, generation == self.recordingPreflightGeneration {
+                    self.recordingPreflightState = .checking(request)
+                }
+                return await self.loadRecordingReadinessSnapshot(kind: request.kind)
+            }
+            guard !Task.isCancelled,
+                  generation == self.recordingPreflightGeneration else {
+                return
+            }
+            self.recordingPreflightState = self.recordingPreflightCoordinator.state
+            switch resolution {
+            case .ready:
+                self.startPreflightApprovedRecording(
+                    ownership: .manual,
+                    warnings: []
+                )
+            case let .warning(_, issues):
+                self.statusMessage = issues.first?.message
+                    ?? "Review recording readiness warnings."
+            case let .blocked(_, issues):
+                self.statusMessage = self.preflightBlockedStatusMessage(
+                    for: issues
+                )
+            case .stale:
+                break
+            }
+            if generation == self.recordingPreflightGeneration {
+                self.recordingPreflightTask = nil
+            }
+        }
+        recordingPreflightTask = task
+    }
+
+    func confirmRecordingPreflight(requestID: UUID) {
+        guard case let .warning(request, issues) = recordingPreflightState,
+              request.id == requestID,
+              recordingPreflightCoordinator.acceptWarning(requestID: requestID) != nil else {
+            return
+        }
+        activeRecordingReadinessWarnings = issues.filter {
+            $0.severity == .warning
+        }
+        recordingPreflightState = recordingPreflightCoordinator.state
+        startPreflightApprovedRecording(
+            ownership: .manual,
+            warnings: activeRecordingReadinessWarnings
+        )
+    }
+
+    func cancelRecordingPreflight(requestID: UUID) {
+        guard recordingPreflightCoordinator.cancel(requestID: requestID) else {
+            return
+        }
+        recordingPreflightGeneration &+= 1
+        recordingPreflightTask?.cancel()
+        recordingPreflightTask = nil
+        recordingPreflightState = .idle
+        activeRecordingReadinessWarnings = []
+    }
+
+    private func startAutomaticPreflightApprovedRecording(
+        warnings: [RecordingReadinessIssue]
+    ) {
+        activeRecordingReadinessWarnings = warnings.filter {
+            $0.severity == .warning
+        }
+        invalidateRecordingPreflight()
+        beginRecording(ownership: .teamsAutomatic, requestPermissions: false)
+    }
+
+    private func startPreflightApprovedRecording(
+        ownership: RecordingOwnership,
+        warnings: [RecordingReadinessIssue]
+    ) {
+        activeRecordingReadinessWarnings = warnings.filter {
+            $0.severity == .warning
+        }
+        if ownership == .manual {
+            teamsAutoMeetingCoordinator.manualRecordingStarted()
+        }
+        beginRecording(ownership: ownership, requestPermissions: false)
+    }
+
+    private func loadRecordingReadinessSnapshot(
+        kind: RecordingPreflightKind
+    ) async -> RecordingReadinessSnapshot {
+        let storage: RecordingStorageObservation
+        do {
+            try pendingRecordingStore.validatePreparedRootForPreflight()
+            switch await storageCapacityCheck(for: pendingRecordingStore.root) {
+            case let .decision(decision):
+                storage = .decision(decision)
+            case .unavailable:
+                storage = .capacityUnavailable
+            }
+        } catch {
+            storage = .localAdmissionUnavailable
+        }
+        return makeRecordingReadinessSnapshot(
+            kind: kind,
+            storage: storage
+        )
+    }
+
+    private func makeRecordingReadinessSnapshot(
+        kind: RecordingPreflightKind,
+        storage: RecordingStorageObservation
+    ) -> RecordingReadinessSnapshot {
+        let capture: RecordingCaptureObservation
+        switch resolvedCaptureSelection {
+        case .allSystemAudio, .application:
+            capture = .ready
+        case .disconnected:
+            capture = .selectedApplicationDisconnected
+        }
+        let monitoringEstablished = recorder.isMonitoring
+        let microphoneSignal: RecordingSignalObservation = monitoringEstablished
+            ? (recorder.micLevel.isSilent ? .silent : .detected)
+            : .unavailable
+        let systemSignal: RecordingSignalObservation = monitoringEstablished
+            ? (recorder.systemLevel.isSilent ? .silent : .detected)
+            : .unavailable
+        return RecordingReadinessSnapshot(
+            kind: kind,
+            screenPermission: systemAudioPermission,
+            microphonePermission: microphonePermission,
+            capture: capture,
+            lifecycle: isCaptureLifecycleWorking ? .transitionOwned : .idle,
+            expectsMicrophone: true,
+            expectsSystemAudio: true,
+            microphoneSelected: selectedMicDevice != nil,
+            microphoneSignal: microphoneSignal,
+            systemSignal: systemSignal,
+            storage: storage,
+            destination: recordingDestinationState
+        )
+    }
+
+    private func preflightBlockedStatusMessage(
+        for issues: [RecordingReadinessIssue]
+    ) -> String {
+        if issues.contains(where: { $0.code == .localStorageCritical }) {
+            return "Recording cannot start: less than 256 MB available."
+        }
+        return issues.first?.message ?? "Recording readiness could not be confirmed."
+    }
+
+    private func startRecordingHealthMonitoring() {
+        stopRecordingHealthMonitoring()
+        guard recorder.isRecording,
+              let epoch = recorder.currentRecordingEpoch else {
+            return
+        }
+
+        recordingHealthGeneration &+= 1
+        let generation = recordingHealthGeneration
+        let tick = recordingHealthTick
+        resetSilenceMonitoring()
+        updateLiveRecordingWarnings(epoch: epoch, now: Date())
+
+        recordingHealthTask = Task { @MainActor [weak self, tick] in
+            while !Task.isCancelled {
+                await tick()
+                guard !Task.isCancelled, let self,
+                      generation == self.recordingHealthGeneration else {
+                    return
+                }
+                guard self.recorder.isRecording,
+                      self.recorder.currentRecordingEpoch == epoch else {
+                    self.stopRecordingHealthMonitoring(generation: generation)
+                    return
+                }
+                self.updateLiveRecordingWarnings(epoch: epoch, now: Date())
+                self.updateSilenceReminder()
+            }
+        }
+    }
+
+    private func updateLiveRecordingWarnings(epoch: UInt64, now: Date) {
+        guard recorder.isRecording,
+              recorder.currentRecordingEpoch == epoch else {
+            return
+        }
+        // Startup warnings are a snapshot. Retire resolved audio issues; the
+        // live-health tracker below handles any subsequent sustained silence.
+        let microphoneMuted = recorder.micMuted || localMicMuted || nativeInputMicMuted
+        activeRecordingReadinessWarnings.removeAll { issue in
+            switch issue.code {
+            case .microphoneSilent, .microphoneSignalUnavailable:
+                return microphoneMuted || (recorder.isMicrophoneCaptureConnected && !recorder.micLevel.isSilent)
+            case .systemAudioSilent, .systemAudioSignalUnavailable:
+                return recorder.isSystemCaptureConnected && !recorder.systemLevel.isSilent
+            case .microphoneNotSelected:
+                return microphoneMuted || selectedMicDevice != nil
+            default:
+                return false
+            }
+        }
+        var warnings = recordingLiveHealthTracker.update(
+            .init(
+                recordingEpoch: epoch,
+                now: now,
+                expectsSystemAudio: recorder.isSystemCaptureConnected && !recorder.monitorsTeamsMix,
+                expectsMicrophone: recorder.isMicrophoneCaptureConnected,
+                systemLevel: recorder.systemLevel,
+                microphoneLevel: recorder.micLevel,
+                microphoneMuted: recorder.micMuted
+                    || localMicMuted
+                    || nativeInputMicMuted,
+                clippingEvents: recorder.clippingEventCount
+            )
+        )
+        let instant = recorder.silenceClock()
+        let teamsWarning = recorder.checkTeamsAudio(at: instant)
+        if let issue = recorder.checkProtection(at: instant, teamsWarning: teamsWarning) {
+            warnings.insert(issue, at: 0)
+        }
+        if let teamsWarning { warnings.insert(teamsWarning, at: 0) }
+        liveRecordingWarnings = warnings
+    }
+
+    private func resetSilenceMonitoring() {
+        silenceMonitor = RecordingSilenceMonitor()
+        if silenceReminder != nil { silenceReminder = nil }
+        recorder.setSilenceObservationEnabled(silenceReminderEnabled && recorder.isRecording && !recorder.isStopping)
+    }
+
+    private func currentSilenceEpisode(at now: TimeInterval) -> RecordingSilenceEpisode? {
+        guard silenceReminderEnabled, !localMicMuted, !nativeInputMicMuted, !isRunningTestRecording else { return nil }
+        return recorder.silenceEpisode(at: now)
+    }
+
+    private func updateSilenceReminder() {
+        guard silenceReminderEnabled else { return }
+        let now = recorder.silenceClock()
+        let episode = currentSilenceEpisode(at: now)
+        if let reminder = silenceReminder, reminder.episode == episode {
+            silenceMonitor.observePresentation(reminder.episode,
+                                               visible: isSilenceReminderVisible?(reminder) == true, at: now)
+        }
+        let action = silenceMonitor.update(episode, now: now, threshold: Double(silenceReminderMinutes * 60),
+                                          autoStop: silenceAutoStopEnabled)
+        switch action {
+        case .idle:
+            if silenceReminder != nil { silenceReminder = nil }
+        case let .remind(episode, seconds):
+            let reminder = RecordingSilenceReminder(episode: episode, minutes: silenceReminderMinutes, secondsLeft: seconds)
+            if silenceReminder != reminder { silenceReminder = reminder }
+        case let .stop(episode):
+            stopFromSilenceReminder(episode)
+        }
+    }
+
+    func continueFromSilenceReminder(_ episode: RecordingSilenceEpisode) {
+        guard silenceReminder?.episode == episode else { return }
+        silenceMonitor.keepRecording(episode)
+        silenceReminder = nil
+    }
+
+    func stopFromSilenceReminder(_ episode: RecordingSilenceEpisode) {
+        guard silenceReminder?.episode == episode,
+              currentSilenceEpisode(at: recorder.silenceClock()) == episode else { return }
+        stopCaptureLifecycle(playAfterStop: false)
+    }
+
+    private func stopRecordingHealthMonitoring(generation: UInt64? = nil) {
+        if let generation,
+           generation != recordingHealthGeneration {
+            return
+        }
+        recordingHealthGeneration &+= 1
+        recordingHealthTask?.cancel()
+        recordingHealthTask = nil
+        recordingLiveHealthTracker = RecordingLiveHealthTracker()
+        liveRecordingWarnings = []
+        recorder.setSilenceObservationEnabled(false)
+        silenceMonitor = RecordingSilenceMonitor()
+        if silenceReminder != nil { silenceReminder = nil }
+    }
+
+    private func invalidateRecordingPreflight() {
+        recordingPreflightGeneration &+= 1
+        recordingPreflightCoordinator.invalidate()
+        recordingPreflightTask?.cancel()
+        recordingPreflightTask = nil
+        recordingPreflightState = .idle
     }
 
     func startRecordingFromControl() -> RecorderControlActionOutcome {
@@ -1472,6 +2056,7 @@ final class AppModel: ObservableObject {
     ) {
         guard !recorder.isRecording,
               let lifecycleToken = recordingSessionCoordinator.begin(.start) else {
+            activeRecordingReadinessWarnings = []
             if ownership == .teamsAutomatic {
                 let message = "Another capture operation is in progress."
                 statusMessage = message
@@ -1554,33 +2139,39 @@ final class AppModel: ObservableObject {
             await completeRecordingStartAttempt(attempt)
             return
         }
+        if acceptedRecordingAttempt(matching: attempt)?.ownership == .teamsAutomatic,
+           !allowsTeamsAutomaticCapture {
+            teamsAutoMeetingCoordinator.automaticStartBlocked(Self.teamsSourceUnavailableMessage)
+            await completeRecordingStartAttempt(attempt)
+            return
+        }
         guard let destinationIdentity = recordingDestinationIdentity else {
             statusMessage = "Recording destination needs folder access."
+            if acceptedRecordingAttempt(matching: attempt)?.ownership == .teamsAutomatic {
+                teamsAutoMeetingCoordinator.automaticStartBlocked(statusMessage)
+            }
             await completeRecordingStartAttempt(attempt)
             return
         }
         do {
+            let publicationID = UUID()
+            let fence = workspacePublicationFence
             try await recorder.start(
                 selection: resolvedCaptureSelection,
                 microphoneUID: selectedMicDevice?.uid,
-                baseFolder: recordingFolder
+                baseFolder: recordingFolder,
+                includeOpeningAudio: { [weak self] in
+                    guard let self else { return false }
+                    return self.teamsPreRollEnabled && self.teamsAutoMeetingState == .starting
+                        && self.acceptedRecordingAttempt(matching: attempt)?.ownership == .teamsAutomatic
+                },
+                onAdmission: captureAdmission(id: publicationID, destination: destinationIdentity, fence: fence,
+                                              source: attempt.ownership == .teamsAutomatic ? .teamsAutomatic : .manual)
             )
             guard acceptsRecordingAttempt(attempt) else {
                 await finalizeLateRecordingStart(attempt)
                 return
             }
-            guard let retainedSession = recorder.copyAdmittedPendingSession() else {
-                _ = await recorder.stop()
-                clearActiveRecordingPublicationContext()
-                statusMessage = "Recording saved locally, but publication needs attention"
-                await completeRecordingStartAttempt(attempt)
-                return
-            }
-            activeRecordingPublicationContext = .init(
-                destinationIdentity: destinationIdentity,
-                workspaceFence: workspacePublicationFence,
-                retainedSession: retainedSession
-            )
             invalidateTeamsScreenCaptureIntent()
             isTeamsScreenCaptureRequested = false
             await refreshTeamsScreenCaptureNow()
@@ -1607,6 +2198,7 @@ final class AppModel: ObservableObject {
             statusMessage = "Recording"
             lastHealthReport = nil
             startStorageMonitoring(folder: recordingFolder)
+            startRecordingHealthMonitoring()
             if currentAttempt.ownership == .teamsAutomatic {
                 teamsAutoMeetingCoordinator.automaticStartSucceeded()
             }
@@ -1645,6 +2237,7 @@ final class AppModel: ObservableObject {
     }
 
     private func cancelPendingAutomaticRecordingStart() {
+        invalidateRecordingPreflight()
         guard let attempt = pendingRecordingAttempt,
               attempt.ownership == .teamsAutomatic else { return }
         pendingRecordingAttempt = nil
@@ -1696,6 +2289,9 @@ final class AppModel: ObservableObject {
             finishCaptureLifecycle(attempt.lifecycleToken)
         }
         clearActiveRecordingPublicationContextIfNotRecording()
+        if !recorder.isRecording {
+            activeRecordingReadinessWarnings = []
+        }
     }
 
     func runTestRecording() {
@@ -1728,23 +2324,14 @@ final class AppModel: ObservableObject {
                 return
             }
             do {
+                let publicationID = UUID()
+                let fence = workspacePublicationFence
                 try await recorder.start(
                     selection: resolvedCaptureSelection,
                     microphoneUID: selectedMicDevice?.uid,
                     baseFolder: recordingFolder,
-                    folderPrefix: "test"
-                )
-                guard let retainedSession = recorder.copyAdmittedPendingSession() else {
-                    _ = await recorder.stop()
-                    clearActiveRecordingPublicationContext()
-                    clearTestRecordingRuntimeState()
-                    statusMessage = "Recording saved locally, but publication needs attention"
-                    return
-                }
-                activeRecordingPublicationContext = .init(
-                    destinationIdentity: destinationIdentity,
-                    workspaceFence: workspacePublicationFence,
-                    retainedSession: retainedSession
+                    folderPrefix: "test",
+                    onAdmission: captureAdmission(id: publicationID, destination: destinationIdentity, fence: fence, source: .manual)
                 )
                 guard testRecordingContinues(token) else {
                     clearTestRecordingRuntimeState()
@@ -1772,6 +2359,7 @@ final class AppModel: ObservableObject {
                 recordingOwnership = .manual
                 statusMessage = "Test recording: 10 seconds"
                 startStorageMonitoring(folder: recordingFolder)
+                startRecordingHealthMonitoring()
             } catch {
                 clearActiveRecordingPublicationContext()
                 clearTestRecordingRuntimeState()
@@ -1827,9 +2415,12 @@ final class AppModel: ObservableObject {
             statusMessage = "Cannot save recording destination: \(error.localizedDescription)"
             return
         }
+        pauseRunningPostMeeting()
+        if let id = notesRunningID { cancelTeamsNotes(id) }
         outputFolder = folder
         recordingDestinationIdentity = recordingDestinationStore.currentIdentity
         recordingDestinationState = .ready
+        invalidateRecordingPreflight()
         workspacePublicationFence = workspacePublicationFence.advanced()
         prbFeatureBridge?.workspaceDidChange(
             .init(workspace: .init(
@@ -1837,6 +2428,8 @@ final class AppModel: ObservableObject {
                 fence: workspacePublicationFence
             ))
         )
+        refreshPostMeetingJobs()
+        schedulePostMeetingWork()
     }
 
     func retryPendingRecordings() {
@@ -1865,6 +2458,7 @@ final class AppModel: ObservableObject {
 
         guard panel.runModal() == .OK, let url = panel.url else {
             isImportingAudioForTranscription = false
+            schedulePostMeetingWork()
             return
         }
 
@@ -1889,7 +2483,7 @@ final class AppModel: ObservableObject {
     private func performReservedAudioImportForTranscription(
         _ url: URL
     ) async -> Result<RecordingSession, LibraryFeatureFailure> {
-        defer { isImportingAudioForTranscription = false }
+        defer { isImportingAudioForTranscription = false; schedulePostMeetingWork() }
         let workspace = outputFolder
         let fence = workspacePublicationFence
         let outcome = await libraryFeature.importAudio(
@@ -2044,6 +2638,7 @@ final class AppModel: ObservableObject {
     ) {
         guard transcriptionRequestDraft?.id == expectedDraftID else { return }
         transcriptionRequestDraft = nil
+        schedulePostMeetingWork()
     }
 
     func submitTranscriptionRequest(
@@ -2053,6 +2648,7 @@ final class AppModel: ObservableObject {
         guard let draft = transcriptionRequestDraft,
               draft.id == expectedDraftID else { return }
         transcriptionRequestDraft = nil
+        schedulePostMeetingWork()
         transcribe(sessionID: draft.sessionID, options: options)
     }
 
@@ -2146,20 +2742,85 @@ final class AppModel: ObservableObject {
         }
     }
 
+    func setTeamsAutoLiveTranscriptEnabled(_ enabled: Bool) {
+        teamsAutoLiveTranscriptEnabled = enabled
+        defaults.set(enabled, forKey: "teamsAutoLiveTranscriptEnabled")
+    }
+
+    func setTeamsPreRollEnabled(_ enabled: Bool) {
+        teamsPreRollEnabled = enabled
+        defaults.set(enabled, forKey: "teamsPreRollEnabled")
+        if !enabled { clearTeamsOpeningAudio() }
+    }
+
+    private func clearTeamsOpeningAudio() {
+        openingWindow = nil
+        recorder.discardTeamsOpeningAudio()
+    }
+
+    private var canBufferTeamsOpening: Bool {
+        guard teamsPreRollEnabled, teamsAutoMeetingEnabled, !isShutDown, !recorder.isRecording,
+              !isRunningTestRecording, recordingDestinationIdentity != nil, allowsTeamsAutomaticCapture, captureReadiness == .ready else { return false }
+        switch teamsAutoMeetingState {
+        case .waitingForMeeting, .startCountdown, .starting: return true
+        default: return false
+        }
+    }
+
+    private func updateTeamsOpeningAudio(_ outcome: TeamsWindowRefreshOutcome, detection: TeamsLocalMeetingDetectionState,
+                                         scan: UInt64) async {
+        guard scan == teamsScanRevision else { return }
+        guard canBufferTeamsOpening, case let .resolved(.ready(match), _, activity) = outcome,
+              activity == .duplex || TeamsMeetingWindowResolver.hasExplicitCallTitle(match.window.title) else {
+            clearTeamsOpeningAudio()
+            return
+        }
+        switch detection {
+        case .confirming, .detected: break
+        default: clearTeamsOpeningAudio(); return
+        }
+        let identity = match.window.identity
+        if openingWindow != identity {
+            // The accepted window changed within the same Teams capture source.
+            // Its samples must be replaced, but the active monitor can serve the new window.
+            recorder.discardTeamsOpeningAudio(keepingMonitor: true)
+        }
+        openingWindow = identity
+        let selection = resolvedCaptureSelection
+        let mic = selectedMicDevice?.uid
+        if recorder.needsTeamsOpeningMonitorStartup {
+            // A previously cancelled preview can still be stopping on the capture queue.
+            do { try await recorder.startMonitoring(selection: selection, microphoneUID: mic, forTeamsOpening: true) }
+            catch { return }
+        }
+        guard scan == teamsScanRevision, openingWindow == identity, canBufferTeamsOpening,
+              selection == resolvedCaptureSelection, mic == selectedMicDevice?.uid else {
+            if openingWindow == nil { recorder.discardTeamsOpeningAudio() }
+            return
+        }
+        recorder.armTeamsOpeningAudio(selection: selection, microphoneUID: mic,
+                                      includeCaptions: teamsAutoLiveTranscriptEnabled || captions.requested)
+    }
+
     func setTeamsAutoMeetingEnabled(_ enabled: Bool) {
         guard teamsAutoMeetingEnabled != enabled else { return }
 
         teamsAutoMeetingEnabled = enabled
+        recognizedTeamsMeetingSubject = nil
         defaults.set(enabled, forKey: Self.teamsAutoMeetingEnabledKey)
         teamsAutoMeetingCoordinator.setEnabled(enabled)
         if !enabled {
             teamsLocalMeetingDetectionState = teamsLocalMeetingDetector.reset().state
         }
         restartTeamsScreenRefreshIfNeeded()
-        guard selectedTeamsApplication != nil else { return }
+        guard teamsDetectionApplication != nil else { return }
         Task { @MainActor [weak self] in
             await self?.refreshTeamsScreenCaptureNow()
         }
+    }
+
+    func startTeamsCountdownNow() {
+        teamsAutoMeetingCoordinator.startCountdownNow()
     }
 
     func cancelTeamsAutoMeetingCountdown() {
@@ -2202,6 +2863,19 @@ final class AppModel: ObservableObject {
             statusMessage = "Transcript saved"
         } else {
             statusMessage = outcome.failures.first?.userMessage ?? "Cannot save transcript."
+        }
+        return outcome
+    }
+
+    func saveReviewedTranscript(_ commit: TranscriptReviewCommit, for session: RecordingSession) async -> LibrarySaveOutcome {
+        let fence = workspacePublicationFence
+        let outcome = await libraryFeature.saveTranscript(commit.revised, for: session, fence: fence, review: commit)
+        guard canPresentWorkspaceResult(for: fence) else { return outcome }
+        if outcome.savedArtifacts.contains(.transcript) {
+            transcriptionFeature.setTranscriptURL(TranscriptDocumentStore.editableURL(in: session.folderURL), for: session.id)
+            statusMessage = "Reviewed transcript revision saved"
+        } else {
+            statusMessage = outcome.failures.first?.userMessage ?? "Cannot save transcript revision."
         }
         return outcome
     }
@@ -2281,11 +2955,21 @@ final class AppModel: ObservableObject {
         let publicationContext = activeRecordingPublicationContext
         let result = await recorder.stop()
         isRunningTestRecording = false
-        clearActiveRecordingPublicationContext()
+        // A concurrent stop can return nil while the first stop still owns the writer.
+        guard !recorder.isRecording else { return }
+        if activeRecordingPublicationContext?.id == publicationContext?.id {
+            activeRecordingPublicationContext = nil
+        }
+        var enqueued = false
+        defer {
+            if !enqueued, let publicationContext {
+                recordingPublicationCoordinator.recoverStoppedCapture(publicationContext.id)
+            }
+        }
         if let result {
             lastHealthReport = result.health
-            lastRecordingSavedAsM4A =
-                result.recordingURL.lastPathComponent == "recording.m4a"
+            lastRecordingSavedAsAudioFallback =
+                ["recording.m4a", "recording.caf"].contains(result.recordingURL.lastPathComponent)
             guard let publicationContext,
                   validatesRetainedPendingSession(publicationContext, result: result) else {
                 statusMessage = "Recording saved locally, but publication needs attention"
@@ -2312,7 +2996,7 @@ final class AppModel: ObservableObject {
                 return
             }
             let request = RecordingPublicationRequest(
-                id: UUID(),
+                id: publicationContext.id,
                 sessionDirectoryName: publicationContext.retainedSession.directoryName,
                 destinationIdentity: publicationContext.destinationIdentity,
                 workspaceFence: publicationContext.workspaceFence,
@@ -2328,13 +3012,34 @@ final class AppModel: ObservableObject {
                     workspaceFence: request.workspaceFence
                 )
             }
+            statusMessage = "Saved locally"
             recordingPublicationCoordinator.enqueue(request)
-            statusMessage = "Recording saved locally; publishing"
+            enqueued = true
+        } else if publicationContext != nil {
+            statusMessage = "Recording stopped before finalization. Check Recovery Center for the local copy."
         } else if automaticStopToken == nil {
             statusMessage = "No active recording."
         }
         if let automaticStopToken, !recorder.isRecording {
             completeAutomaticStopIntent(automaticStopToken)
+        }
+    }
+
+    private func captureAdmission(id: UUID, destination: RecordingDestinationIdentity,
+                                  fence: WorkspacePublicationFence, source: RecordingSource) -> (RecordingPendingSession) throws -> Void {
+        { [self] session in
+            try recordingPublicationCoordinator.recordCaptureStart(.init(
+                id: id, sessionDirectoryName: session.directoryName, destinationIdentity: destination,
+                workspaceFence: fence, source: source, health: RecordingHealthReport(), metadataWarning: nil,
+                sourceIdentity: session.identity, sourceRootIdentity: session.rootIdentity
+            ))
+            if source == .teamsAutomatic, pendingRecordingAttempt?.ownership == .teamsAutomatic,
+               let subject = recognizedTeamsMeetingSubject {
+                // A missing optional title must not abandon an admitted audio capture.
+                try? pendingRecordingStore.setTeamsMeetingTitleIfUnset(subject, in: session)
+            }
+            activeRecordingPublicationContext = .init(id: id, destinationIdentity: destination,
+                                                     workspaceFence: fence, retainedSession: session)
         }
     }
 
@@ -2346,7 +3051,9 @@ final class AppModel: ObservableObject {
     }
 
     private func clearActiveRecordingPublicationContext() {
+        guard !recorder.isRecording, let context = activeRecordingPublicationContext else { return }
         activeRecordingPublicationContext = nil
+        recordingPublicationCoordinator.recoverStoppedCapture(context.id)
     }
 
     private func clearActiveRecordingPublicationContextIfNotRecording() {
@@ -2357,21 +3064,47 @@ final class AppModel: ObservableObject {
     private func projectRecordingPublicationStatus(
         _ presentation: RecordingPublicationPresentation
     ) {
-        if presentation.needsAttentionCount > 0 {
-            statusMessage = "Recording saved locally; publication needs attention"
+        if presentation.stateText == "Publish failed" {
+            statusMessage = "Saved locally — publication queue could not be saved; needs attention"
+        } else if presentation.needsAttentionCount > 0 {
+            statusMessage = "Saved locally — needs attention"
         } else if presentation.waitingCount > 0 {
-            statusMessage = "Recording saved locally; waiting for OneDrive"
+            statusMessage = "Saved locally — waiting for destination"
+        } else if presentation.pendingCount > 0 {
+            statusMessage = "Publishing to \(safeRecordingDestinationLabel)"
         }
+    }
+
+    private var safeRecordingDestinationLabel: String {
+        let label = outputFolder.lastPathComponent.trimmingCharacters(
+            in: .whitespacesAndNewlines
+        )
+        return label.isEmpty ? "selected destination" : label
     }
 
     private func acceptRecordingPublicationCompletion(
         _ completion: RecordingPublicationCompleted
-    ) {
-        let autoplayIntent = testRecordingAutoplayIntents.removeValue(
-            forKey: completion.itemID
-        )
+    ) throws {
+        // The publisher validated this destination before calling us. Keep the durable
+        // handoff there even if the user switched workspaces during a publication retry.
+        if teamsPostMeetingEnabled, completion.source == .teamsAutomatic,
+           let enabledSince = defaults.object(forKey: "teamsPostMeetingEnabledSince") as? Date {
+            do {
+                _ = try postMeetingQueue.enqueue(completion: completion,
+                    workspace: completion.folderURL.deletingLastPathComponent(), enabled: true,
+                    language: captions.selectedLanguage, enabledSince: enabledSince)
+            } catch {
+                statusMessage = error.localizedDescription
+                throw error
+            }
+        }
+        let autoplayIntent = testRecordingAutoplayIntents.removeValue(forKey: completion.itemID)
         guard completion.destinationIdentity == recordingDestinationIdentity,
               completion.workspaceFence == workspacePublicationFence else { return }
+        if teamsPostMeetingEnabled, completion.source == .teamsAutomatic {
+            refreshPostMeetingJobs()
+            schedulePostMeetingWork()
+        }
         prbFeatureBridge?.recordingDidFinalize(.init(
             finalizationID: completion.itemID,
             folder: RecordingLibraryURLIdentity.normalized(completion.folderURL),
@@ -2381,7 +3114,7 @@ final class AppModel: ObservableObject {
             metadataOutcome: completion.metadataWarning.map { .warning($0) } ?? .saved,
             source: completion.source
         ))
-        statusMessage = "Recording published: \(completion.health.summary)"
+        statusMessage = "Published"
         guard let autoplayIntent,
               autoplayIntent.destinationIdentity == completion.destinationIdentity,
               autoplayIntent.workspaceFence == completion.workspaceFence else { return }
@@ -2404,12 +3137,14 @@ final class AppModel: ObservableObject {
     }
 
     func requestSystemAudioPermission() {
+        invalidateRecordingPreflight()
         beginCaptureLifecycle(.permission) { [self] _ in
             await requestPermissionsFromExplicitAction(requestSystemOnly: true)
         }
     }
 
     func requestMicrophonePermission() {
+        invalidateRecordingPreflight()
         beginCaptureLifecycle(.permission) { [self] _ in
             await requestPermissionsFromExplicitAction(requestMicrophoneOnly: true)
         }
@@ -2423,7 +3158,12 @@ final class AppModel: ObservableObject {
         CapturePermission.openMicrophoneSettings()
     }
 
-    private func refreshPermissionPreflight() {
+    private func refreshPermissionPreflight(
+        invalidatePreflight: Bool = true
+    ) {
+        if invalidatePreflight {
+            invalidateRecordingPreflight()
+        }
         let screen = CapturePermission.screenCapturePreflight()
         if screen == .granted || systemAudioPermission == .notDetermined {
             systemAudioPermission = screen
@@ -2439,7 +3179,7 @@ final class AppModel: ObservableObject {
             await permissionRequestHandler(requestSystemOnly, requestMicrophoneOnly)
             return
         }
-        refreshPermissionPreflight()
+        refreshPermissionPreflight(invalidatePreflight: false)
         if !requestMicrophoneOnly {
             switch systemAudioPermission {
             case .notDetermined:
@@ -2460,7 +3200,7 @@ final class AppModel: ObservableObject {
                 break
             }
         }
-        refreshPermissionPreflight()
+        refreshPermissionPreflight(invalidatePreflight: false)
         if systemAudioPermission == .granted {
             availableCaptureApplications = (try? await recorder.refreshCaptureApplications()) ?? availableCaptureApplications
             resolvedCaptureSelection = CaptureSelectionResolver.resolve(
@@ -2516,12 +3256,13 @@ final class AppModel: ObservableObject {
 
     private func stopCaptureLifecycle(
         playAfterStop: Bool,
-        automaticMeetingEnd: Bool = false
+        reason: RecordingStopReason = .requested
     ) {
+        invalidateRecordingPreflight()
         if let pendingAttempt = pendingRecordingAttempt,
            pendingAttempt.ownership == .teamsAutomatic,
            !recorder.isRecording {
-            if !automaticMeetingEnd {
+            if reason != .meetingEnded {
                 teamsAutoMeetingCoordinator.suppressUntilMeetingEnd()
             }
             cancelPendingAutomaticRecordingStart()
@@ -2530,6 +3271,7 @@ final class AppModel: ObservableObject {
         guard let token = recordingSessionCoordinator.cancelAndBeginStop() else {
             return
         }
+        stopRecordingHealthMonitoring()
         microphoneSwitchGeneration &+= 1
         isMicrophoneSwitchPending = false
         let endingOwnership = recordingOwnership
@@ -2539,14 +3281,18 @@ final class AppModel: ObservableObject {
         }
         pendingRecordingAttempt = nil
         let automaticStopToken: CaptureLifecycleToken?
-        if automaticMeetingEnd, endingOwnership == .teamsAutomatic {
+        if reason == .meetingEnded, endingOwnership == .teamsAutomatic {
             automaticStopIntentToken = token
             automaticStopToken = token
         } else {
             automaticStopToken = nil
         }
-        if endingOwnership == .teamsAutomatic, !automaticMeetingEnd {
-            teamsAutoMeetingCoordinator.suppressUntilMeetingEnd()
+        if endingOwnership == .teamsAutomatic, reason != .meetingEnded {
+            if reason == .captureEnded, recordingOwnership == nil {
+                teamsAutoMeetingCoordinator.automaticStartFailed("Capture stopped during automatic startup.")
+            } else {
+                teamsAutoMeetingCoordinator.suppressUntilMeetingEnd()
+            }
         }
         recordingOwnership = nil
         invalidateStorageMonitoring()
@@ -2583,6 +3329,9 @@ final class AppModel: ObservableObject {
                     snapshot: snapshot,
                     selection: self.captureSelection
                 )
+                if state != self.captureConnectionState {
+                    self.invalidateRecordingPreflight()
+                }
                 self.captureConnectionState = state
                 if case let .selectedApplicationDisconnected(
                     _,
@@ -2623,11 +3372,21 @@ final class AppModel: ObservableObject {
             .dropFirst()
             .sink { [weak self] isRecording in
                 guard let self else { return }
-                guard !isRecording else { return }
+                if isRecording {
+                    self.captions.beginIfRequested(on: self.recorder, automaticTeamsCaptions:
+                        self.teamsAutoLiveTranscriptEnabled && self.pendingRecordingAttempt?.ownership == .teamsAutomatic)
+                    return
+                }
+                self.captions.endRecording()
+                self.captions.glossary.resetMeeting()
+                self.microphoneSwitchMessage = nil
                 self.invalidateStorageMonitoring()
+                self.stopRecordingHealthMonitoring()
                 self.invalidateTeamsScreenRefresh()
                 self.invalidateTeamsScreenCaptureIntent()
                 self.isTeamsScreenCaptureRequested = false
+                self.activeRecordingReadinessWarnings = []
+                self.recordingPreflightState = .idle
                 self.clearTestRecordingRuntimeState()
                 self.completeAutomaticStopIntent()
                 self.restartTeamsScreenRefreshIfNeeded()
@@ -2734,7 +3493,277 @@ final class AppModel: ObservableObject {
     }
 }
 
+private enum RecordingStopReason {
+    case requested, meetingEnded, captureEnded
+}
+
 private enum StorageCapacityCheck: Sendable {
     case decision(RecordingStorageDecision)
     case unavailable(String)
+}
+
+extension AppModel {
+    func setTeamsPostMeetingEnabled(_ enabled: Bool) {
+        guard enabled != teamsPostMeetingEnabled else { return }
+        if enabled {
+            defaults.set(Date(), forKey: "teamsPostMeetingEnabledSince")
+        } else {
+            pauseRunningPostMeeting()
+            setAutoTeamsNotesEnabled(false)
+            if let id = notesRunningID { cancelTeamsNotes(id) }
+        }
+        defaults.set(enabled, forKey: "teamsPostMeetingEnabled")
+        teamsPostMeetingEnabled = enabled
+        refreshPostMeetingJobs()
+        schedulePostMeetingWork()
+    }
+
+    private func refreshPostMeetingJobs() {
+        let current = postMeetingQueue.jobs(in: outputFolder).filter {
+            $0.stage != .completed && $0.stage != .skipped
+        }
+        if postMeetingJobs != current { postMeetingJobs = current }
+    }
+
+    private func changePostMeetingStage(_ stage: TeamsPostMeetingStage, _ job: TeamsPostMeetingJob,
+                                        message: String? = nil, committed: TranscriptDocumentRevision? = nil) throws {
+        try postMeetingQueue.setStage(stage, for: job.id, in: outputFolder, errorMessage: message,
+                                      queuedNotes: stage == .ready ? queuedNotes(for: job, committed: committed) : nil)
+        refreshPostMeetingJobs()
+    }
+
+    private func pauseRunningPostMeeting() {
+        guard let running = postMeetingRunning else { return }
+        postMeetingRunning = nil
+        if transcribingSessionID == running.folderURL { transcriptionFeature.cancel() }
+        do { try changePostMeetingStage(.pending, running) }
+        catch { statusMessage = error.localizedDescription }
+    }
+
+    private func schedulePostMeetingWork() {
+        guard !isShutDown, postMeetingTask == nil,
+              postMeetingRunning != nil || (teamsPostMeetingEnabled && !postMeetingJobs.isEmpty) else { return }
+        postMeetingTask = Task { @MainActor [weak self] in
+            guard let self, !Task.isCancelled else { return }
+            self.postMeetingTask = nil
+            do { try self.advancePostMeetingWork() }
+            catch { self.statusMessage = error.localizedDescription }
+        }
+    }
+
+    private func advancePostMeetingWork() throws {
+        guard teamsPostMeetingEnabled, recordingDestinationState == .ready else { return }
+        defer { startNextTeamsNotes() }
+        if let running = postMeetingRunning {
+            guard transcribingSessionID != running.folderURL else { return }
+            postMeetingRunning = nil
+            if postMeetingQueue.jobIsCurrent(running, in: outputFolder),
+               TeamsPostMeetingTranscriptSource.resolve(in: running.folderURL) != .missing {
+                try changePostMeetingStage(.ready, running, committed: postMeetingCommittedRevision)
+            } else if privacyModePolicy.isEnabled {
+                try changePostMeetingStage(.pending, running)
+            } else {
+                try changePostMeetingStage(.needsAttention, running, message: lastTranscriptionStatus)
+            }
+        }
+        for job in postMeetingJobs where job.stage == .pending {
+            guard postMeetingQueue.jobIsCurrent(job, in: outputFolder) else {
+                try changePostMeetingStage(.needsAttention, job, message: "The original recording is no longer available.")
+                continue
+            }
+            if TeamsPostMeetingTranscriptSource.resolve(in: job.folderURL) != .missing {
+                try changePostMeetingStage(.ready, job)
+                continue
+            }
+            guard !privacyModePolicy.isEnabled, transcribingSessionID == nil,
+                  transcriptionRequestDraft == nil, !isImportingAudioForTranscription else { continue }
+            let session = RecordingSessionStore.session(for: job.folderURL, recordingURL: job.recordingURL)
+            try changePostMeetingStage(.transcribing, job)
+            postMeetingRunning = job
+            postMeetingCommittedRevision = nil
+            transcriptionFeature.startPostMeeting(session: session, job: job, workspace: outputFolder) { [weak self] revision in
+                guard self?.postMeetingRunning?.id == job.id else { return }
+                self?.postMeetingCommittedRevision = revision
+            }
+            if transcribingSessionID == nil { schedulePostMeetingWork() }
+            return
+        }
+    }
+
+    func skipPostMeeting(_ id: UUID) {
+        guard !confirmingPostMeeting.contains(id), let job = postMeetingJobs.first(where: { $0.id == id }) else { return }
+        if postMeetingRunning?.id == id { pauseRunningPostMeeting() }
+        if notesRunningID == id { cancelTeamsNotes(id) }
+        do { try changePostMeetingStage(.skipped, job); schedulePostMeetingWork() }
+        catch { statusMessage = error.localizedDescription }
+    }
+
+    func retryPostMeeting(_ id: UUID) {
+        guard teamsPostMeetingEnabled, let job = postMeetingJobs.first(where: { $0.id == id && $0.stage == .needsAttention }) else { return }
+        do { try changePostMeetingStage(.pending, job); schedulePostMeetingWork() }
+        catch { statusMessage = error.localizedDescription }
+    }
+
+    func postMeetingTranscript(_ id: UUID) throws -> String {
+        guard let job = postMeetingJobs.first(where: { $0.id == id && $0.stage == .ready }),
+              postMeetingQueue.jobIsCurrent(job, in: outputFolder) else { throw DotSharingError.unavailable }
+        let snapshot = try SecureTranscriptDocumentReader().readCanonical(in: job.folderURL, allowLegacy: false)
+        guard postMeetingQueue.jobIsCurrent(job, in: outputFolder),
+              let text = String(data: snapshot.data, encoding: .utf8) else { throw DotSharingError.unavailable }
+        return text
+    }
+
+    func setAutoTeamsNotesEnabled(_ enabled: Bool) {
+        guard autoTeamsNotesEnabled != enabled else { return }
+        if enabled {
+            guard teamsPostMeetingEnabled, !privacyModeEnabled else { return }
+            defaults.set(Date(), forKey: "teamsAutoNotesSince")
+        } else {
+            defaults.removeObject(forKey: "teamsAutoNotesSince")
+            if let active = notesRunningID { cancelTeamsNotes(active) }
+            for job in postMeetingJobs where job.notes?.phase == .queued {
+                cancelTeamsNotes(job.id)
+            }
+        }
+        autoTeamsNotesEnabled = enabled
+        defaults.set(enabled, forKey: "teamsAutoNotesEnabled")
+    }
+
+    private func allowsAutoNotes(_ job: TeamsPostMeetingJob) -> Bool {
+        guard teamsPostMeetingEnabled, autoTeamsNotesEnabled,
+              let since = defaults.object(forKey: "teamsAutoNotesSince") as? Date else { return false }
+        return job.meetingStart >= since && job.createdAt >= since
+    }
+
+    // A raw file and manifest make an edited transcript available for review, but
+    // only the current ASR attempt or matching live marker can authorize automation.
+    private func queuedNotes(for job: TeamsPostMeetingJob, committed: TranscriptDocumentRevision?) -> TeamsNotesState? {
+        guard allowsAutoNotes(job), postMeetingQueue.jobIsCurrent(job, in: outputFolder),
+              let snapshot = try? SecureTranscriptDocumentReader().readCanonical(in: job.folderURL, allowLegacy: false),
+              snapshot.revision == committed ||
+                TeamsPostMeetingTranscriptSource.matchesCompletedLive(snapshot.revision, in: job.folderURL),
+              postMeetingQueue.jobIsCurrent(job, in: outputFolder) else { return nil }
+        return .init(phase: .queued, template: teamsNotesTemplate, sourceDigest: TeamsNotesState.digest(snapshot.data),
+                     verifiedSourceSHA256: snapshot.revision.sha256)
+    }
+
+    private func startNextTeamsNotes() {
+        guard !isShutDown, notesRunningID == nil, !privacyModeEnabled, recordingDestinationState == .ready else { return }
+        guard let job = postMeetingJobs.first(where: {
+            $0.stage == .ready && $0.notes?.phase == .queued && !confirmingPostMeeting.contains($0.id) && allowsAutoNotes($0)
+        }), let notes = job.notes else { return }
+        // Older queues captured unverified digests. Require manual review for those.
+        guard notes.verifiedSourceSHA256 == "sha256:" + notes.sourceDigest else {
+            cancelTeamsNotes(job.id)
+            return
+        }
+        runTeamsNotes(job.id, template: notes.template, expectedDigest: notes.sourceDigest)
+    }
+
+    private func updateNotes(_ notes: TeamsNotesState, for job: TeamsPostMeetingJob) throws {
+        try postMeetingQueue.setNotes(notes, for: job, in: outputFolder)
+        refreshPostMeetingJobs()
+    }
+
+    func postMeetingNotes(_ id: UUID) throws -> String {
+        guard let job = postMeetingJobs.first(where: { $0.id == id && $0.stage == .ready }),
+              let notes = job.notes else { throw DotSharingError.unavailable }
+        let draft = try notes.read(in: job.folderURL, source: postMeetingTranscript(id))
+        guard postMeetingQueue.jobIsCurrent(job, in: outputFolder) else { throw DotSharingError.unavailable }
+        return draft
+    }
+
+    func cancelTeamsNotes(_ id: UUID) {
+        guard let job = postMeetingJobs.first(where: { $0.id == id }), var notes = job.notes,
+              notes.phase == .generating || notes.phase == .queued else { return }
+        if notesRunningID == id {
+            notesTask?.cancel()
+            notesTask = nil
+            notesRunningID = nil
+        }
+        notes.phase = .failed
+        notes.message = "Cancelled. The original transcript is unchanged."
+        do { try updateNotes(notes, for: job) }
+        catch { statusMessage = error.localizedDescription }
+        schedulePostMeetingWork()
+    }
+
+    func runTeamsNotes(_ id: UUID, template: TeamsNotesTemplate, expectedDigest: String? = nil) {
+        guard !isShutDown, !privacyModeEnabled, !privacyModePolicy.isEnabled, notesRunningID == nil,
+              recordingDestinationState == .ready, !confirmingPostMeeting.contains(id),
+              let job = postMeetingJobs.first(where: { $0.id == id && $0.stage == .ready }) else { return }
+        var state = TeamsNotesState(phase: .generating, template: template, sourceDigest: expectedDigest ?? "")
+        let source: String
+        do {
+            source = try postMeetingTranscript(id)
+            let digest = TeamsNotesState.digest(Data(source.utf8))
+            guard expectedDigest == nil || expectedDigest == digest else { throw DotSharingError.unavailable }
+            state = .init(phase: .generating, template: template, sourceDigest: digest)
+            try updateNotes(state, for: job)
+        } catch {
+            state.phase = .failed
+            state.message = "The transcript changed or is unavailable. Review it before retrying."
+            do { try updateNotes(state, for: job); schedulePostMeetingWork() }
+            catch { statusMessage = error.localizedDescription }
+            return
+        }
+        notesRunningID = id
+        notesTask = Task { @MainActor [weak self, notesGenerator, privacyModePolicy] in
+            guard !Task.isCancelled, let self, self.notesRunningID == id else { return }
+            defer {
+                if !Task.isCancelled {
+                    self.notesTask = nil
+                    self.notesRunningID = nil
+                    self.schedulePostMeetingWork()
+                }
+            }
+            do {
+                let body = try await notesGenerator(source, job.language, template, privacyModePolicy)
+                try Task.checkCancellation()
+                guard !self.isShutDown, !privacyModePolicy.isEnabled, self.notesRunningID == id,
+                      try self.postMeetingTranscript(id).utf8.elementsEqual(source.utf8) else {
+                    throw DotSharingError.unavailable
+                }
+                try state.save(body, for: job)
+            } catch {
+                guard !Task.isCancelled else { return }
+                state.phase = .failed
+                state.message = (error as? CodexCaptionReviewError)?.errorDescription
+                    ?? "Unable to save notes. Verify the recording and transcript before retrying."
+            }
+            do { try self.updateNotes(state, for: job) }
+            catch { self.statusMessage = error.localizedDescription }
+        }
+    }
+
+    func confirmPostMeeting(_ id: UUID, expectedTranscript: String, usingNotes: Bool = false) async -> Bool {
+        guard !privacyModePolicy.isEnabled else {
+            statusMessage = PrivacyModePolicy.localOnlyMessage
+            return false
+        }
+        guard let job = postMeetingJobs.first(where: { $0.id == id && $0.stage == .ready }),
+              confirmingPostMeeting.insert(id).inserted else { return false }
+        defer { confirmingPostMeeting.remove(id); schedulePostMeetingWork() }
+        let workspace = outputFolder
+        do {
+            let text = try usingNotes ? postMeetingNotes(id) : postMeetingTranscript(id)
+            guard text.utf8.elementsEqual(expectedTranscript.utf8) else {
+                statusMessage = "The transcript changed. Reopen the preview before sharing."
+                return false
+            }
+            let session = RecordingSessionStore.session(for: job.folderURL, recordingURL: job.recordingURL)
+            let request = try DotShareRequest.make(title: session.displayName, meetingStart: job.meetingStart,
+                timeZoneID: job.timezoneID, instructions: housekeepingInstructions, transcript: text)
+            if notesRunningID == id { cancelTeamsNotes(id) }
+            let result = await dotSharingFeature.handoffConfirmed(request)
+            statusMessage = result.message
+            guard result.accepted else { return false }
+            try postMeetingQueue.setStage(.completed, for: id, in: workspace)
+            refreshPostMeetingJobs()
+            return true
+        } catch {
+            statusMessage = error.localizedDescription
+            return false
+        }
+    }
 }

@@ -107,15 +107,15 @@ class PackagingContractTests(unittest.TestCase):
             build,
         )
         helper_sign = (
-            '"$CODESIGN_BIN" --force --sign - --timestamp=none '
+            '"$CODESIGN_BIN" --force --sign "$identity" --timestamp=none '
             '"$HELPERS_DIR/$HELPER_EXECUTABLE"'
         )
         app_binary_sign = (
-            '"$CODESIGN_BIN" --force --sign - --timestamp=none --entitlements '
+            '"$CODESIGN_BIN" --force --sign "$identity" --timestamp=none --entitlements '
             '"$ENTITLEMENTS" "$MACOS_DIR/$APP_EXECUTABLE"'
         )
         outer_sign = (
-            '"$CODESIGN_BIN" --force --sign - --timestamp=none --entitlements '
+            '"$CODESIGN_BIN" --force --sign "$identity" --timestamp=none --entitlements '
             '"$ENTITLEMENTS" "$TEMP_OUTPUT"'
         )
         self.assertLess(build.index(helper_sign), build.index(app_binary_sign))
@@ -140,6 +140,24 @@ class PackagingContractTests(unittest.TestCase):
             '"$MOVED/Contents/Helpers/recorderctl"',
             packaging,
         )
+
+    def test_release_signs_helper_before_sealing_bundle(self):
+        script = (ROOT / "scripts/build-release.sh").read_text()
+        helper = 'run_checked "$CODESIGN_BIN" --force --sign "$SIGNING_IDENTITY" --options runtime --timestamp "$APP/Contents/Helpers/recorderctl"'
+        binary = 'run_checked "$CODESIGN_BIN" --force --sign "$SIGNING_IDENTITY" --options runtime --timestamp --entitlements "$ROOT_DIR/Config/LocalMeetingRecorder.entitlements" "$APP/Contents/MacOS/LocalMeetingRecorder"'
+        self.assertIn(helper, script)
+        self.assertLess(script.index(helper), script.index(binary))
+
+    def test_app_installer_builds_final_identity_before_signing(self):
+        script = (ROOT / "scripts/install-app.sh").read_text()
+        self.assertIn('--bundle-id local.meeting.recorder', script)
+        self.assertIn('--configuration release', script)
+        self.assertIn('--version "$version" --build-number "$build"', script)
+        self.assertIn('--sign development', script)
+        self.assertNotIn('pkill', script)
+        self.assertNotIn('rm -rf "$TARGET_APP"', script)
+        self.assertNotIn('PlistBuddy', script)
+        self.assertNotIn('--deep --sign', script)
 
     def test_cli_installer_refuses_unowned_destination_objects(self):
         installer = ROOT / "scripts/install-recorder-cli.sh"
@@ -393,7 +411,8 @@ os.link = forbidden_destination_access
             "`URLSession`",
             "does not require Python, FFmpeg, or FFprobe",
             "`recording.mp4`",
-            "`recording.m4a` audio-only recovery fallback",
+            "`recording.caf`",
+            "Earlier versions used `recording.m4a`",
             "There is no fixed 12-session display cap",
             "`schemaVersion`",
             "Unknown metadata fields are preserved",
@@ -436,8 +455,11 @@ os.link = forbidden_destination_access
         for phrase in stale_phrases:
             with self.subTest(phrase=phrase):
                 self.assertNotIn(phrase, readme)
+        # Provider configuration accepts user-selected identifiers. The optional
+        # local alignment runtime documents its on-disk model directory separately.
+        provider_section = readme.split("## OpenAI-Compatible Transcription and Meeting Intelligence", 1)[1].split("\n## ", 1)[0]
         self.assertIsNone(
-            re.search(r"\bQwen[^\n`]*(?:4-bit|8-bit|8bit|bf16)\b", readme),
+            re.search(r"\bQwen[^\n`]*(?:4-bit|8-bit|8bit|bf16)\b", provider_section),
         )
 
     def test_macos_26_minimum_deployment_contract(self):

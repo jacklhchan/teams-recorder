@@ -2,6 +2,21 @@ import XCTest
 @testable import RecorderApp
 
 final class RecorderMotionPolicyTests: XCTestCase {
+    func testPageEntranceSettlesAtRestAndStaysStillUnderReduceMotion() {
+        let normal = RecorderMotionPolicy.make(reduceMotion: false)
+        let reduced = RecorderMotionPolicy.make(reduceMotion: true)
+        let start = normal.pageAppearance(at: 0)
+        let middle = normal.pageAppearance(at: 0.5)
+        XCTAssertGreaterThan(start.offset, middle.offset)
+        XCTAssertLessThan(start.opacity, middle.opacity)
+        XCTAssertEqual(normal.pageAppearance(at: 1).offset, 0)
+        XCTAssertEqual(normal.pageAppearance(at: 1).opacity, 1)
+        for value in [0.0, 0.5, 1.0] {
+            XCTAssertEqual(reduced.pageAppearance(at: value).offset, 0)
+            XCTAssertEqual(reduced.pageAppearance(at: value).opacity, 1)
+        }
+    }
+
     func testNormalPolicyUsesApprovedRestrainedMotion() {
         let policy = RecorderMotionPolicy.make(reduceMotion: false)
         XCTAssertEqual(policy.pressedScale, 0.975)

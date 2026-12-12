@@ -215,11 +215,17 @@ private enum FinalizationTestError: LocalizedError {
     var errorDescription: String? { "metadata write failed" }
 }
 
-private final class FinalizationCaptureSource: CaptureSourceProtocol {
+private final class FinalizationCaptureSource: CaptureSourceProtocol, @unchecked Sendable {
     let screenVideoFormat = ScreenVideoFormat(width: 1_600, height: 900, pixelFormat: 0)
-    var pauseStop = false
+    private let lock = NSLock()
+    private var _pauseStop = false
     private var stopContinuation: CheckedContinuation<Void, Never>?
     private var stopWaiters: [CheckedContinuation<Void, Never>] = []
+
+    var pauseStop: Bool {
+        get { lock.lock(); defer { lock.unlock() }; return _pauseStop }
+        set { lock.lock(); _pauseStop = newValue; lock.unlock() }
+    }
 
     func refreshContent() async throws -> [CaptureApplication] { [] }
     func refreshTeamsWindows() async throws -> [TeamsWindowSnapshot] { [] }
@@ -229,16 +235,35 @@ private final class FinalizationCaptureSource: CaptureSourceProtocol {
     func stop() async {
         guard pauseStop else { return }
         await withCheckedContinuation { continuation in
+            let waiters: [CheckedContinuation<Void, Never>]
+            lock.lock()
             stopContinuation = continuation
-            stopWaiters.forEach { $0.resume() }
+            waiters = stopWaiters
             stopWaiters.removeAll()
+            lock.unlock()
+            waiters.forEach { $0.resume() }
         }
     }
     func waitForPausedStop() async {
-        if stopContinuation != nil { return }
-        await withCheckedContinuation { stopWaiters.append($0) }
+        await withCheckedContinuation { continuation in
+            lock.lock()
+            if stopContinuation != nil {
+                lock.unlock()
+                continuation.resume()
+                return
+            }
+            stopWaiters.append(continuation)
+            lock.unlock()
+        }
     }
-    func resumeStop() { stopContinuation?.resume(); stopContinuation = nil; pauseStop = false }
+    func resumeStop() {
+        lock.lock()
+        let continuation = stopContinuation
+        stopContinuation = nil
+        _pauseStop = false
+        lock.unlock()
+        continuation?.resume()
+    }
 }
 
 private final class FinalizationWriter: MixedAudioWriting {

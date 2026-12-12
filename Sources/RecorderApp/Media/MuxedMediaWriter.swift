@@ -53,6 +53,7 @@ enum MuxedMediaWriterError: Error, Equatable {
 /// tests drive the same admission, FIFO, drain and finalization state machine.
 protocol MuxedMediaWriterBackend: AnyObject {
     var isAudioReady: Bool { get }
+    var isVideoReady: Bool { get }
     var failureDescription: String? { get }
     var outputURL: URL? { get }
     func installReadinessHandler(on queue: DispatchQueue, _ handler: @escaping () -> Void)
@@ -93,6 +94,7 @@ final class MuxedMediaWriter: MuxedMediaWriting, @unchecked Sendable {
         timescale: MuxedMediaProfile.encodedVideoTimescale
     )
     static let maximumAudioFIFO = CMTime(value: 240_000, timescale: 48_000)
+    private static let criticalVideoReadinessTimeout: Duration = .milliseconds(250)
 
     private let backend: MuxedMediaWriterBackend
     private let audioFormat: CMAudioFormatDescription
@@ -100,6 +102,7 @@ final class MuxedMediaWriter: MuxedMediaWriting, @unchecked Sendable {
     private let finishTimeout: TimeInterval
     private let timeoutScheduler: MuxedMediaWriterTimeoutScheduling
     private var pendingAudio: [PendingAudio] = []
+    private var openingAudioEnd = CMTime.zero
     private var lastAudioPTS: CMTime?
     private var lastVideoPTS: CMTime?
     private var terminalError: MuxedMediaWriterError?
@@ -158,7 +161,14 @@ final class MuxedMediaWriter: MuxedMediaWriting, @unchecked Sendable {
                 throw MuxedMediaWriterError.nonMonotonicAudioPTS(previous: lastAudioPTS, received: block.presentationTime)
             }
             let pending = PendingAudio(sampleBuffer: sample, start: block.presentationTime, end: block.presentationTime + sample.duration)
-            let span = pending.end - (pendingAudio.first?.start ?? pending.start)
+            // Exactly one bounded prefix can arrive in a burst at admission. Subsequent
+            // captured audio keeps the ordinary five-second backpressure limit.
+            if lastAudioPTS == nil, block.block.isOpeningAudio,
+               block.presentationTime == .zero,
+               block.block.left.count <= TeamsOpeningAudioBuffer.maximumFrames {
+                openingAudioEnd = pending.end
+            }
+            let span = pending.end - CMTimeMaximum(openingAudioEnd, pendingAudio.first?.start ?? pending.start)
             guard CMTimeCompare(span, Self.maximumAudioFIFO) <= 0 else {
                 let error = MuxedMediaWriterError.audioFIFOOverflow(limit: Self.maximumAudioFIFO, queuedDuration: span)
                 latch(error)
@@ -213,7 +223,19 @@ final class MuxedMediaWriter: MuxedMediaWriting, @unchecked Sendable {
                 if failureIsTerminal { throw latch(error) }
                 throw error
             }
-            guard backend.appendVideo(pixelBuffer, at: time) else {
+            if failureIsTerminal {
+                // A closing black frame must not be dropped. Give the encoder a
+                // short, bounded chance to accept it while preserving frame order.
+                // If it still cannot be accepted, retain the terminal failure.
+                let clock = ContinuousClock()
+                let deadline = clock.now.advanced(by: Self.criticalVideoReadinessTimeout)
+                while !backend.isVideoReady, backend.failureDescription == nil, clock.now < deadline {
+                    drainAudio()
+                    if let terminalError { throw terminalError }
+                    Thread.sleep(forTimeInterval: 0.002)
+                }
+            }
+            guard backend.isVideoReady, backend.appendVideo(pixelBuffer, at: time) else {
                 if let description = backend.failureDescription { throw latch(.writerFailed(description: description)) }
                 if failureIsTerminal { throw latch(.criticalVideoAppendFailed) }
                 throw MuxedMediaWriterError.videoAppendDropped
@@ -407,7 +429,10 @@ private final class AVFoundationMuxedBackend: MuxedMediaWriterBackend, @unchecke
     let videoInput: AVAssetWriterInput
     let audioInput: AVAssetWriterInput
     let videoAdaptor: AVAssetWriterInputPixelBufferAdaptor
+    private var readinessObservation: NSKeyValueObservation?
+    private var failureObservation: NSKeyValueObservation?
     var isAudioReady: Bool { audioInput.isReadyForMoreMediaData }
+    var isVideoReady: Bool { videoInput.isReadyForMoreMediaData }
     var failureDescription: String? { writer.status == .failed ? (writer.error?.localizedDescription ?? "writer status failed") : nil }
     var outputURL: URL? { writer.outputURL }
 
@@ -427,14 +452,38 @@ private final class AVFoundationMuxedBackend: MuxedMediaWriterBackend, @unchecke
         guard writer.startWriting() else { throw MuxedMediaWriterError.writerSetupFailed }
         writer.startSession(atSourceTime: .zero)
     }
-    func installReadinessHandler(on queue: DispatchQueue, _ handler: @escaping () -> Void) { audioInput.requestMediaDataWhenReady(on: queue, using: handler) }
+    func installReadinessHandler(on queue: DispatchQueue, _ handler: @escaping () -> Void) {
+        // Capture pushes batches via appendAudio. A persistent media-data request
+        // repeatedly calls back even when our FIFO is empty. Observe readiness
+        // transitions instead, so queued audio resumes after encoder backpressure.
+        // KVO can arrive on any thread; always drain on the writer's serial queue.
+        readinessObservation = audioInput.observe(\.isReadyForMoreMediaData, options: [.old, .new]) { _, change in
+            guard change.newValue == true, change.oldValue != true else { return }
+            queue.async(execute: handler)
+        }
+        failureObservation = writer.observe(\.status, options: [.new]) { _, change in
+            guard change.newValue == .failed else { return }
+            queue.async(execute: handler)
+        }
+    }
+
+    private func stopObserving() {
+        readinessObservation?.invalidate()
+        readinessObservation = nil
+        failureObservation?.invalidate()
+        failureObservation = nil
+    }
     func appendAudio(_ sample: CMSampleBuffer) -> Bool { audioInput.append(sample) }
     func appendVideo(_ pixelBuffer: CVPixelBuffer, at time: CMTime) -> Bool { videoInput.isReadyForMoreMediaData && videoAdaptor.append(pixelBuffer, withPresentationTime: time) }
     func endSession(at time: CMTime) { writer.endSession(atSourceTime: time) }
     func markInputsFinished() {
+        stopObserving()
         videoInput.markAsFinished()
         audioInput.markAsFinished()
     }
     func finish(_ completion: @escaping () -> Void) { writer.finishWriting(completionHandler: completion) }
-    func cancel() { writer.cancelWriting() }
+    func cancel() {
+        stopObserving()
+        writer.cancelWriting()
+    }
 }

@@ -1,5 +1,9 @@
 enum RecorderActionID {
     static let startStop = "recorder.action.start-stop"
+    static let recordingReadiness = "recorder.recording-readiness"
+    static let recordingPreflightStartAnyway = "recorder.action.preflight-start-anyway"
+    static let recordingPreflightCancel = "recorder.action.preflight-cancel"
+    static let recordingLiveWarning = "recorder.recording-live-warning"
     static let primaryActionCluster = "recorder.visual.primary-action-cluster"
     static let indeterminateProgress = "recorder.visual.indeterminate-progress"
     static let refreshCapture = "recorder.action.refresh-capture"
@@ -91,6 +95,10 @@ enum RecorderActionID {
 
     static let all = [
         startStop,
+        recordingReadiness,
+        recordingPreflightStartAnyway,
+        recordingPreflightCancel,
+        recordingLiveWarning,
         primaryActionCluster,
         indeterminateProgress,
         refreshCapture,

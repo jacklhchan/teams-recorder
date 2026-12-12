@@ -199,7 +199,11 @@ final class AIProviderSettingsRenderTests: XCTestCase {
             host.appearance(for: RecorderSurfaceAppearance.providerDark.accessibilityIdentifier + ".marker"),
             .darkAqua
         )
-        XCTAssertEqual(host.providerPickerAppearance, .darkAqua)
+        // SwiftUI can draw the picker without creating an NSPopUpButton.
+        // Its own marker inherits the picker's environment. Check an embedded
+        // AppKit editor as well so the test covers native control appearance.
+        XCTAssertEqual(host.appearance(for: RecorderActionID.providerKind + ".marker"), .darkAqua)
+        XCTAssertEqual(host.promptEditorAppearance, .darkAqua)
         XCTAssertEqual(host.appearance(for: "recorder.test.adjacent-settings"), .aqua)
     }
 
@@ -464,9 +468,9 @@ private final class ProviderColorSchemeIsolationHost {
         render()
     }
 
-    var providerPickerAppearance: NSAppearance.Name? {
+    var promptEditorAppearance: NSAppearance.Name? {
         allViews(hostingView)
-            .compactMap { $0 as? NSPopUpButton }
+            .compactMap { $0 as? NSTextView }
             .first?
             .effectiveAppearance
             .bestMatch(from: [.darkAqua, .aqua])

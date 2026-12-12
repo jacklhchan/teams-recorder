@@ -5,6 +5,7 @@ enum RecorderSettingsSection: String, CaseIterable, Identifiable, Hashable {
     case recording
     case transcription
     case aiProvider = "ai-provider"
+    case yourDot = "your-dot"
     case storageShortcuts = "storage-shortcuts"
 
     var id: String { rawValue }
@@ -15,6 +16,7 @@ enum RecorderSettingsSection: String, CaseIterable, Identifiable, Hashable {
         case .recording: "Recording"
         case .transcription: "Transcription"
         case .aiProvider: "AI Provider"
+        case .yourDot: "Your dot"
         case .storageShortcuts: "Storage & Shortcuts"
         }
     }
@@ -25,6 +27,7 @@ enum RecorderSettingsSection: String, CaseIterable, Identifiable, Hashable {
         case .recording: "record.circle"
         case .transcription: "text.bubble"
         case .aiProvider: "sparkles"
+        case .yourDot: "paperplane"
         case .storageShortcuts: "internaldrive"
         }
     }

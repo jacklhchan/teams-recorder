@@ -4,6 +4,172 @@ import XCTest
 
 @MainActor
 final class AppModelRecordingPublicationTests: XCTestCase {
+    func testCodexNotesOffByDefaultForCompletedLocalTranscript() async throws {
+        let f = try AppModelPublicationFixture()
+        defer { f.model.shutdown() }
+        f.model.setPrivacyModeEnabled(false)
+        f.model.setTeamsPostMeetingEnabled(true)
+        XCTAssertFalse(f.model.autoTeamsNotesEnabled)
+        let job = try await f.publishCompletedTranscript()
+        XCTAssertEqual(job.stage, .ready)
+        XCTAssertNil(job.notes)
+    }
+
+    func testNewLocalTranscriptGetsTechnicalNotesWithoutOverwritingOrSharing() async throws {
+        var copies: [String] = []
+        var calls = 0
+        let f = try AppModelPublicationFixture(dot: .init(copyText: { copies.append($0); return true }, openURL: { _ in true }))
+        let model = f.model
+        defer { model.shutdown() }
+        model.setPrivacyModeEnabled(false)
+        model.setTeamsPostMeetingEnabled(true)
+        model.notesGenerator = { source, language, template, _ in
+            XCTAssertEqual(source, "00:05 我：Switch.\n")
+            XCTAssertEqual(template, .technical)
+            calls += 1
+            return "## Decisions\nSynthetic approved decision"
+        }
+        model.teamsNotesTemplate = .technical
+        model.setAutoTeamsNotesEnabled(true)
+        let job = try await f.publishCompletedTranscript()
+        await f.waitForNotes(.saved)
+        XCTAssertEqual(calls, 1)
+        XCTAssertEqual(try model.postMeetingTranscript(job.id), "00:05 我：Switch.\n")
+        let draft = try model.postMeetingNotes(job.id)
+        XCTAssertTrue(draft.contains("Synthetic approved decision"))
+        XCTAssertTrue(copies.isEmpty)
+        let stale = await model.confirmPostMeeting(job.id, expectedTranscript: "old", usingNotes: true)
+        XCTAssertFalse(stale)
+        let accepted = await model.confirmPostMeeting(job.id, expectedTranscript: draft, usingNotes: true)
+        XCTAssertTrue(accepted)
+        XCTAssertTrue(copies.first?.hasSuffix(draft) == true)
+        XCTAssertTrue(model.postMeetingJobs.isEmpty)
+    }
+
+    func testEditedCanonicalWithOldManifestRequiresManualNotes() async throws {
+        let f = try AppModelPublicationFixture()
+        let model = f.model
+        defer { model.shutdown() }
+        model.setPrivacyModeEnabled(false)
+        model.setTeamsPostMeetingEnabled(true)
+        model.setAutoTeamsNotesEnabled(true)
+        var calls = 0
+        model.notesGenerator = { _, _, _, _ in calls += 1; return "Synthetic minutes" }
+        var health = RecordingHealthReport()
+        health.startedAt = Date()
+        let request = RecordingPublicationRequest(id: UUID(), sessionDirectoryName: "meeting-20261203-140005-teams",
+            destinationIdentity: f.destinationStore.identity, workspaceFence: .initial,
+            source: .teamsAutomatic, health: health, metadataWarning: nil)
+        let completion = try f.makeDestinationCompletion(for: request)
+        let original = try TranscriptionArtifactPublisher().publish(rawText: "original raw", finalText: "original",
+            manifest: .init(model: "fixture", language: "en", chunkCount: 1, responseFormats: ["text"]),
+            logEvents: [.completed], sessionFolder: completion.folderURL)
+        let edit = Data("Edited after publication".utf8)
+        try edit.write(to: original.transcriptURL, options: .atomic)
+        f.publication.complete(with: completion)
+        await f.settleInitialLibraryLoad()
+        XCTAssertEqual(model.postMeetingJobs.first?.stage, .ready)
+        XCTAssertNil(model.postMeetingJobs.first?.notes)
+        XCTAssertEqual(calls, 0)
+        model.runTeamsNotes(request.id, template: .technical, expectedDigest: TeamsNotesState.digest(edit))
+        await f.waitForNotes(.saved)
+        XCTAssertEqual(calls, 1)
+    }
+
+    func testAutoNotesDoesNotBackfillOldRecordingsOrSendUnderLocalOnly() async throws {
+        let f = try AppModelPublicationFixture()
+        let model = f.model
+        defer { model.shutdown() }
+        model.setTeamsPostMeetingEnabled(true)
+        let start = Date()
+        var calls = 0
+        model.notesGenerator = { _,_,_,_ in calls += 1; return "Synthetic minutes" }
+        try await Task.sleep(for: .milliseconds(2))
+        model.setAutoTeamsNotesEnabled(true)
+        let job = try await f.publishCompletedTranscript(start: start)
+        await f.settleInitialLibraryLoad()
+        XCTAssertNil(model.postMeetingJobs.first?.notes)
+        model.setPrivacyModeEnabled(true)
+        model.runTeamsNotes(job.id, template: .internalMeeting)
+        await f.settleInitialLibraryLoad()
+        XCTAssertEqual(calls, 0)
+        model.setPrivacyModeEnabled(false)
+        model.runTeamsNotes(job.id, template: .customer)
+        await f.waitForNotes(.saved)
+        XCTAssertEqual(calls, 1)
+        XCTAssertEqual(model.postMeetingJobs.first?.notes?.template, .customer)
+        XCTAssertEqual(model.postMeetingJobs.first?.stage, .ready)
+    }
+
+    func testNotesTimeoutRequiresRetryAndRejectsModifiedDraftOrChangedSource() async throws {
+        let f = try AppModelPublicationFixture()
+        let model = f.model
+        defer { model.shutdown() }
+        model.setPrivacyModeEnabled(false)
+        model.setTeamsPostMeetingEnabled(true)
+        model.setAutoTeamsNotesEnabled(true)
+        var attempts = 0
+        model.notesGenerator = { _,_,_,_ in
+            attempts += 1
+            if attempts == 1 { throw CodexCaptionReviewError.timedOut }
+            return "Synthetic minutes"
+        }
+        let job = try await f.publishCompletedTranscript()
+        await f.waitForNotes(.failed)
+        XCTAssertEqual(attempts, 1)
+        model.runTeamsNotes(job.id, template: .customer)
+        await f.waitForNotes(.saved)
+        XCTAssertEqual(attempts, 2)
+        let file = try XCTUnwrap(model.postMeetingJobs.first?.notes?.url(in: job.folderURL))
+        XCTAssertEqual(try model.postMeetingNotes(job.id), "Synthetic minutes")
+        try Data("External edits".utf8).write(to: file)
+        XCTAssertThrowsError(try model.postMeetingNotes(job.id))
+        try Data("Synthetic minutes".utf8).write(to: file)
+        try Data("Different source".utf8).write(to: job.folderURL.appendingPathComponent("transcript.txt"))
+        XCTAssertThrowsError(try model.postMeetingNotes(job.id))
+        XCTAssertEqual(try model.postMeetingTranscript(job.id), "Different source")
+    }
+
+    func testDisablingAutomaticNotesClearsWaitingConsentBeforePrivacyIsLifted() async throws {
+        let f = try AppModelPublicationFixture()
+        let model = f.model
+        defer { model.shutdown() }
+        model.setPrivacyModeEnabled(false)
+        model.setTeamsPostMeetingEnabled(true)
+        model.setAutoTeamsNotesEnabled(true)
+        model.setPrivacyModeEnabled(true)
+        model.notesGenerator = { _,_,_,_ in XCTFail("Unexpected external request"); return "" }
+        _ = try await f.publishCompletedTranscript()
+        XCTAssertEqual(model.postMeetingJobs.first?.notes?.phase, .queued)
+        model.setAutoTeamsNotesEnabled(false)
+        model.setPrivacyModeEnabled(false)
+        await f.settleInitialLibraryLoad()
+        XCTAssertEqual(model.postMeetingJobs.first?.notes?.phase, .failed)
+        XCTAssertEqual(model.postMeetingJobs.first?.stage, .ready)
+    }
+
+    func testPrivacyToggleCancelsActiveNotesAndIgnoresLateOutput() async throws {
+        let f = try AppModelPublicationFixture()
+        let model = f.model
+        defer { model.shutdown() }
+        model.setPrivacyModeEnabled(false)
+        model.setTeamsPostMeetingEnabled(true)
+        model.setAutoTeamsNotesEnabled(true)
+        var resume: CheckedContinuation<String, Never>?
+        model.notesGenerator = { _,_,_,_ in await withCheckedContinuation { resume = $0 } }
+        let job = try await f.publishCompletedTranscript()
+        await f.waitForNotes(.generating)
+        await f.settleInitialLibraryLoad()
+        XCTAssertNotNil(resume)
+        model.setPrivacyModeEnabled(true)
+        resume?.resume(returning: "Unexpected late draft")
+        await f.waitForNotes(.failed)
+        await f.settleInitialLibraryLoad()
+        XCTAssertThrowsError(try model.postMeetingNotes(job.id))
+        XCTAssertEqual(model.postMeetingJobs.first?.stage, .ready)
+        XCTAssertFalse(try FileManager.default.contentsOfDirectory(atPath: job.folderURL.path).contains { $0.hasSuffix(".md") })
+    }
+
     func testPostMeetingOnlyAdmitsNewTeamsAndHonoursPrivacyAndSkip() async throws {
         let fixture = try AppModelPublicationFixture()
         let model = fixture.model
@@ -46,6 +212,11 @@ final class AppModelRecordingPublicationTests: XCTestCase {
         model.setPrivacyModeEnabled(false)
         model.setTeamsPostMeetingEnabled(true)
         model.captions.selectedLanguage = .mandarin
+        model.setAutoTeamsNotesEnabled(true)
+        model.notesGenerator = { source, _, _, _ in
+            XCTAssertTrue(source.contains("fixture zh"))
+            return "Synthetic minutes"
+        }
         var health = RecordingHealthReport()
         health.startedAt = Date()
         let request = RecordingPublicationRequest(id: UUID(), sessionDirectoryName: "meeting-20261203-140005-teams",
@@ -59,6 +230,8 @@ final class AppModelRecordingPublicationTests: XCTestCase {
         XCTAssertEqual(model.postMeetingJobs.first?.stage, .ready, model.statusMessage)
         let transcript = try model.postMeetingTranscript(request.id)
         XCTAssertTrue(transcript.contains("fixture zh"))
+        await fixture.waitForNotes(.saved)
+        XCTAssertEqual(model.postMeetingJobs.first?.notes?.phase, .saved)
         XCTAssertTrue(copies.isEmpty)
         let stale = await model.confirmPostMeeting(request.id, expectedTranscript: "earlier draft")
         XCTAssertFalse(stale)
@@ -562,6 +735,27 @@ private final class AppModelPublicationFixture {
 
     func settleInitialLibraryLoad() async {
         for _ in 0 ..< 20 { await Task.yield() }
+    }
+
+    func publishCompletedTranscript(start: Date = Date()) async throws -> TeamsPostMeetingJob {
+        var health = RecordingHealthReport()
+        health.startedAt = start
+        let request = RecordingPublicationRequest(id: UUID(), sessionDirectoryName: "meeting-20261203-140005-teams",
+            destinationIdentity: destinationStore.identity, workspaceFence: .initial,
+            source: .teamsAutomatic, health: health, metadataWarning: nil)
+        let completion = try makeDestinationCompletion(for: request)
+        let store = RecordingPendingStore(root: destination)
+        let session = try store.openSession(for: completion.folderURL.lastPathComponent)
+        let text = "00:05 我：Switch.\n"
+        try store.saveLiveCaptionDraft(text, in: session, seedEditableTranscript: true)
+        try TeamsPostMeetingTranscriptSource.markCompletedLive(editableText: text, in: session)
+        publication.complete(with: completion)
+        await waitUntil { self.model.postMeetingJobs.first?.stage == .ready }
+        return try XCTUnwrap(model.postMeetingJobs.first)
+    }
+
+    func waitForNotes(_ phase: TeamsNotesPhase) async {
+        await waitUntil { self.model.postMeetingJobs.first?.notes?.phase == phase }
     }
 
     func makeDestinationCompletion(for request: RecordingPublicationRequest) throws -> RecordingPublicationCompleted {

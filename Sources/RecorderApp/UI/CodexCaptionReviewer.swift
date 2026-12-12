@@ -25,6 +25,11 @@ struct CodexCaptionReviewer: Sendable {
     var timeout: Duration = .seconds(45)
 
     static func makeReviewer(privacy: PrivacyModePolicy, language: MeetingLanguage) throws -> LiveTranscriptRevision.Reviewer {
+        let runner = try installed()
+        return { batch in try await runner.review(batch, privacy: privacy, language: language) }
+    }
+
+    static func installed() throws -> Self {
         let chatGPTCLI = "ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"
         let candidates = ["/Applications/" + chatGPTCLI,
                           FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications/" + chatGPTCLI).path,
@@ -33,13 +38,26 @@ struct CodexCaptionReviewer: Sendable {
         guard let path = candidates.first(where: FileManager.default.isExecutableFile(atPath:)) else {
             throw CodexCaptionReviewError.missingCLI
         }
-        let runner = Self(executable: URL(fileURLWithPath: path))
-        return { batch in try await runner.review(batch, privacy: privacy, language: language) }
+        return Self(executable: URL(fileURLWithPath: path))
     }
 
     func review(_ batch: CaptionRevisionBatch, privacy: PrivacyModePolicy, language: MeetingLanguage) async throws -> [CaptionRevisionBatch.Edit] {
         try await checkAdmission(privacy)
         let payload = try JSONEncoder().encode(batch)
+        let data = try await runStructured(payload, schema: Self.schema,
+                                           instructions: CaptionRevisionProvider.instructions(for: language),
+                                           privacy: privacy)
+        guard let reply = try? JSONDecoder().decode(Reply.self, from: data),
+              reply.edits.map(\.id) == batch.targets.map(\.id),
+              reply.edits.allSatisfy({ !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) else {
+            throw CodexCaptionReviewError.invalidResponse
+        }
+        return reply.edits
+    }
+
+    func runStructured(_ payload: Data, schema schemaText: String, instructions instructionText: String,
+                       privacy: PrivacyModePolicy) async throws -> Data {
+        try await checkAdmission(privacy)
         guard payload.count <= 96 * 1024 else { throw CodexCaptionReviewError.tooLarge }
         let directory = temporaryRoot.appendingPathComponent("Recorder-Codex-" + UUID().uuidString, isDirectory: true)
         let fm = FileManager.default
@@ -61,9 +79,9 @@ struct CodexCaptionReviewer: Sendable {
             try fm.removeItem(at: statusURL)
 
             let schema = directory.appendingPathComponent("schema.json")
-            try Self.schema.write(to: schema, atomically: true, encoding: .utf8)
+            try schemaText.write(to: schema, atomically: true, encoding: .utf8)
             let instructions = directory.appendingPathComponent("instructions.txt")
-            try CaptionRevisionProvider.instructions(for: language).write(to: instructions, atomically: true, encoding: .utf8)
+            try instructionText.write(to: instructions, atomically: true, encoding: .utf8)
             let result = directory.appendingPathComponent("response.json")
             let input = directory.appendingPathComponent("stdin")
             guard fm.createFile(atPath: input.path, contents: payload, attributes: [.posixPermissions: 0o600]) else {
@@ -78,13 +96,10 @@ struct CodexCaptionReviewer: Sendable {
                 throw CodexCaptionReviewError.unavailable
             }
             try await checkAdmission(privacy)
-            guard let data = try? Self.read(result, maximum: 128 * 1024),
-                  let reply = try? JSONDecoder().decode(Reply.self, from: data),
-                  reply.edits.map(\.id) == batch.targets.map(\.id),
-                  reply.edits.allSatisfy({ !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) else {
+            guard let data = try? Self.read(result, maximum: 128 * 1024) else {
                 throw CodexCaptionReviewError.invalidResponse
             }
-            return reply.edits
+            return data
         } catch let error as CodexCaptionReviewError {
             throw error
         } catch is CancellationError {

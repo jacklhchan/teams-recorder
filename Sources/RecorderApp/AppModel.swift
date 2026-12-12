@@ -140,8 +140,20 @@ final class AppModel: ObservableObject {
     @Published var housekeepingInstructions: String {
         didSet { defaults.set(housekeepingInstructions, forKey: "teamsHousekeepingInstructions") }
     }
+    @Published private(set) var autoTeamsNotesEnabled = false
+    @Published var teamsNotesTemplate = TeamsNotesTemplate.internalMeeting {
+        didSet { defaults.set(teamsNotesTemplate.rawValue, forKey: "teamsNotesTemplate") }
+    }
+    @Published private(set) var notesRunningID: UUID?
+    private var notesTask: Task<Void, Never>?
+    var notesGenerator: TeamsNotesGenerator = { source, language, template, privacy in
+        var runner = try CodexCaptionReviewer.installed()
+        runner.timeout = .seconds(120)
+        return try await runner.meetingNotes(source, language: language, template: template, privacy: privacy)
+    }
     private let postMeetingQueue: TeamsPostMeetingQueue
     private var postMeetingRunning: TeamsPostMeetingJob?
+    private var postMeetingCommittedRevision: TranscriptDocumentRevision?
     private var postMeetingTask: Task<Void, Never>?
     private var confirmingPostMeeting: Set<UUID> = []
 
@@ -520,6 +532,8 @@ final class AppModel: ObservableObject {
         silenceReminderMinutes = defaults.integer(forKey: "silenceReminderMinutes") == 10 ? 10 : 5
         silenceAutoStopEnabled = defaults.bool(forKey: "silenceAutoStopEnabled")
         teamsPostMeetingEnabled = defaults.bool(forKey: "teamsPostMeetingEnabled")
+        autoTeamsNotesEnabled = defaults.bool(forKey: "teamsPostMeetingEnabled") && defaults.bool(forKey: "teamsAutoNotesEnabled")
+        teamsNotesTemplate = defaults.string(forKey: "teamsNotesTemplate").flatMap(TeamsNotesTemplate.init(rawValue:)) ?? .internalMeeting
         housekeepingInstructions = defaults.string(forKey: "teamsHousekeepingInstructions")
             ?? "整理會議重點、已作決定、待辦事項、負責人、限期及未解決問題。未有提及的資料請留空。"
         postMeetingQueue = TeamsPostMeetingQueue(storeURL: appPaths.appSupportDirectory
@@ -719,6 +733,7 @@ final class AppModel: ObservableObject {
                 self.dotSharingFeature.synchronizePrivacyMode(enabled: enabled)
                 self.schedulePostMeetingWork()
                 guard enabled else { return }
+                if let id = self.notesRunningID { self.cancelTeamsNotes(id) }
                 self.transcriptionFeature.cancelForPrivacyMode()
                 self.meetingIntelligenceFeature.cancelThirdPartyProcessingForPrivacyMode()
                 self.aiProviderSettingsModel.cancelForPrivacyMode()
@@ -1092,6 +1107,7 @@ final class AppModel: ObservableObject {
         guard !isShutDown else { return }
         isShutDown = true
         postMeetingTask?.cancel()
+        if let id = notesRunningID { cancelTeamsNotes(id) }
         if !recorder.isRecording && !recorder.isStopping { captureLifecycleTask?.cancel() }
         testRecordingStopTask?.cancel()
         invalidateStorageMonitoring()
@@ -2400,6 +2416,7 @@ final class AppModel: ObservableObject {
             return
         }
         pauseRunningPostMeeting()
+        if let id = notesRunningID { cancelTeamsNotes(id) }
         outputFolder = folder
         recordingDestinationIdentity = recordingDestinationStore.currentIdentity
         recordingDestinationState = .ready
@@ -3492,6 +3509,8 @@ extension AppModel {
             defaults.set(Date(), forKey: "teamsPostMeetingEnabledSince")
         } else {
             pauseRunningPostMeeting()
+            setAutoTeamsNotesEnabled(false)
+            if let id = notesRunningID { cancelTeamsNotes(id) }
         }
         defaults.set(enabled, forKey: "teamsPostMeetingEnabled")
         teamsPostMeetingEnabled = enabled
@@ -3507,8 +3526,9 @@ extension AppModel {
     }
 
     private func changePostMeetingStage(_ stage: TeamsPostMeetingStage, _ job: TeamsPostMeetingJob,
-                                        message: String? = nil) throws {
-        try postMeetingQueue.setStage(stage, for: job.id, in: outputFolder, errorMessage: message)
+                                        message: String? = nil, committed: TranscriptDocumentRevision? = nil) throws {
+        try postMeetingQueue.setStage(stage, for: job.id, in: outputFolder, errorMessage: message,
+                                      queuedNotes: stage == .ready ? queuedNotes(for: job, committed: committed) : nil)
         refreshPostMeetingJobs()
     }
 
@@ -3533,12 +3553,13 @@ extension AppModel {
 
     private func advancePostMeetingWork() throws {
         guard teamsPostMeetingEnabled, recordingDestinationState == .ready else { return }
+        defer { startNextTeamsNotes() }
         if let running = postMeetingRunning {
             guard transcribingSessionID != running.folderURL else { return }
             postMeetingRunning = nil
             if postMeetingQueue.jobIsCurrent(running, in: outputFolder),
                TeamsPostMeetingTranscriptSource.resolve(in: running.folderURL) != .missing {
-                try changePostMeetingStage(.ready, running)
+                try changePostMeetingStage(.ready, running, committed: postMeetingCommittedRevision)
             } else if privacyModePolicy.isEnabled {
                 try changePostMeetingStage(.pending, running)
             } else {
@@ -3559,7 +3580,11 @@ extension AppModel {
             let session = RecordingSessionStore.session(for: job.folderURL, recordingURL: job.recordingURL)
             try changePostMeetingStage(.transcribing, job)
             postMeetingRunning = job
-            transcriptionFeature.startPostMeeting(session: session, job: job, workspace: outputFolder)
+            postMeetingCommittedRevision = nil
+            transcriptionFeature.startPostMeeting(session: session, job: job, workspace: outputFolder) { [weak self] revision in
+                guard self?.postMeetingRunning?.id == job.id else { return }
+                self?.postMeetingCommittedRevision = revision
+            }
             if transcribingSessionID == nil { schedulePostMeetingWork() }
             return
         }
@@ -3568,6 +3593,7 @@ extension AppModel {
     func skipPostMeeting(_ id: UUID) {
         guard !confirmingPostMeeting.contains(id), let job = postMeetingJobs.first(where: { $0.id == id }) else { return }
         if postMeetingRunning?.id == id { pauseRunningPostMeeting() }
+        if notesRunningID == id { cancelTeamsNotes(id) }
         do { try changePostMeetingStage(.skipped, job); schedulePostMeetingWork() }
         catch { statusMessage = error.localizedDescription }
     }
@@ -3587,17 +3613,140 @@ extension AppModel {
         return text
     }
 
-    func confirmPostMeeting(_ id: UUID, expectedTranscript: String) async -> Bool {
+    func setAutoTeamsNotesEnabled(_ enabled: Bool) {
+        guard autoTeamsNotesEnabled != enabled else { return }
+        if enabled {
+            guard teamsPostMeetingEnabled, !privacyModeEnabled else { return }
+            defaults.set(Date(), forKey: "teamsAutoNotesSince")
+        } else {
+            defaults.removeObject(forKey: "teamsAutoNotesSince")
+            if let active = notesRunningID { cancelTeamsNotes(active) }
+            for job in postMeetingJobs where job.notes?.phase == .queued {
+                cancelTeamsNotes(job.id)
+            }
+        }
+        autoTeamsNotesEnabled = enabled
+        defaults.set(enabled, forKey: "teamsAutoNotesEnabled")
+    }
+
+    private func allowsAutoNotes(_ job: TeamsPostMeetingJob) -> Bool {
+        guard teamsPostMeetingEnabled, autoTeamsNotesEnabled,
+              let since = defaults.object(forKey: "teamsAutoNotesSince") as? Date else { return false }
+        return job.meetingStart >= since && job.createdAt >= since
+    }
+
+    // A raw file and manifest make an edited transcript available for review, but
+    // only the current ASR attempt or matching live marker can authorize automation.
+    private func queuedNotes(for job: TeamsPostMeetingJob, committed: TranscriptDocumentRevision?) -> TeamsNotesState? {
+        guard allowsAutoNotes(job), postMeetingQueue.jobIsCurrent(job, in: outputFolder),
+              let snapshot = try? SecureTranscriptDocumentReader().readCanonical(in: job.folderURL, allowLegacy: false),
+              snapshot.revision == committed ||
+                TeamsPostMeetingTranscriptSource.matchesCompletedLive(snapshot.revision, in: job.folderURL),
+              postMeetingQueue.jobIsCurrent(job, in: outputFolder) else { return nil }
+        return .init(phase: .queued, template: teamsNotesTemplate, sourceDigest: TeamsNotesState.digest(snapshot.data),
+                     verifiedSourceSHA256: snapshot.revision.sha256)
+    }
+
+    private func startNextTeamsNotes() {
+        guard !isShutDown, notesRunningID == nil, !privacyModeEnabled, recordingDestinationState == .ready else { return }
+        guard let job = postMeetingJobs.first(where: {
+            $0.stage == .ready && $0.notes?.phase == .queued && !confirmingPostMeeting.contains($0.id) && allowsAutoNotes($0)
+        }), let notes = job.notes else { return }
+        // Older queues captured unverified digests. Require manual review for those.
+        guard notes.verifiedSourceSHA256 == "sha256:" + notes.sourceDigest else {
+            cancelTeamsNotes(job.id)
+            return
+        }
+        runTeamsNotes(job.id, template: notes.template, expectedDigest: notes.sourceDigest)
+    }
+
+    private func updateNotes(_ notes: TeamsNotesState, for job: TeamsPostMeetingJob) throws {
+        try postMeetingQueue.setNotes(notes, for: job, in: outputFolder)
+        refreshPostMeetingJobs()
+    }
+
+    func postMeetingNotes(_ id: UUID) throws -> String {
+        guard let job = postMeetingJobs.first(where: { $0.id == id && $0.stage == .ready }),
+              let notes = job.notes else { throw DotSharingError.unavailable }
+        let draft = try notes.read(in: job.folderURL, source: postMeetingTranscript(id))
+        guard postMeetingQueue.jobIsCurrent(job, in: outputFolder) else { throw DotSharingError.unavailable }
+        return draft
+    }
+
+    func cancelTeamsNotes(_ id: UUID) {
+        guard let job = postMeetingJobs.first(where: { $0.id == id }), var notes = job.notes,
+              notes.phase == .generating || notes.phase == .queued else { return }
+        if notesRunningID == id {
+            notesTask?.cancel()
+            notesTask = nil
+            notesRunningID = nil
+        }
+        notes.phase = .failed
+        notes.message = "Cancelled. The original transcript is unchanged."
+        do { try updateNotes(notes, for: job) }
+        catch { statusMessage = error.localizedDescription }
+        schedulePostMeetingWork()
+    }
+
+    func runTeamsNotes(_ id: UUID, template: TeamsNotesTemplate, expectedDigest: String? = nil) {
+        guard !isShutDown, !privacyModeEnabled, !privacyModePolicy.isEnabled, notesRunningID == nil,
+              recordingDestinationState == .ready, !confirmingPostMeeting.contains(id),
+              let job = postMeetingJobs.first(where: { $0.id == id && $0.stage == .ready }) else { return }
+        var state = TeamsNotesState(phase: .generating, template: template, sourceDigest: expectedDigest ?? "")
+        let source: String
+        do {
+            source = try postMeetingTranscript(id)
+            let digest = TeamsNotesState.digest(Data(source.utf8))
+            guard expectedDigest == nil || expectedDigest == digest else { throw DotSharingError.unavailable }
+            state = .init(phase: .generating, template: template, sourceDigest: digest)
+            try updateNotes(state, for: job)
+        } catch {
+            state.phase = .failed
+            state.message = "The transcript changed or is unavailable. Review it before retrying."
+            do { try updateNotes(state, for: job); schedulePostMeetingWork() }
+            catch { statusMessage = error.localizedDescription }
+            return
+        }
+        notesRunningID = id
+        notesTask = Task { @MainActor [weak self, notesGenerator, privacyModePolicy] in
+            guard !Task.isCancelled, let self, self.notesRunningID == id else { return }
+            defer {
+                if !Task.isCancelled {
+                    self.notesTask = nil
+                    self.notesRunningID = nil
+                    self.schedulePostMeetingWork()
+                }
+            }
+            do {
+                let body = try await notesGenerator(source, job.language, template, privacyModePolicy)
+                try Task.checkCancellation()
+                guard !self.isShutDown, !privacyModePolicy.isEnabled, self.notesRunningID == id,
+                      try self.postMeetingTranscript(id).utf8.elementsEqual(source.utf8) else {
+                    throw DotSharingError.unavailable
+                }
+                try state.save(body, for: job)
+            } catch {
+                guard !Task.isCancelled else { return }
+                state.phase = .failed
+                state.message = (error as? CodexCaptionReviewError)?.errorDescription
+                    ?? "Unable to save notes. Verify the recording and transcript before retrying."
+            }
+            do { try self.updateNotes(state, for: job) }
+            catch { self.statusMessage = error.localizedDescription }
+        }
+    }
+
+    func confirmPostMeeting(_ id: UUID, expectedTranscript: String, usingNotes: Bool = false) async -> Bool {
         guard !privacyModePolicy.isEnabled else {
             statusMessage = PrivacyModePolicy.localOnlyMessage
             return false
         }
         guard let job = postMeetingJobs.first(where: { $0.id == id && $0.stage == .ready }),
               confirmingPostMeeting.insert(id).inserted else { return false }
-        defer { confirmingPostMeeting.remove(id) }
+        defer { confirmingPostMeeting.remove(id); schedulePostMeetingWork() }
         let workspace = outputFolder
         do {
-            let text = try postMeetingTranscript(id)
+            let text = try usingNotes ? postMeetingNotes(id) : postMeetingTranscript(id)
             guard text.utf8.elementsEqual(expectedTranscript.utf8) else {
                 statusMessage = "The transcript changed. Reopen the preview before sharing."
                 return false
@@ -3605,6 +3754,7 @@ extension AppModel {
             let session = RecordingSessionStore.session(for: job.folderURL, recordingURL: job.recordingURL)
             let request = try DotShareRequest.make(title: session.displayName, meetingStart: job.meetingStart,
                 timeZoneID: job.timezoneID, instructions: housekeepingInstructions, transcript: text)
+            if notesRunningID == id { cancelTeamsNotes(id) }
             let result = await dotSharingFeature.handoffConfirmed(request)
             statusMessage = result.message
             guard result.accepted else { return false }

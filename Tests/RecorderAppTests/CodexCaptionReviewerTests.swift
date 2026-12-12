@@ -35,6 +35,38 @@ final class CodexCaptionReviewerTests: XCTestCase {
     done
     """#
 
+    func testCodexNotesProofreadThenStructureActionsWithoutChangingAttribution() async throws {
+        let (runner, root) = try fixture(respond + "\n" + #"""
+        if /usr/bin/grep -q '"targets"' schema.json; then exit 2; fi
+        if /usr/bin/grep -q '"edits"' schema.json; then
+            /usr/bin/grep -q 'Swich' || exit 3
+            echo '{"edits":[{"id":0,"text":"Switch."},{"id":1,"text":"Review uplink."}]}' > "$out"
+        else
+            /usr/bin/grep -q 'Switch.' || exit 4
+            /usr/bin/grep -q 'Technical' instructions.txt || exit 5
+            echo '{"highlights":["Uplink"],"decisions":[],"actions":[{"task":"Review uplink","owner":"Test A","deadline":""}],"questions":[]}' > "$out"
+        fi
+        """#)
+        let draft = try await runner.meetingNotes(
+            "00:05 我：Swich.\n00:08 對方 2：Review uplink.\n", language: .english,
+            template: .technical, privacy: policy())
+        XCTAssertTrue(draft.contains("00:05 我：Switch.\n00:08 對方 2：Review uplink."))
+        XCTAssertTrue(draft.contains("Review uplink | Test A | —"))
+        XCTAssertTrue(draft.contains("Technical"))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path), ["codex"])
+    }
+
+    func testNotesRejectsProofreaderInventingSpeakerOrNewRow() async throws {
+        let (runner, _) = try fixture(respond + "\n" + #"""
+        echo '{"edits":[{"id":0,"text":"Speaker 4: New person"}]}' > "$out"
+        """#)
+        do {
+            _ = try await runner.meetingNotes("00:05 我：Swich.", language: .english,
+                                              template: .internalMeeting, privacy: policy())
+            XCTFail()
+        } catch { XCTAssertEqual(error as? CodexCaptionReviewError, .invalidResponse) }
+    }
+
     func testReviewSendsBatchOnStdinInPrivateDirectoryAndReturnsEdits() async throws {
         let (runner, root) = try fixture(#"""
         [ "$(/usr/bin/stat -f %Lp .)" = 700 ] || exit 1

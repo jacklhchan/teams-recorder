@@ -34,10 +34,13 @@ enum TeamsPostMeetingTranscriptSource: Equatable {
            let rawText = String(data: raw, encoding: .utf8),
            !rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return .canonical }
 
-        if let data = try? OwnerOnlyArtifactWriter.readRegularFile(at: folder.appendingPathComponent(markerName),
-                                                                   maximumBytes: 2048),
-           let marker = try? decoder.decode(LiveCompletion.self, from: data),
-           marker.version == 1, marker.sha256 == document.revision.sha256 { return .completedLive }
-        return .missing
+        return matchesCompletedLive(document.revision, in: folder) ? .completedLive : .missing
+    }
+
+    static func matchesCompletedLive(_ revision: TranscriptDocumentRevision, in folder: URL) -> Bool {
+        guard let data = try? OwnerOnlyArtifactWriter.readRegularFile(at: folder.appendingPathComponent(markerName),
+                                                                      maximumBytes: 2048),
+              let marker = try? JSONDecoder().decode(LiveCompletion.self, from: data) else { return false }
+        return marker.version == 1 && marker.sha256 == revision.sha256
     }
 }

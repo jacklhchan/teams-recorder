@@ -50,8 +50,19 @@ final class PostMeetingReviewRenderTests: XCTestCase {
         try await press("recorder.teams.post-meeting.enabled.marker", in: view, window: window)
         XCTAssertTrue(model.teamsPostMeetingEnabled)
         XCTAssertTrue(defaults.bool(forKey: "teamsPostMeetingEnabled"))
+        XCTAssertFalse(model.autoTeamsNotesEnabled)
+        let toggleID = "recorder.teams.post-meeting.codex.enabled.marker"
+        XCTAssertNotNil(descendantView(toggleID, in: view))
+        if descendantView(toggleID, in: view) != nil {
+            try await press(toggleID, in: view, window: window)
+            XCTAssertTrue(defaults.bool(forKey: "teamsAutoNotesEnabled"))
+            model.teamsNotesTemplate = .customer
+            XCTAssertEqual(defaults.string(forKey: "teamsNotesTemplate"), "Customer")
+        }
         try await press("recorder.teams.post-meeting.enabled.marker", in: view, window: window)
         XCTAssertFalse(model.teamsPostMeetingEnabled)
+        XCTAssertFalse(model.autoTeamsNotesEnabled)
+        XCTAssertNil(defaults.object(forKey: "teamsAutoNotesSince"))
     }
 
     private func host<Content: View>(_ content: Content) -> (NSView, NSWindow) {

@@ -53,6 +53,7 @@ struct TeamsPostMeetingJob: Identifiable, Codable, Equatable, Sendable {
     let timezoneID: String
     var stage: TeamsPostMeetingStage
     var errorMessage: String?
+    var notes: TeamsNotesState? = nil
     let workspaceURL: URL
     let workspaceIdentity: PostMeetingFileIdentity
     let folderIdentity: PostMeetingFileIdentity
@@ -138,15 +139,27 @@ final class TeamsPostMeetingQueue {
             && PostMeetingFileIdentity(job.recordingURL, kind: S_IFREG) == job.recordingIdentity
     }
 
-    func setStage(_ stage: TeamsPostMeetingStage, for id: UUID, in workspace: URL, errorMessage: String? = nil) throws {
+    func setStage(_ stage: TeamsPostMeetingStage, for id: UUID, in workspace: URL, errorMessage: String? = nil,
+                  queuedNotes: TeamsNotesState? = nil) throws {
         let root = workspace.resolvingSymlinksInPath().standardizedFileURL
         var records = try readJobs()
         guard let index = records.firstIndex(where: { $0.id == id && $0.workspaceURL.path == root.path }) else {
             throw PostMeetingQueueError.missingJob
         }
         guard records[index].stage.allows(stage) else { throw PostMeetingQueueError.invalidTransition }
+        if stage == .ready, records[index].stage != .ready { records[index].notes = queuedNotes }
         records[index].stage = stage
         records[index].errorMessage = stage == .needsAttention ? errorMessage : nil
+        try save(records)
+    }
+
+    func setNotes(_ notes: TeamsNotesState, for job: TeamsPostMeetingJob, in workspace: URL) throws {
+        var records = try readJobs()
+        guard let index = records.firstIndex(where: { $0.id == job.id && $0.workspaceURL == job.workspaceURL }),
+              records[index].stage == .ready, records[index].folderIdentity == job.folderIdentity,
+              job.workspaceURL.path == workspace.resolvingSymlinksInPath().standardizedFileURL.path
+        else { throw PostMeetingQueueError.invalidTransition }
+        records[index].notes = notes
         try save(records)
     }
 
@@ -161,7 +174,12 @@ final class TeamsPostMeetingQueue {
         var jobs = try JSONDecoder().decode([TeamsPostMeetingJob].self, from: data)
         if !didRecoverInterruptedJobs {
             let interrupted = jobs.indices.filter { jobs[$0].stage == .transcribing }
-            if !interrupted.isEmpty {
+            let unfinished = jobs.indices.filter { jobs[$0].stage == .ready && jobs[$0].notes?.phase == .generating }
+            if !interrupted.isEmpty || !unfinished.isEmpty {
+                for index in unfinished {
+                    jobs[index].notes?.phase = .failed
+                    jobs[index].notes?.message = "Notes were interrupted. Retry when ready."
+                }
                 for index in interrupted { jobs[index].stage = .pending }
                 try save(jobs)
             }

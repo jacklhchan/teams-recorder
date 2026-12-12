@@ -230,6 +230,24 @@ in Recorder, with optional macOS notifications. Review the transcript, edit and 
 if needed, or skip the meeting. **Copy and Open Your dot** prepares the full message. Paste
 it into Your dot and press Send. The plugin route requires separate end-to-end verification.
 
+### Codex meeting notes
+
+Choose **Codex…** beside a ready Teams transcript, select **Technical**, **Customer**
+or **Internal**, then choose **Generate with Codex**. To run this automatically for
+future Teams meetings, enable **Automatically prepare meeting notes with Codex**
+under **Settings → Recording → Teams**. This separate opt-in defaults to off.
+
+Recorder uses your signed-in ChatGPT account and Codex CLI (GPT-6.2 Sol, Low) to
+proofread transcript text and prepare minutes, decisions, actions with owners and
+deadlines, and open questions. It sends text in batches, with a 512 KiB limit per
+meeting. No audio goes to Codex. Local Only blocks generation. After interruption
+or failure, retry from the inbox. Each completed draft is a separate Markdown file
+beside the recording. The original transcript stays intact.
+
+Review the draft against the source. Choose **Review for Your dot…** to preview
+the minutes and corrected transcript together, or **Review…** in the inbox to use
+the original. Either choice still requires explicit confirmation for that meeting.
+
 ## Live captions and local speech runtimes
 
 In the recording view, choose the **Spoken language** before starting Live Transcript.

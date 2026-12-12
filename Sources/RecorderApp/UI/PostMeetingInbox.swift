@@ -17,6 +17,7 @@ struct PostMeetingInbox: View {
     @Environment(\.postMeetingNotifications) private var notifications
     @State private var selectedID: UUID?
     @State private var review: PostMeetingPreview?
+    @State private var notesPreview: PostMeetingPreview?
     @State private var feedback: String?
 
     private var jobs: [TeamsPostMeetingJob] {
@@ -45,6 +46,9 @@ struct PostMeetingInbox: View {
                         }.fixedSize()
                     }
                     if job.stage == .ready {
+                        Button(notesLabel(job.notes?.phase)) { openReview(job.id, notes: true) }
+                            .accessibilityIdentifier("recorder.teams.post-meeting.notes")
+                            .help("Proofread and prepare meeting minutes with Codex")
                         Button("Review…") { openReview(job.id) }
                             .accessibilityIdentifier("recorder.teams.post-meeting.review")
                     } else if job.stage == .needsAttention {
@@ -64,6 +68,12 @@ struct PostMeetingInbox: View {
                 }.padding(.horizontal, 12).padding(.vertical, 5)
             }
             if selected != nil || feedback != nil { Divider() }
+        }
+        .sheet(item: $notesPreview) { item in
+            TeamsNotesSheet(model: model, preview: item, close: { notesPreview = nil }, shared: {
+                feedback = $0
+                notesPreview = nil
+            })
         }
         .sheet(item: $review) { item in
             PostMeetingReviewSheet(
@@ -92,10 +102,12 @@ struct PostMeetingInbox: View {
             }
         }
         .onChange(of: jobs.filter { $0.stage == .ready }.map(\.id)) {
+            if let id = notesPreview?.id, !jobs.contains(where: { $0.id == id && $0.stage == .ready }) { notesPreview = nil }
             if let id = review?.id, !jobs.contains(where: { $0.id == id && $0.stage == .ready }) { review = nil }
         }
         .onChange(of: model.outputFolder) {
             review = nil
+            notesPreview = nil
             selectedID = nil
             feedback = nil
             if let id = notifications?.requestedReviewID { notifications?.consumeReview(id) }
@@ -111,14 +123,25 @@ struct PostMeetingInbox: View {
         model.openTranscript(for: session)
     }
 
-    private func openReview(_ id: UUID) {
+    private func notesLabel(_ phase: TeamsNotesPhase?) -> String {
+        switch phase {
+        case .queued: "Queued…"
+        case .generating: "Drafting…"
+        case .saved: "Notes…"
+        case .failed: "Retry notes…"
+        case .none: "Codex…"
+        }
+    }
+
+    private func openReview(_ id: UUID, notes: Bool = false) {
         guard let job = jobs.first(where: { $0.id == id && $0.stage == .ready }) else { return }
         do {
             let text = try model.postMeetingTranscript(id)
             feedback = nil
             selectedID = id
-            review = PostMeetingPreview(id: id, title: title(job), transcript: text,
-                                        meetingStart: job.meetingStart, timeZoneID: job.timezoneID)
+            let item = PostMeetingPreview(id: id, title: title(job), transcript: text,
+                                          meetingStart: job.meetingStart, timeZoneID: job.timezoneID)
+            if notes { notesPreview = item } else { review = item }
         } catch {
             feedback = error.localizedDescription
         }
@@ -165,6 +188,19 @@ struct PostMeetingSettingsControls: View {
                 .font(.caption).foregroundStyle(.secondary)
             if model.teamsPostMeetingEnabled {
                 PostMeetingLanguageNote(captions: model.captions)
+                Toggle("Automatically prepare meeting notes with Codex", isOn: Binding(
+                    get: { model.autoTeamsNotesEnabled }, set: { model.setAutoTeamsNotesEnabled($0) }
+                ))
+                .disabled(model.privacyModeEnabled && !model.autoTeamsNotesEnabled)
+                .accessibilityIdentifier("recorder.teams.post-meeting.codex.enabled")
+                .background(RecorderDestinationAccessibilityMarker(identifier: "recorder.teams.post-meeting.codex.enabled.marker"))
+                Text("For new Teams meetings, send the finished transcript to Codex using your ChatGPT login. Save a proofread copy, minutes, owners and deadlines beside the recording. Privacy Mode pauses processing. Your dot still requires confirmation.")
+                    .font(.caption).foregroundStyle(.secondary)
+                Picker("Notes template", selection: $model.teamsNotesTemplate) {
+                    ForEach(TeamsNotesTemplate.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                }
+                .pickerStyle(.segmented)
+                .accessibilityIdentifier("recorder.teams.post-meeting.codex.template")
                 Text("Instructions for Your dot").font(.subheadline)
                 TextField("What should Your dot do with the transcript?", text: Binding(
                     get: { model.housekeepingInstructions }, set: { model.housekeepingInstructions = $0 }

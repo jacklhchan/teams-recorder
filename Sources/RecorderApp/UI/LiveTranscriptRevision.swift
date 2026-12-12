@@ -41,7 +41,7 @@ final class LiveTranscriptRevision: ObservableObject {
     private static let precedingLimit = 6
     private static let followingLimit = 3
 
-    private static let prefixPattern = try! NSRegularExpression(
+    nonisolated static let prefixPattern = try! NSRegularExpression(
         pattern: #"^\s*(?:(?:\[[^\]\n]*\d:\d[^\]\n]*\]|\d{1,2}:\d{2}(?::\d{2})?(?:[.,]\d+)?)\s*)?(?:(?:我|對方(?:\s+[0-9]+)?|本機|遠端|Speaker\s*\d+)\s*[：:]\s*)?"#,
         options: .caseInsensitive
     )

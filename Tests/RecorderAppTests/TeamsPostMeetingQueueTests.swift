@@ -5,6 +5,24 @@ import XCTest
 
 @MainActor
 final class TeamsPostMeetingQueueTests: XCTestCase {
+    func testInterruptedCodexWorkRequiresManualRetryAndKeepsOriginalReady() throws {
+        let f = try PostMeetingFixture()
+        let completion = f.completion()
+        try f.queue.enqueue(completion: completion, workspace: f.workspace, enabled: true, language: .english)
+        let job = try XCTUnwrap(f.queue.next(in: f.workspace))
+        var notes = TeamsNotesState(phase: .queued, template: .customer, sourceDigest: "fixture")
+        try f.queue.setStage(.ready, for: job.id, in: f.workspace, queuedNotes: notes)
+        let reopened = TeamsPostMeetingQueue(storeURL: f.store)
+        XCTAssertEqual(reopened.jobs(in: f.workspace).first?.notes, notes)
+        notes.phase = .generating
+        try reopened.setNotes(notes, for: job, in: f.workspace)
+        let relaunched = TeamsPostMeetingQueue(storeURL: f.store)
+        XCTAssertEqual(relaunched.jobs(in: f.workspace).first?.notes?.phase, .failed)
+        XCTAssertEqual(relaunched.jobs(in: f.workspace).first?.stage, .ready)
+        try relaunched.setStage(.skipped, for: job.id, in: f.workspace)
+        XCTAssertThrowsError(try relaunched.setNotes(notes, for: job, in: f.workspace))
+    }
+
     func testAdmissionUsesTeamsOptInStartTimeAndStablePublicationID() throws {
         let f = try PostMeetingFixture()
         let start = Date(timeIntervalSince1970: 100)

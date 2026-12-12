@@ -86,6 +86,7 @@ final class TranscriptionJobCoordinator: ObservableObject {
     func start(
         session: RecordingSession,
         options: TranscriptionRequestOptions = .init(),
+        onCommittedRevision: ((TranscriptDocumentRevision) -> Void)? = nil,
         stageInput: (@Sendable () async throws -> TeamsPostMeetingStagedAudio)? = nil
     ) {
         guard !isRunning else {
@@ -235,6 +236,7 @@ final class TranscriptionJobCoordinator: ObservableObject {
                         workspaceFence: attemptWorkspaceFence
                     )
                 }
+                onCommittedRevision?(event.revision)
                 self.onSuccessfulPublication?(event)
                 self.finishSuccess(
                     session: session,

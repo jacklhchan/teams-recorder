@@ -48,6 +48,9 @@ final class ProtectionFiles: @unchecked Sendable {
     private let lock = NSLock()
     private var writers: [Track: MixedAudioWriting] = [:]
     private var failed: Set<Track> = []
+    private var firstSplitFrame: Int64?
+    private var spareEndFrame: Int64?
+    private var takeoverTime: TimeInterval?
     private var pendingFrames = 0
     private var closed = false
     private var lastSpare: TimeInterval?
@@ -74,7 +77,13 @@ final class ProtectionFiles: @unchecked Sendable {
                         guard lstat(url.path, &info) != 0, errno == ENOENT else { throw CocoaError(.fileWriteFileExists) }
                         writers[track] = try AACMixedAudioWriter.safetyWriter(url: url)
                     }
-                    try writers[track]?.write(block)
+                    guard let writer = writers[track] else { throw CocoaError(.fileWriteUnknown) }
+                    if track == .split {
+                        if firstSplitFrame == nil { firstSplitFrame = block.startFrame }
+                        try writer.write(block)
+                    } else {
+                        try appendSpare(block, to: writer)
+                    }
                 } catch {
                     lock.withLock { _ = failed.insert(track) }
                 }
@@ -82,9 +91,33 @@ final class ProtectionFiles: @unchecked Sendable {
         }
     }
 
+    // The spare starts after pre-roll and may restart. Preserve its host
+    // timestamp offset; never collapse a dropout or append a packet twice.
+    private func appendSpare(_ block: MixedAudioBlock, to writer: MixedAudioWriting) throws {
+        var cursor = spareEndFrame ?? firstSplitFrame ?? block.startFrame
+        let end = block.startFrame + Int64(block.left.count)
+        guard end > cursor else { return }
+        guard block.startFrame <= cursor + 48_000 * 60 else { throw CocoaError(.fileWriteUnknown) }
+        while cursor < block.startFrame {
+            let length = min(48_000, Int(block.startFrame - cursor))
+            try writer.write(.silence(startFrame: cursor, frameCount: length))
+            cursor += Int64(length)
+        }
+        let skip = Int(cursor - block.startFrame)
+        if skip == 0 { try writer.write(block) }
+        else {
+            try writer.write(.init(startFrame: cursor, left: Array(block.left.dropFirst(skip)),
+                                   right: Array(block.right.dropFirst(skip))))
+        }
+        spareEndFrame = end
+    }
+
+    var backupSince: TimeInterval? { lock.withLock { takeoverTime } }
+
     func observe(spare: Bool, usingSpare: Bool, at now: TimeInterval) {
         lock.withLock {
             if spare { lastSpare = now } else { lastPrimary = now }
+            if usingSpare != spareActive { takeoverTime = usingSpare ? now : nil }
             spareActive = usingSpare
         }
     }
@@ -121,6 +154,16 @@ final class ProtectionFiles: @unchecked Sendable {
     }
 }
 
+struct RecordingAlertCooldown {
+    private var until = [String: TimeInterval]()
+
+    mutating func messages(_ issues: [String], previous: Set<String>, at now: TimeInterval) -> [String] {
+        let messages = issues.filter { !previous.contains($0) && now >= (until[$0] ?? 0) }
+        for message in messages { until[message] = now + 60 }
+        return messages
+    }
+}
+
 enum RecordingAlerts {
     static let category = "recorder.audio-health"
     static let key = "recordingHealthAlerts"
@@ -151,7 +194,7 @@ final class RecordingProtection {
     private var app: CaptureApplication?
     private var attempts = 0
     private var attemptedAt: TimeInterval?
-    private var nextAlert: TimeInterval = 0
+    private var cooldown = RecordingAlertCooldown()
     private var disconnected = false
 
     init(session: RecordingPendingSession, now: TimeInterval, receive: @escaping (AudioFrameBlock) -> Void) {
@@ -222,10 +265,8 @@ final class RecordingProtection {
         let updated = Set(issues)
         for issue in issues where !currentIssues.contains(issue) { record(issue, at: now, warning: true) }
         if !currentIssues.isEmpty, updated.isEmpty { record("Audio checks recovered", at: now) }
-        if let newIssue = issues.first(where: { !currentIssues.contains($0) }), now >= nextAlert {
-            RecordingAlerts.notify(newIssue)
-            nextAlert = now + 60
-        }
+        let alerts = cooldown.messages(issues, previous: currentIssues, at: now)
+        if !alerts.isEmpty { RecordingAlerts.notify(alerts.joined(separator: " ")) }
         currentIssues = updated
         return secondary.map { .init(code: .recordingProtection, message: $0) }
     }

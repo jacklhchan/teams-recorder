@@ -1102,14 +1102,15 @@ final class RecordingEngine: ObservableObject {
             return .init(code: .systemAudioDisconnected, message: "Teams disconnected. Reconnect to record meeting audio.")
         }
         let gap = now - teamsSignalReferenceTime
-        guard gap >= 10 else { return nil }
-        if !reportedTeamsGap {
+        let backupDuration = protection?.files.backupSince.map { now - $0 } ?? 0
+        guard gap >= 10 || backupDuration >= 15 else { return nil }
+        if gap >= 10, !reportedTeamsGap {
             captureLog.notice("Teams mix has no nonzero samples for ten seconds.")
             reportedTeamsGap = true
         }
         // One actual filter submission per gap, with a two-minute cooldown.
         // A transient failure to verify Teams must not consume that attempt.
-        if gap >= 15, heardTeamsAudio, teamsRefresh == nil, !screenCaptureRequested,
+        if max(gap, backupDuration) >= 15, heardTeamsAudio, teamsRefresh == nil, !screenCaptureRequested,
            microphoneSwitchTransition == nil, now >= nextTeamsRefreshCheck {
             // Reserve the cooldown before awaiting. Audio can resume while
             // ScreenCaptureKit is still completing the filter update.
@@ -1128,6 +1129,7 @@ final class RecordingEngine: ObservableObject {
                 }
             }
         }
+        guard gap >= 10 else { return nil }
         return .init(code: .systemAudioSilent, message: "No Teams audio for 10s. Check the meeting sound.")
     }
 
@@ -1163,8 +1165,10 @@ final class RecordingEngine: ObservableObject {
             }
             teamsSignalReferenceTime = silenceClock()
             heardTeamsAudio = true
-            teamsRefresh?.cancel()
-            teamsRefresh = nil
+            if protection?.files.backupSince == nil {
+                teamsRefresh?.cancel()
+                teamsRefresh = nil
+            }
         }
         updateHealth(with: snapshot, source: source, microphoneMuted: update.muted)
         currentHealth.lateFrames += update.lateFrames
@@ -1208,6 +1212,9 @@ final class RecordingEngine: ObservableObject {
              .missingCaptureEntitlements:
             if isRecording, ticket.recordingEpoch == recordingEpoch {
                 currentHealth.streamFailures += 1
+                if event != .streamStoppedByUser, protection != nil {
+                    RecordingAlerts.notify("Recording stopped unexpectedly. Check the saved audio before restarting.")
+                }
                 if let onUnexpectedStopRequested {
                     onUnexpectedStopRequested(event)
                 } else {

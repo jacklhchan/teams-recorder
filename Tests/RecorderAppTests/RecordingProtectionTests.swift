@@ -1,7 +1,24 @@
+import AVFoundation
 import XCTest
 @testable import RecorderApp
 
 final class RecordingProtectionTests: XCTestCase {
+    func testBackupKeepsOpeningOffsetAndGapsWithoutDuplicatingOverlappingPackets() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let session = try RecordingPendingStore(root: root).createSession(named: "test-stream")
+        let files = ProtectionFiles(session: session)
+        files.submit(.silence(startFrame: 0, frameCount: 960), to: .split)
+        for start: Int64 in [960, 960, 3840] {
+            let signal = [Float](repeating: 0.4, count: 960)
+            files.submit(.init(startFrame: start, left: signal, right: signal), to: .spare)
+        }
+        _ = await files.finish(entries: [])
+        let file = try AVAudioFile(forReading: session.displayURL.appendingPathComponent("teams-safety.caf"))
+        XCTAssertEqual(file.length, 4800)
+    }
+
     func testSpareOnlyTakesOverWhenPrimaryStopsAndReturnsOnSignal() {
         var route = TeamsAudioRoute()
         XCTAssertTrue(route.accept(spare: false, signal: true, at: 0))
@@ -17,6 +34,13 @@ final class RecordingProtectionTests: XCTestCase {
         XCTAssertFalse(route.accept(spare: true, signal: true, at: 2.19))
         XCTAssertTrue(route.accept(spare: true, signal: true, at: 6))
         XCTAssertTrue(route.accept(spare: false, signal: false, at: 7))
+    }
+
+    func testBackupNoticeDoesNotSuppressSubsequentAudioOrStorageLoss() {
+        var cooldown = RecordingAlertCooldown()
+        XCTAssertEqual(cooldown.messages(["backup"], previous: [], at: 8), ["backup"])
+        XCTAssertEqual(cooldown.messages(["audio","backup","disk"], previous: ["backup"], at: 15), ["audio","disk"])
+        XCTAssertEqual(cooldown.messages(["backup"], previous: [], at: 22), [])
     }
 
     func testWatchdogDistinguishesStalledDiskFromNormalSilence() {

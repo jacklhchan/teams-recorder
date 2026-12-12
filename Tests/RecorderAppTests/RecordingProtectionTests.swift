@@ -3,6 +3,34 @@ import XCTest
 @testable import RecorderApp
 
 final class RecordingProtectionTests: XCTestCase {
+    @MainActor
+    func testLaunchRequestsOnlyOptedInAlertsAndRespectsRevocation() async throws {
+        let suite = "recording-alert-tests." + UUID().uuidString
+        let prefs = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { prefs.removePersistentDomain(forName: suite) }
+        await RecordingAlerts.checkAuthorization(defaults: prefs) {
+            XCTFail("No prompt before opt-in")
+            return false
+        }
+        prefs.set(true, forKey: RecordingAlerts.key)
+        await RecordingAlerts.checkAuthorization(defaults: prefs) { true }
+        XCTAssertEqual(prefs.string(forKey: RecordingAlerts.statusKey), "allowed")
+        XCTAssertTrue(prefs.bool(forKey: RecordingAlerts.key))
+        await RecordingAlerts.checkAuthorization(defaults: prefs) { false }
+        XCTAssertEqual(prefs.string(forKey: RecordingAlerts.statusKey), "denied")
+        XCTAssertFalse(prefs.bool(forKey: RecordingAlerts.key))
+    }
+
+    func testHealthNotificationContainsOnlyFixedCopy() {
+        let content = RecordingAlerts.content()
+        XCTAssertEqual(content.title, "Recorder · Check audio")
+        XCTAssertEqual(content.body, "Audio capture or storage needs attention. Check Recorder for details.")
+        XCTAssertTrue(content.userInfo.isEmpty)
+        let stopped = RecordingAlerts.content(stopped: true)
+        XCTAssertEqual(stopped.body, "Recording stopped unexpectedly. Check the saved audio before restarting.")
+        XCTAssertTrue(stopped.userInfo.isEmpty)
+    }
+
     func testBackupKeepsOpeningOffsetAndGapsWithoutDuplicatingOverlappingPackets() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

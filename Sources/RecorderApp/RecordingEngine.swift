@@ -1213,7 +1213,7 @@ final class RecordingEngine: ObservableObject {
             if isRecording, ticket.recordingEpoch == recordingEpoch {
                 currentHealth.streamFailures += 1
                 if event != .streamStoppedByUser, protection != nil {
-                    RecordingAlerts.notify("Recording stopped unexpectedly. Check the saved audio before restarting.")
+                    RecordingAlerts.notify(stopped: true)
                 }
                 if let onUnexpectedStopRequested {
                     onUnexpectedStopRequested(event)

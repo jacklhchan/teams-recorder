@@ -44,7 +44,7 @@ struct LocalMeetingRecorderApp: App {
     }
 
     private func select(_ destination: RecorderDestination) {
-        navigation.select(destination, hasUnsavedChanges: false)
+        navigation.select(destination)
     }
 }
 
@@ -67,9 +67,9 @@ private struct RecorderQuickActions: View {
     let navigate: (RecorderDestination) -> Void
     @Environment(\.openWindow) private var openWindow
 
-    private func show(_ destination: RecorderDestination) {
+    private func show(_ destination: RecorderDestination? = nil) {
         NSApp.setActivationPolicy(.regular)
-        navigate(destination)
+        if let destination { navigate(destination) }
         openWindow(id: "main")
         NSApp.activate(ignoringOtherApps: true)
     }
@@ -78,7 +78,7 @@ private struct RecorderQuickActions: View {
         let command = RecordingMenuButton(model: model, selectDashboard: { show(.record) })
         let active = model.recorder.isRecording && !model.isFinalizingRecording
         if statusMenu {
-            Button("Open Recorder") { show(.record) }
+            Button("Open Recorder") { show() }
             if active, let warning = model.liveRecordingWarnings.first {
                 Text(warning.message)
             }
@@ -206,6 +206,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        if launchMode == .interactive, PostMeetingNotifications.hasNotificationHost {
+            Task { @MainActor in
+                await RecordingAlerts.checkAuthorization(defaults: .standard) {
+                    (try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert])) == true
+                }
+            }
+        }
         postMeetingObservation = runtime.model.$postMeetingJobs
             .map { Set($0.filter { $0.stage == .ready }.map(\.id)) }
             .removeDuplicates()

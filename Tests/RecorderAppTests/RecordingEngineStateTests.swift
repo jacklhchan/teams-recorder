@@ -236,6 +236,17 @@ final class RecordingEngineStateTests: XCTestCase {
         let cues = try XCTUnwrap(timeline?["cues"] as? [[String:Any]])
         XCTAssertEqual(cues.compactMap { $0["seconds"] as? Double }, [0, 1.25])
         XCTAssertEqual(cues.compactMap { $0["text"] as? String }, ["FortiGate", "Backfilled"])
+        let session = RecordingSession(id: folder, folderURL: folder,
+            recordingURL: folder.appendingPathComponent("recording.mp4"), createdAt: Date(),
+            duration: 2, fileSize: 0, metadata: .init())
+        let playback = await PlaybackTimeline.load(session: session, duration: 2)
+        XCTAssertEqual(playback.rows.map(\.seconds), [0, 1.25, 2])
+        XCTAssertEqual(playback.active(at: 1.4), 1)
+        try "Edited after the call".write(to: folder.appendingPathComponent(TranscriptDocumentStore.editableFileName),
+                                            atomically: true, encoding: .utf8)
+        let revised = await PlaybackTimeline.load(session: session, duration: 2)
+        XCTAssertEqual(revised.plainText, "Edited after the call")
+        XCTAssertEqual(revised.rows.map(\.bookmark), [true])
     }
 
     func testStopDuringCaptionRecoveryCancelsRestartAndFinalizesPartialDraft() async throws {

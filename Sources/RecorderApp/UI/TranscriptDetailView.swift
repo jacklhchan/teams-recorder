@@ -223,7 +223,7 @@ struct TranscriptEditorView: View {
     @State private var text = ""
     @State private var hasLoadedDraft = false
     @State private var qualityReport: TranscriptQualityReport?
-    @State private var qualityBaseline = ""
+    @State private var loadedTranscript = ""
     @State private var qualityMatchesBaseline = false
     @StateObject private var saveState = LibraryEditorSaveState()
     @State private var dotShareDraft: DotShareDraft?
@@ -317,7 +317,7 @@ struct TranscriptEditorView: View {
                     if let qualityReport {
                         TranscriptQualitySection(
                             report: qualityReport,
-                            isCurrent: qualityMatchesBaseline && text == qualityBaseline
+                            isCurrent: qualityMatchesBaseline && text == loadedTranscript
                         )
                     }
                     MeetingIntelligenceSectionView(
@@ -350,20 +350,21 @@ struct TranscriptEditorView: View {
                 identifier: "recorder.transcript.detail.root"
             )
         )
+        .preference(key: TranscriptDraftChangedKey.self, value: hasLoadedDraft && text != loadedTranscript)
         .task(id: session.folderURL) {
             text = TranscriptEditorDraft.loadedText(
                 existing: text,
                 hasLoaded: hasLoadedDraft,
                 load: load
             )
+            if !hasLoadedDraft { loadedTranscript = text }
             hasLoadedDraft = true
             let folder = session.folderURL
-            let baseline = text
+            let baseline = loadedTranscript
             let report = await Task.detached(priority: .utility) {
                 TranscriptQualityReport.load(from: folder)
             }.value
             guard !Task.isCancelled else { return }
-            qualityBaseline = baseline
             qualityMatchesBaseline = report?.matches(baseline) ?? false
             qualityReport = report
         }

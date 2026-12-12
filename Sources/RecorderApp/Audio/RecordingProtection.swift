@@ -167,14 +167,30 @@ struct RecordingAlertCooldown {
 enum RecordingAlerts {
     static let category = "recorder.audio-health"
     static let key = "recordingHealthAlerts"
-    static func notify(_ message: String) {
-        guard PostMeetingNotifications.hasNotificationHost,
-              UserDefaults.standard.bool(forKey: key) else { return }
+    static let statusKey = "recordingHealthAuthorization"
+
+    @MainActor
+    static func checkAuthorization(defaults: UserDefaults, request: () async -> Bool) async {
+        guard defaults.bool(forKey: key) else { return }
+        let granted = await request()
+        defaults.set(granted ? "allowed" : "denied", forKey: statusKey)
+        if !granted { defaults.set(false, forKey: key) }
+    }
+
+    static func content(stopped: Bool = false) -> UNNotificationContent {
         let content = UNMutableNotificationContent()
         content.title = "Recorder · Check audio"
-        content.body = message
+        content.body = stopped
+            ? "Recording stopped unexpectedly. Check the saved audio before restarting."
+            : "Audio capture or storage needs attention. Check Recorder for details."
         content.categoryIdentifier = category
-        let request = UNNotificationRequest(identifier: category, content: content, trigger: nil)
+        return content
+    }
+
+    static func notify(stopped: Bool = false) {
+        guard PostMeetingNotifications.hasNotificationHost,
+              UserDefaults.standard.bool(forKey: key) else { return }
+        let request = UNNotificationRequest(identifier: category, content: content(stopped: stopped), trigger: nil)
         UNUserNotificationCenter.current().add(request, withCompletionHandler: nil)
     }
 }
@@ -266,7 +282,7 @@ final class RecordingProtection {
         for issue in issues where !currentIssues.contains(issue) { record(issue, at: now, warning: true) }
         if !currentIssues.isEmpty, updated.isEmpty { record("Audio checks recovered", at: now) }
         let alerts = cooldown.messages(issues, previous: currentIssues, at: now)
-        if !alerts.isEmpty { RecordingAlerts.notify(alerts.joined(separator: " ")) }
+        if !alerts.isEmpty { RecordingAlerts.notify() }
         currentIssues = updated
         return secondary.map { .init(code: .recordingProtection, message: $0) }
     }

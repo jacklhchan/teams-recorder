@@ -39,10 +39,10 @@ struct PlaybackTimeline: Sendable {
             try? OwnerOnlyArtifactWriter.readRegularFile(at: $0, maximumBytes: RecordingLibrarySearchDocument.maximumTranscriptBytes)
         }.flatMap { String(data: $0, encoding: .utf8) } ?? ""
         return make(sidecar: sidecar, quality: TranscriptQualityReport.load(from: folder),
-                    text: text, duration: duration)
+                    text: url == nil ? nil : text, duration: duration)
     }
 
-    static func make(sidecar: Data?, quality: TranscriptQualityReport?, text: String, duration: TimeInterval) -> Self {
+    static func make(sidecar: Data?, quality: TranscriptQualityReport?, text: String?, duration: TimeInterval) -> Self {
         let limit = duration.isFinite && duration > 0 ? duration : .infinity
         func valid(_ row: Row) -> Bool {
             row.seconds.isFinite && row.seconds >= 0 && row.seconds <= limit && row.seconds < 1e9
@@ -51,31 +51,49 @@ struct PlaybackTimeline: Sendable {
         var speech: [Row] = []
         var bookmarks: [Row] = []
         if let sidecar, let decoded = try? JSONDecoder().decode(Sidecar.self, from: sidecar), decoded.version == 1 {
-            speech = decoded.cues.map { Row(seconds: $0.seconds, speaker: $0.speaker, text: $0.text) }.filter(valid)
             bookmarks = decoded.bookmarks.map { Row(seconds: $0.seconds, text: $0.title, bookmark: true) }.filter(valid)
+            let live = decoded.cues.map { Row(seconds: $0.seconds, speaker: $0.speaker, text: $0.text) }.filter(valid)
+            let reconstructed = live.map { $0.speaker.isEmpty ? $0.text : $0.speaker + "：" + $0.text }
+                .joined(separator: "\n")
+            // nil means there is no document. An intentionally emptied document supersedes live captions.
+            if text == nil || text?.trimmingCharacters(in: .whitespacesAndNewlines) == reconstructed {
+                speech = live
+            }
         }
-        // A provider transcript may have replaced the live draft. Only use
-        // provider timings when the canonical file still matches its digest.
-        if let quality, quality.matches(text) {
-            let timed = quality.chunks.flatMap { chunk in
-                chunk.segments.compactMap { segment -> Row? in
+        let canonical = text ?? ""
+        if let quality, quality.matches(canonical) {
+            // A digest identifies the final file, but provider chunks precede overlap removal
+            // and script conversion. Use timings only when the displayed rows reproduce it.
+            let timed = quality.chunks.flatMap { chunk -> [Row] in
+                let segments = chunk.segments.compactMap { segment -> Row? in
                     guard let start = segment.start, start >= 0, start <= chunk.duration else { return nil }
                     let end = segment.end.flatMap { $0 > start && $0 <= chunk.duration ? chunk.start + $0 : nil }
                     return Row(seconds: chunk.start + start, end: end, text: segment.text)
-                }
-            }.filter(valid)
-            if !timed.isEmpty { speech = timed }
-            else if speech.isEmpty {
-                speech = quality.chunks.map {
-                    Row(seconds: $0.start, end: $0.start + $0.duration, text: $0.text)
                 }.filter(valid)
+                if !segments.isEmpty, Self.represents(segments, text: chunk.text) { return segments }
+                let row = Row(seconds: chunk.start, end: chunk.start + chunk.duration, text: chunk.text)
+                return valid(row) ? [row] : []
             }
+            if Self.represents(timed, text: canonical) { speech = timed }
         }
+        var plainText = ""
         if speech.isEmpty {
-            speech = text.split(whereSeparator: \.isNewline).compactMap(legacyRow).filter(valid)
+            var untimed: [Substring] = []
+            for line in canonical.split(whereSeparator: \.isNewline) {
+                if let row = legacyRow(line), valid(row) { speech.append(row) }
+                else { untimed.append(line) }
+            }
+            plainText = speech.isEmpty ? canonical : untimed.joined(separator: "\n")
         }
         return .init(rows: (speech + bookmarks).sorted { $0.seconds < $1.seconds },
-                     plainText: speech.isEmpty ? text : "", hasSpeech: !speech.isEmpty)
+                     plainText: plainText, hasSpeech: !speech.isEmpty)
+    }
+
+    private static func represents(_ rows: [Row], text: String) -> Bool {
+        let lines = rows.map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) }
+        let normalized = text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        return lines.joined(separator: " ").split(whereSeparator: \.isWhitespace).joined(separator: " ") == normalized
+            || lines.joined() == text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private static func legacyRow(_ line: Substring) -> Row? {

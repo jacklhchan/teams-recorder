@@ -32,7 +32,7 @@ final class PlaybackTimelineTests: XCTestCase {
            {"seconds":30.1,"speaker":"Ignored","text":"Outside media"}
         ],"bookmarks":[{"seconds":3.5,"title":"Follow up"}]}
         """
-        let timeline = PlaybackTimeline.make(sidecar: Data(json.utf8), quality: nil, text: "", duration: 30)
+        let timeline = PlaybackTimeline.make(sidecar: Data(json.utf8), quality: nil, text: nil, duration: 30)
         XCTAssertEqual(timeline.rows.map(\.seconds), [2,3.5,15.5])
         XCTAssertEqual(timeline.rows.map(\.text), ["First","Follow up","Later"])
         XCTAssertNil(timeline.active(at: 1.99))
@@ -54,10 +54,44 @@ final class PlaybackTimelineTests: XCTestCase {
         XCTAssertTrue(PlaybackTimeline.make(sidecar: nil, quality: quality, text: "Edited text", duration: 180).rows.isEmpty)
     }
 
+    private let live = Data(#"{"version":1,"cues":[{"seconds":2,"speaker":"我","text":"原稿"}],"bookmarks":[{"seconds":5,"title":"Review"}]}"#.utf8)
+
+    func testLiveCuesMustMatchSavedTextButBookmarksSurviveEdits() {
+        let match = PlaybackTimeline.make(sidecar: live, quality: nil, text: "我：原稿\n", duration: 100)
+        XCTAssertEqual(match.rows.map(\.text), ["原稿", "Review"])
+        let edited = PlaybackTimeline.make(sidecar: live, quality: nil, text: "我：修訂", duration: 100)
+        XCTAssertEqual(edited.rows.map(\.text), ["Review"])
+        XCTAssertEqual(edited.plainText, "我：修訂")
+        XCTAssertNil(edited.active(at: 6))
+        XCTAssertFalse(PlaybackTimeline.make(sidecar: live, quality: nil, text: "", duration: 100).hasSpeech)
+    }
+
+    func testProviderReplacesLiveAndPreservesChunksWithoutSegments() {
+        let chunks: [TranscriptQualityChunk] = [
+            .init(chunkIndex: 1, start: 0, duration: 10, text: "One", segments: [.init(text: "One", start: 3)],
+                  segmentsWithConfidence: 0, warnings: []),
+            .init(chunkIndex: 2, start: 10, duration: 10, text: "Two", segments: [],
+                  segmentsWithConfidence: 0, warnings: []),
+            .init(chunkIndex: 3, start: 20, duration: 10, text: "Three four",
+                  segments: [.init(text: "Three", start: 1), .init(text: "four")],
+                  segmentsWithConfidence: 0, warnings: [])
+        ]
+        let text = "One\nTwo\nThree four"
+        let timeline = PlaybackTimeline.make(sidecar: live, quality: .init(chunks: chunks, finalText: text),
+                                             text: text, duration: 30)
+        XCTAssertEqual(timeline.rows.map(\.seconds), [3, 5, 10, 20])
+        XCTAssertEqual(timeline.rows.map(\.text), ["One", "Review", "Two", "Three four"])
+        let converted = PlaybackTimeline.make(sidecar: live, quality: .init(chunks: chunks, finalText: "轉換後"),
+                                              text: "轉換後", duration: 30)
+        XCTAssertEqual(converted.rows.map(\.text), ["Review"])
+        XCTAssertEqual(converted.plainText, "轉換後")
+    }
+
     func testOldTimestampsAllowSeekingButUntimedTextDoesNotInventOffsets() {
         let text = "[00:07] Leading text\n[01:02:03.5] Hi\n[10:68] invalid"
         let timeline = PlaybackTimeline.make(sidecar: Data("bad".utf8), quality: nil, text: text, duration: 4200)
         XCTAssertEqual(timeline.rows.map(\.seconds), [7,3723.5])
+        XCTAssertEqual(timeline.plainText, "[10:68] invalid")
         XCTAssertTrue(PlaybackTimeline.make(sidecar: nil, quality: nil, text: "No timestamps", duration: 25).rows.isEmpty)
     }
 }

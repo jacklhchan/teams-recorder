@@ -6,7 +6,7 @@ struct RecordingProtectionSettings: View {
     @ObservedObject var recorder: RecordingEngine
     @AppStorage("teamsAudioProtection") private var enabled = true
     @AppStorage(RecordingAlerts.key) private var alerts = false
-    @State private var denied = false
+    @AppStorage(RecordingAlerts.statusKey) private var authorization = ""
     @State private var requesting = false
 
     var body: some View {
@@ -20,7 +20,7 @@ struct RecordingProtectionSettings: View {
             if enabled {
                 Toggle("Notify me of recording problems", isOn: Binding(get: { alerts }, set: changeAlerts))
                     .disabled(requesting)
-                if denied {
+                if authorization == "denied" {
                     Text("Allow notifications for Recorder in System Settings.")
                         .font(.caption).foregroundStyle(.orange)
                 }
@@ -29,13 +29,13 @@ struct RecordingProtectionSettings: View {
     }
 
     private func changeAlerts(_ value: Bool) {
-        guard value else { alerts = false; denied = false; return }
-        guard PostMeetingNotifications.hasNotificationHost else { denied = true; return }
+        guard value else { alerts = false; authorization = ""; return }
+        guard PostMeetingNotifications.hasNotificationHost else { authorization = "denied"; return }
         requesting = true
         Task { @MainActor in
             let granted = (try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert])) == true
             alerts = granted
-            denied = !granted
+            authorization = granted ? "allowed" : "denied"
             requesting = false
         }
     }

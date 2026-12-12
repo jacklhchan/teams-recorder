@@ -50,6 +50,18 @@ struct RecorderWorkspaceContent: View {
                 .recorderPageChange(on: navigation.selection)
                 .safeAreaInset(edge: .top, spacing: 0) { PostMeetingInbox(model: model) }
         }
+        .onPreferenceChange(TranscriptDraftChangedKey.self) { changed in
+            navigation.hasUnsavedTranscript = changed
+        }
+        .alert("Discard transcript changes?", isPresented: Binding(
+            get: { navigation.pendingDestination != nil },
+            set: { if !$0 { navigation.keepEditing() } }
+        )) {
+            Button("Keep Editing", role: .cancel) { navigation.keepEditing() }
+            Button("Discard Changes", role: .destructive) { navigation.discardAndNavigate() }
+        } message: {
+            Text("Save your transcript before leaving Recordings to keep your edits.")
+        }
         .navigationSplitViewStyle(.balanced)
         .frame(minWidth: 860, minHeight: 680)
     }
@@ -57,7 +69,7 @@ struct RecorderWorkspaceContent: View {
     private var selection: Binding<RecorderDestination> {
         Binding(
             get: { navigation.selection },
-            set: { navigation.select($0, hasUnsavedChanges: false) }
+            set: { navigation.select($0) }
         )
     }
 
@@ -66,7 +78,7 @@ struct RecorderWorkspaceContent: View {
         switch navigation.selection {
         case .record:
             RecordDashboardView(model: model) {
-                navigation.select(.settings, hasUnsavedChanges: false)
+                navigation.select(.settings)
             }
         case .recordings:
             RecordingsLibraryView(model: model)

@@ -248,12 +248,35 @@ Review the draft against the source. Choose **Review for Your dot…** to previe
 the minutes and corrected transcript together, or **Review…** in the inbox to use
 the original. Either choice still requires explicit confirmation for that meeting.
 
+## Teams audio protection and playback
+
+**Settings → Recording → Protect Teams audio** saves separate Teams and microphone
+channels in `speech-tracks.caf` and, when available, a second capture of the selected
+Teams process in `teams-safety.caf`. Allow about 370 MB extra per hour. Microphone
+mute applies to the saved channels. Both streams depend on macOS capture permission.
+The spare can supply audio during primary dropouts while capture is active.
+Optional macOS problem alerts contain only a fixed prompt to check Recorder.
+
+Use **Capture health** during playback to inspect the recording and **Save new M4A…**
+to export a new mix. Click a timed transcript line or bookmark to seek. **Follow**
+keeps the current line visible. Text without reliable timing remains readable.
+In Recordings, **Related terms** expands searches locally.
+
+With Recorder active, use **⇧⌘R** to start or stop, **⇧⌘T** for Live Transcript
+during recording and **⇧⌘L** for Recordings. The menu bar also offers quick controls.
+
 ## Live captions and local speech runtimes
 
 In the recording view, choose the **Spoken language** before starting Live Transcript.
 Both Qwen HK engines accept Cantonese (the default), English and Mandarin.
 The app remembers the choice and uses it for both speakers and optional AI review
 throughout that caption session. For Hong Kong Cantonese mixed with English, choose Cantonese.
+
+For meetings that switch languages between turns, try **Auto · 粵 / 普 / EN**.
+**Local vocabulary…** lets you add spelling replacements and optionally remember
+short edits on this Mac. If the caption worker fails, Recorder can use the protected
+tracks to repair short gaps locally as recording ends. Deliberately paused or
+stopped captions are excluded. Check any remaining interruption warning.
 
 Run `scripts/install-live-speaker-model.sh` once after installing the local speech runtime
 to enable meeting-local speaker labels. It installs the checksum-pinned Chinese–English

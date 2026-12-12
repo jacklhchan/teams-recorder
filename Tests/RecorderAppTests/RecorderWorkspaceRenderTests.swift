@@ -365,6 +365,13 @@ final class RecorderWorkspaceRenderTests: XCTestCase {
         XCTAssertEqual(host.transcriptEditorText, original)
         XCTAssertTrue(host.replaceTranscriptEditorText(with: "Edited transcript"))
         host.render()
+        var quickAction = host.navigationState
+        for destination in [RecorderDestination.record, .health] {
+            quickAction.select(destination, hasUnsavedChanges: false)
+            XCTAssertEqual(quickAction.selection, .recordings)
+            XCTAssertEqual(quickAction.pendingDestination, destination)
+            quickAction.keepEditing()
+        }
         XCTAssertTrue(host.containsText("This report refers to the original transcription. The current text has changed; warnings may no longer apply."))
     }
 

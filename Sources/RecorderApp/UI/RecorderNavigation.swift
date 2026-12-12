@@ -55,15 +55,23 @@ struct RecorderDestinationAccessibilityMarker: NSViewRepresentable {
     }
 }
 
+struct TranscriptDraftChangedKey: PreferenceKey {
+    static let defaultValue = false
+    static func reduce(value: inout Bool, nextValue: () -> Bool) {
+        value = value || nextValue()
+    }
+}
+
 struct RecorderNavigationState: Equatable {
+    var hasUnsavedTranscript = false
     var selection: RecorderDestination
     private(set) var pendingDestination: RecorderDestination?
 
     mutating func select(
         _ destination: RecorderDestination,
-        hasUnsavedChanges: Bool
+        hasUnsavedChanges: Bool = false
     ) {
-        if hasUnsavedChanges && destination != selection {
+        if (hasUnsavedTranscript || hasUnsavedChanges) && destination != selection {
             pendingDestination = destination
         } else {
             selection = destination
@@ -77,6 +85,7 @@ struct RecorderNavigationState: Equatable {
 
     mutating func discardAndNavigate() {
         if let pendingDestination {
+            hasUnsavedTranscript = false
             selection = pendingDestination
         }
         pendingDestination = nil

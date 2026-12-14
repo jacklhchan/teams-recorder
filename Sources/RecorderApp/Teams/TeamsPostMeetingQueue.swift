@@ -56,6 +56,9 @@ struct TeamsPostMeetingJob: Identifiable, Codable, Equatable, Sendable {
     var notes: TeamsNotesState? = nil
     // Missing on pre-411 jobs. Bind routing to the opt-in active when the meeting started.
     var codexAuthorization: Double? = nil
+    var preparedDotID: String? = nil
+    var pendingDotSHA: String? = nil
+    var dotRequestID: String? = nil
     let workspaceURL: URL
     let workspaceIdentity: PostMeetingFileIdentity
     let folderIdentity: PostMeetingFileIdentity
@@ -143,16 +146,71 @@ final class TeamsPostMeetingQueue {
     }
 
     func setStage(_ stage: TeamsPostMeetingStage, for id: UUID, in workspace: URL, errorMessage: String? = nil,
-                  queuedNotes: TeamsNotesState? = nil) throws {
+                  queuedNotes: TeamsNotesState? = nil, pendingDotSHA: String? = nil) throws {
         let root = workspace.resolvingSymlinksInPath().standardizedFileURL
         var records = try readJobs()
         guard let index = records.firstIndex(where: { $0.id == id && $0.workspaceURL.path == root.path }) else {
             throw PostMeetingQueueError.missingJob
         }
         guard records[index].stage.allows(stage) else { throw PostMeetingQueueError.invalidTransition }
-        if stage == .ready, records[index].stage != .ready { records[index].notes = queuedNotes }
+        if stage == .ready, records[index].stage != .ready {
+            records[index].notes = queuedNotes
+            records[index].pendingDotSHA = pendingDotSHA
+        }
         records[index].stage = stage
         records[index].errorMessage = stage == .needsAttention ? errorMessage : nil
+        try save(records)
+    }
+
+    // Persist the ASR commit digest, never a transcript, in the restartable queue.
+    func enqueueAstraForDot(_ job: TeamsPostMeetingJob, workspace: URL, committedSHA: String,
+                            dotSince: Double?, codexSince: Double?, instructions: String,
+                            store: DotShareOutbox) throws -> String? {
+        var records = try readJobs()
+        guard job.stage == .ready, job.pendingDotSHA == committedSHA, job.dotRequestID == nil,
+              let index = records.firstIndex(where: { $0.id == job.id }), records[index] == job,
+              let since = dotSince, let codex = codexSince, since > 0, codex > 0,
+              job.codexAuthorization == codex, job.meetingStart.timeIntervalSince1970 >= max(since, codex),
+              job.createdAt.timeIntervalSince1970 >= max(since, codex),
+              jobIsCurrent(job, in: workspace), try store.sharingAllowed(),
+              TeamsPostMeetingTranscriptSource.resolve(in: job.folderURL) == .canonical else { return nil }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let manifest = try decoder.decode(TranscriptionPublicationManifest.self,
+            from: TranscriptionArtifactPublisher.readQualityManifest(in: job.folderURL))
+        let snapshot = try SecureTranscriptDocumentReader().readCanonical(in: job.folderURL, allowLegacy: false)
+        guard manifest.model == "gpt-6.3-astra", manifest.reasoningEffort == "high",
+              snapshot.revision.sha256 == committedSHA,
+              let text = String(data: snapshot.data, encoding: .utf8), manifest.quality?.matches(text) == true
+        else { return nil }
+        if let prepared = job.preparedDotID, let prior = try? store.readRequest(id: prepared) {
+            guard prior.transcript.utf8.elementsEqual(text.utf8) else { return nil }
+            return prepared
+        }
+        let title = RecordingSession.resolvedDisplayName(
+            metadata: RecordingSessionMetadataStoreAdapter().load(in: job.folderURL),
+            fallbackFolderName: job.folderURL.lastPathComponent)
+        let request = try DotShareRequest.make(title: title, meetingStart: job.meetingStart,
+            timeZoneID: job.timezoneID, instructions: instructions, transcript: text)
+        guard jobIsCurrent(job, in: workspace), try store.sharingAllowed() else { return nil }
+        if let prepared = job.preparedDotID {
+            guard prepared == request.id else { return nil }
+        } else {
+            records[index].preparedDotID = request.id
+            try save(records)
+        }
+        return try store.enqueue(request).id
+    }
+
+    func recordDotRequest(_ id: String, for job: TeamsPostMeetingJob, in workspace: URL) throws {
+        var records = try readJobs()
+        guard let index = records.firstIndex(where: { $0.id == job.id }), records[index].preparedDotID == id,
+              records[index].stage == .ready, records[index].pendingDotSHA == job.pendingDotSHA,
+              records[index].folderIdentity == job.folderIdentity, job.pendingDotSHA != nil, jobIsCurrent(job, in: workspace)
+        else { throw PostMeetingQueueError.invalidTransition }
+        records[index].preparedDotID = nil
+        records[index].pendingDotSHA = nil
+        records[index].dotRequestID = id
         try save(records)
     }
 

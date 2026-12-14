@@ -1,5 +1,25 @@
 # Send a full transcript to Your dot
 
+## Automatic Astra handoff (build 412)
+
+Enable Teams post-call transcription with Codex, then enable **Astra 完稿後自動交畀 Your dot**
+in the post-meeting settings. Only subsequent automatically recorded Teams meetings
+are eligible. The request includes the meeting title, timestamp, time zone, instructions
+and newly committed post-call text. No live transcript, manual imports, earlier calls or
+recording files are shared. Disable the setting to stop adding future snapshots.
+Privacy Mode pauses bridge access, including previously queued snapshots.
+
+A queued item is ready for the connected plugin. It does not establish that Dot has
+processed the transcript. Verify the event subscription or configure retrieval on Dot.
+Use the request ID for deduplication and follow every page until next_offset is null.
+
+## One-click queue
+
+On a Mac configured for Dot retrieval, select the paper plane in a transcript and
+choose **一鍵交畀 Dot** to queue the displayed text, including unsaved edits. No
+clipboard or browser is involved. Identical requests reuse their request ID.
+The copy option remains available for manual pasting.
+
 ## Manual sharing
 
 1. Open a transcript and choose **Send to Your dot**.
@@ -32,7 +52,7 @@ available for later diagnosis. The steps below describe the separate integration
 
 ### Confirmed plugin snapshots
 
-The bridge reads only immutable snapshots previously confirmed into its private
+The bridge reads only immutable snapshots authorized into its private
 outbox. Audio/video and other recordings are not exposed. The current manual
 sharing action does not write these snapshots.
 

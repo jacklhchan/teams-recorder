@@ -4,6 +4,24 @@ import XCTest
 @testable import RecorderApp
 
 final class DotTranscriptSharingTests: XCTestCase {
+    @MainActor
+    func testDirectDotDoesNotCopyOrOpenBrowserAndDeduplicates() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let policy = PrivacyModePolicy(defaults: UserDefaults(suiteName: UUID().uuidString)!)
+        let feature = DotSharingFeatureModel(store: .init(root: root), privacyPolicy: policy,
+            manualSharingClient: .init(copyText: { _ in XCTFail("clipboard"); return false },
+                                       openURL: { _ in XCTFail("browser"); return false }), pluginHandoffAvailable: true)
+        let transcript = try request()
+        for _ in 0..<2 {
+            let outcome = await feature.handoffConfirmed(transcript)
+            XCTAssertEqual(outcome.route, .pluginOutbox)
+            XCTAssertTrue(outcome.message.contains("已排隊"))
+        }
+        XCTAssertEqual(try feature.store.receipts().count, 1)
+        XCTAssertEqual(try feature.store.readRequest(id: transcript.id), transcript)
+    }
+
     func testManualMessagePreservesFullUnicodeTextTaskAndMeetingDetails() throws {
         let text = String(repeating: "完整內容🙂\n", count: 20_000) + "END OF FULL TRANSCRIPT\n"
         let value = try request(transcript: text, instructions: "List decisions\nKeep exact deadlines")

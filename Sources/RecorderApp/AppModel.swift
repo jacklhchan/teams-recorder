@@ -137,6 +137,7 @@ final class AppModel: ObservableObject {
 
     @Published private(set) var teamsPostMeetingEnabled: Bool
     @Published private(set) var codexPostCallSince: Double?
+    @Published private(set) var autoDotSince: Double?
     var codexPostCallEnabled: Bool { codexPostCallSince != nil }
     @Published private(set) var postMeetingJobs: [TeamsPostMeetingJob] = []
     @Published var housekeepingInstructions: String {
@@ -434,7 +435,8 @@ final class AppModel: ObservableObject {
         dotSharingFeature = DotSharingFeatureModel(
             store: .init(root: appPaths.appSupportDirectory.appendingPathComponent("Your dot", isDirectory: true)),
             privacyPolicy: activePrivacyModePolicy,
-            manualSharingClient: dotManualSharingClient
+            manualSharingClient: dotManualSharingClient,
+            pluginHandoffAvailable: defaults.bool(forKey: "dotRetrievalConfigured")
         )
         privacyModeEnabled = activePrivacyModePolicy.isEnabled
         let activeLifecyclePolicyStore = RecordingDataLifecyclePolicyStore(defaults: defaults)
@@ -536,6 +538,8 @@ final class AppModel: ObservableObject {
         teamsPostMeetingEnabled = defaults.bool(forKey: "teamsPostMeetingEnabled")
         let codexSince = defaults.double(forKey: "teamsCodexPostCallSince")
         codexPostCallSince = defaults.bool(forKey: "teamsPostMeetingEnabled") && codexSince > 0 ? codexSince : nil
+        let dotSince = defaults.double(forKey: "teamsAstraDotSince")
+        autoDotSince = defaults.bool(forKey: "teamsPostMeetingEnabled") && codexSince > 0 && dotSince >= codexSince ? dotSince : nil
         autoTeamsNotesEnabled = defaults.bool(forKey: "teamsPostMeetingEnabled") && defaults.bool(forKey: "teamsAutoNotesEnabled")
         teamsNotesTemplate = defaults.string(forKey: "teamsNotesTemplate").flatMap(TeamsNotesTemplate.init(rawValue:)) ?? .internalMeeting
         housekeepingInstructions = defaults.string(forKey: "teamsHousekeepingInstructions")
@@ -3509,6 +3513,19 @@ private enum StorageCapacityCheck: Sendable {
 }
 
 extension AppModel {
+    func setAutoDotEnabled(_ enabled: Bool) {
+        guard enabled != (autoDotSince != nil) else { return }
+        if enabled {
+            guard codexPostCallEnabled, teamsPostMeetingEnabled, !privacyModeEnabled else { return }
+            let since = Date().timeIntervalSince1970
+            defaults.set(since, forKey: "teamsAstraDotSince")
+            autoDotSince = since
+        } else {
+            defaults.removeObject(forKey: "teamsAstraDotSince")
+            autoDotSince = nil
+        }
+    }
+
     func setCodexPostCallEnabled(_ enabled: Bool) {
         guard enabled != codexPostCallEnabled else { return }
         if enabled {
@@ -3517,6 +3534,7 @@ extension AppModel {
             defaults.set(since, forKey: "teamsCodexPostCallSince")
             codexPostCallSince = since
         } else {
+            setAutoDotEnabled(false)
             if postMeetingRunning?.codexAuthorization != nil { pauseRunningPostMeeting() }
             // A delayed publication from the previous mode cannot switch destinations.
             defaults.set(Date(), forKey: "teamsPostMeetingEnabledSince")
@@ -3551,8 +3569,11 @@ extension AppModel {
 
     private func changePostMeetingStage(_ stage: TeamsPostMeetingStage, _ job: TeamsPostMeetingJob,
                                         message: String? = nil, committed: TranscriptDocumentRevision? = nil) throws {
+        let autoDot = stage == .ready && job.codexAuthorization != nil &&
+            autoDotSince.map { job.meetingStart.timeIntervalSince1970 >= $0 } == true
         try postMeetingQueue.setStage(stage, for: job.id, in: outputFolder, errorMessage: message,
-                                      queuedNotes: stage == .ready ? queuedNotes(for: job, committed: committed) : nil)
+                                      queuedNotes: stage == .ready ? queuedNotes(for: job, committed: committed) : nil,
+                                      pendingDotSHA: autoDot ? committed?.sha256 : nil)
         refreshPostMeetingJobs()
     }
 
@@ -3589,6 +3610,22 @@ extension AppModel {
                 try changePostMeetingStage(.pending, running)
             } else {
                 try changePostMeetingStage(.needsAttention, running, message: lastTranscriptionStatus)
+            }
+        }
+        if autoDotSince != nil, privacyModePolicy.admitThirdPartyProcessing() == .allowed {
+            for job in postMeetingJobs where job.stage == .ready && job.pendingDotSHA != nil {
+                do {
+                    guard let digest = job.pendingDotSHA, let id = try postMeetingQueue.enqueueAstraForDot(
+                        job, workspace: outputFolder, committedSHA: digest, dotSince: autoDotSince,
+                        codexSince: codexPostCallSince, instructions: housekeepingInstructions, store: dotSharingFeature.store)
+                    else { continue }
+                    try postMeetingQueue.recordDotRequest(id, for: job, in: outputFolder)
+                    refreshPostMeetingJobs()
+                    statusMessage = "Astra transcript queued for Your dot."
+                } catch {
+                    refreshPostMeetingJobs()
+                    statusMessage = "Could not verify Your dot queue status. Check the outbox before resending."
+                }
             }
         }
         for job in postMeetingJobs where job.stage == .pending {

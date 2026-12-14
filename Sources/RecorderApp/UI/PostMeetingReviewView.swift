@@ -79,7 +79,7 @@ struct PostMeetingReviewSheet: View {
             HStack {
                 Spacer()
                 Button("Later", action: close).keyboardShortcut(.cancelAction).disabled(submitting)
-                Button(pluginAvailable ? "Confirm and Queue for Your dot" : "Copy and Open Your dot") {
+                Button(pluginAvailable ? "一鍵交畀 Dot" : "Copy and Open Your dot") {
                     guard !submitting else { return }
                     submitting = true
                     let displayed = transcript

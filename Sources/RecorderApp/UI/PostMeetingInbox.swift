@@ -34,7 +34,7 @@ struct PostMeetingInbox: View {
                 HStack(spacing: 10) {
                     Image(systemName: "text.bubble").foregroundStyle(.secondary)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(label(job.stage)).font(.subheadline.weight(.semibold))
+                        Text(job.dotRequestID == nil ? label(job.stage) : "Astra transcript queued for Your dot").font(.subheadline.weight(.semibold))
                         Text(job.errorMessage ?? title(job)).lineLimit(2).font(.caption).foregroundStyle(.secondary)
                     }
                     Spacer(minLength: 4)
@@ -54,8 +54,8 @@ struct PostMeetingInbox: View {
                     } else if job.stage == .needsAttention {
                         Button("Retry") { model.retryPostMeeting(job.id) }
                     }
-                    Button("Skip") { model.skipPostMeeting(job.id) }
-                        .help("Skip this meeting without sharing its transcript")
+                    Button(job.dotRequestID == nil ? "Skip" : "Dismiss") { model.skipPostMeeting(job.id) }
+                        .help(job.dotRequestID == nil ? "Skip this meeting without sharing its transcript" : "Dismiss this reminder. The transcript has already been queued.")
                 }
                 .padding(.horizontal, 12).padding(.vertical, 7)
             }
@@ -193,6 +193,13 @@ struct PostMeetingSettingsControls: View {
                 .disabled(model.privacyModeEnabled && !model.codexPostCallEnabled)
                 .accessibilityIdentifier("recorder.teams.post-meeting.codex.audio")
                 if model.codexPostCallEnabled {
+                    Toggle("Astra 完稿後自動交畀 Your dot", isOn: Binding(
+                        get: { model.autoDotSince != nil }, set: { model.setAutoDotEnabled($0) }
+                    ))
+                    .disabled(model.privacyModeEnabled && model.autoDotSince == nil)
+                    .accessibilityIdentifier("recorder.teams.post-meeting.dot.auto")
+                    Text("只限啟用後開始嘅新 Teams 自動錄音。會議名、時間、指示同 Astra 會後稿會自動排隊，毋須逐場確認。關閉後停止新增，私隱模式會暫停讀取。")
+                        .font(.caption).foregroundStyle(.secondary)
                     Text("Uses your ChatGPT login and keeps a separate post-call transcript. Privacy Mode pauses uploads.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
@@ -203,7 +210,7 @@ struct PostMeetingSettingsControls: View {
                 .disabled(model.privacyModeEnabled && !model.autoTeamsNotesEnabled)
                 .accessibilityIdentifier("recorder.teams.post-meeting.codex.enabled")
                 .background(RecorderDestinationAccessibilityMarker(identifier: "recorder.teams.post-meeting.codex.enabled.marker"))
-                Text("For new Teams meetings, send the finished transcript to Codex using your ChatGPT login. Save a proofread copy, minutes, owners and deadlines beside the recording. Privacy Mode pauses processing. Your dot still requires confirmation.")
+                Text("For new Teams meetings, send the finished transcript to Codex using your ChatGPT login. Save a proofread copy, minutes, owners and deadlines beside the recording. Privacy Mode pauses processing.")
                     .font(.caption).foregroundStyle(.secondary)
                 Picker("Notes template", selection: $model.teamsNotesTemplate) {
                     ForEach(TeamsNotesTemplate.allCases, id: \.self) { Text($0.rawValue).tag($0) }

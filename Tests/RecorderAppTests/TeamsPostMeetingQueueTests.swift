@@ -5,6 +5,56 @@ import XCTest
 
 @MainActor
 final class TeamsPostMeetingQueueTests: XCTestCase {
+    func testAutoDotRequiresAstraCommitAndCurrentConsent() throws {
+        let f = try PostMeetingFixture()
+        let since = Date().timeIntervalSince1970 - 1
+        try f.queue.enqueue(completion: f.completion(), workspace: f.workspace, enabled: true,
+                            language: .english, codexSince: since)
+        var job = try XCTUnwrap(f.queue.next(in: f.workspace))
+        let store = DotShareOutbox(root: f.root.appendingPathComponent("dot"))
+        try store.setSharingAllowed(true)
+        let transcript = "Synthetic Astra meeting, final page."
+        let quality = TranscriptQualityReport(chunks: [], finalText: transcript)
+        func publish(_ model: String) throws -> String {
+            let manifest = TranscriptionPublicationManifest(model: model, language: "en", chunkCount: 1,
+                responseFormats: ["json"], quality: quality, reasoningEffort: "high")
+            _ = try TranscriptionArtifactPublisher().publish(rawText: "raw", finalText: transcript, manifest: manifest,
+                logEvents: [.started, .completed], sessionFolder: f.folder)
+            return try TeamsPostMeetingTranscriptSource.reviewDocument(in: f.folder).revision.sha256
+        }
+        func send(_ digest: String, dot: Double? = nil, codex: Double? = nil) throws -> String? {
+            try f.queue.enqueueAstraForDot(job, workspace: f.workspace, committedSHA: digest,
+                dotSince: dot ?? since, codexSince: codex ?? since, instructions: "Summarise", store: store)
+        }
+        let initialDigest = try publish("gpt-6.3-astra")
+        XCTAssertNil(try send(initialDigest))
+        try f.queue.setStage(.ready, for: job.id, in: f.workspace, pendingDotSHA: initialDigest)
+        job = try XCTUnwrap(f.queue.jobs(in: f.workspace).first)
+        XCTAssertNil(try send(publish("other")))
+        let digest = try publish("gpt-6.3-astra")
+        XCTAssertNil(try send(digest, dot: since + 5))
+        XCTAssertNil(try send(digest, codex: since - 5))
+        XCTAssertNil(try send("different"))
+        try store.setSharingAllowed(false)
+        XCTAssertNil(try send(digest))
+        try store.setSharingAllowed(true)
+        XCTAssertTrue(try store.receipts().isEmpty)
+        try Data("edited".utf8).write(to: f.folder.appendingPathComponent("transcript.txt"))
+        XCTAssertNil(try send(digest))
+        _ = try publish("gpt-6.3-astra")
+        let id = try XCTUnwrap(send(digest))
+        let reopened = TeamsPostMeetingQueue(storeURL: f.store)
+        let recovered = try XCTUnwrap(reopened.jobs(in: f.workspace).first)
+        XCTAssertEqual(try reopened.enqueueAstraForDot(recovered, workspace: f.workspace, committedSHA: digest,
+            dotSince: since, codexSince: since, instructions: "Edited after restart", store: store), id)
+        try reopened.recordDotRequest(id, for: recovered, in: f.workspace)
+        XCTAssertNil(try send(digest))
+        XCTAssertEqual(try store.receipts().count, 1)
+        XCTAssertEqual(try store.readRequest(id: id).transcript, transcript)
+        try Data("edited".utf8).write(to: f.folder.appendingPathComponent("transcript.txt"))
+        XCTAssertNil(try send(digest))
+    }
+
     func testInterruptedCodexWorkRequiresManualRetryAndKeepsOriginalReady() throws {
         let f = try PostMeetingFixture()
         let completion = f.completion()

@@ -152,6 +152,9 @@ class BridgeTests(unittest.TestCase):
         subscription = self.subscribe()
         self.bridge.deliver_pending()
         _, body, headers = self.transport.calls[-1]
+        for _, _, sent in self.transport.calls:
+            self.assertEqual(sent["User-Agent"], "LocalMeetingRecorder/0.2.0 (Your dot bridge)")
+            self.assertEqual(sent["Accept"], "application/json")
         event = json.loads(body)
         self.assertEqual(event["eventId"], request["id"])
         self.assertEqual(event["data"]["meeting_started_at"], request["meeting_started_at"])

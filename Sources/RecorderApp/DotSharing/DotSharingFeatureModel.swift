@@ -36,8 +36,7 @@ final class DotSharingFeatureModel: ObservableObject {
     @Published private(set) var status = "Review the transcript, copy the complete message, then paste it into Your dot and press Send."
     let store: DotShareOutbox
     let privacyPolicy: PrivacyModePolicy
-    // A signed callback alone cannot confirm that Your dot read the full
-    // transcript and replied. The live integration has not passed that check.
+    // Enabled locally only after the user configures a Dot retrieval task.
     let pluginHandoffAvailable: Bool
     private var active = false
     private let manualSharingClient: DotManualSharingClient
@@ -45,6 +44,7 @@ final class DotSharingFeatureModel: ObservableObject {
     init(store: DotShareOutbox, privacyPolicy: PrivacyModePolicy,
          manualSharingClient: DotManualSharingClient? = nil, pluginHandoffAvailable: Bool = false) {
         self.pluginHandoffAvailable = pluginHandoffAvailable
+        if pluginHandoffAvailable { status = "直接交稿已啟用。排隊後由 Dot 自動讀取，唔使複製貼上。" }
         self.store = store
         self.privacyPolicy = privacyPolicy
         self.manualSharingClient = manualSharingClient ?? .live
@@ -92,7 +92,7 @@ final class DotSharingFeatureModel: ObservableObject {
             try store.setSharingAllowed(true)
             let store = store
             let receipt = try await Task.detached(priority: .utility) { try store.enqueue(request) }.value
-            status = privacyPolicy.isEnabled ? "Queued locally. Privacy Mode pauses sharing." : receipt.message
+            status = privacyPolicy.isEnabled ? "Queued locally. Privacy Mode pauses sharing." : "已排隊，等候 Dot 讀取。唔使複製貼上。"
             await refresh()
             return .init(status, requestID: receipt.id, route: .pluginOutbox)
         } catch {

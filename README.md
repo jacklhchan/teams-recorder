@@ -239,6 +239,13 @@ or your saved provider. Codex transcription requires a compatible Codex CLI and 
 An error keeps the live transcript and offers retry for automatic jobs. Recorder does
 not switch to another provider on failure. Meeting notes and sharing are separate actions.
 
+**Astra 完稿後自動交畀 Your dot** is off by default. If enabled, only newly started
+automatic Teams calls with a verified, unchanged Astra High result enter the local
+Your dot outbox. The snapshot includes meeting title, start time, time zone, instructions
+and post-call text. It excludes audio and live captions. Turning off auto sharing stops
+new entries. Privacy Mode pauses access. Queued means available to the connected
+plugin. A verified subscription or a separate Dot retrieval task is required to process it.
+
 Set your reusable **Instructions for Your dot** in the same section. Ready meetings appear
 in Recorder, with optional macOS notifications. Review the transcript, edit and reload it
 if needed, or skip the meeting. **Copy and Open Your dot** prepares the full message. Paste

@@ -15,6 +15,8 @@ struct DotShareSheet: View {
     @State private var dateConfirmed: Bool
     @State private var instructions = ""
     @State private var errorMessage: String?
+    @State private var submitting = false
+    @State private var queued = false
 
     init(feature: DotSharingFeatureModel, draft: DotShareDraft, canSend: @escaping () -> Bool) {
         self.feature = feature
@@ -33,7 +35,7 @@ struct DotShareSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text("Send to Your dot").font(.title2.bold())
-            Text("Review the meeting time and add what you want done. Copy the complete message, then paste it into Your dot and press Send.")
+            Text(feature.pluginHandoffAvailable ? "檢查會議資料同全文，撳「一鍵交畀 Dot」就可以，唔使複製貼上。" : "Review the meeting time and add what you want done. Copy the complete message, then paste it into Your dot and press Send.")
                 .foregroundStyle(.secondary)
             Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 12) {
                 GridRow {
@@ -87,18 +89,28 @@ struct DotShareSheet: View {
             if privacy.isEnabled { Text(PrivacyModePolicy.localOnlyMessage).foregroundStyle(.orange) }
             if let errorMessage { Text(errorMessage).foregroundStyle(.red) }
             HStack {
-                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button(queued ? "完成" : "Cancel") { dismiss() }.disabled(submitting).keyboardShortcut(.cancelAction)
                     .accessibilityIdentifier("recorder.dot.cancel")
                     .background(RecorderDestinationAccessibilityMarker(identifier: "recorder.dot.cancel.marker"))
                 Spacer()
-                Button("Copy and Open Your dot") { submit() }.buttonStyle(.borderedProminent)
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(privacy.isEnabled || !dateConfirmed || !canSend() || !fieldsAreValid)
-                    .accessibilityIdentifier("recorder.dot.confirm-send")
-                    .accessibilityLabel("Copy and Open Your dot")
-                    .background(RecorderDestinationAccessibilityMarker(identifier: "recorder.dot.confirm-send.marker", label: "Copy and Open Your dot"))
+                if queued {
+                    Label("已排隊，等候 Dot 讀取", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+                } else {
+                    Button("Copy and Open Your dot") { submit() }
+                        .disabled(submitting)
+                        .disabled(privacy.isEnabled || !dateConfirmed || !canSend() || !fieldsAreValid)
+                        .accessibilityIdentifier("recorder.dot.confirm-send")
+                        .accessibilityLabel("Copy and Open Your dot")
+                        .background(RecorderDestinationAccessibilityMarker(identifier: "recorder.dot.confirm-send.marker", label: "Copy and Open Your dot"))
+                    if feature.pluginHandoffAvailable {
+                        Button(submitting ? "排隊中…" : "一鍵交畀 Dot") { submit(direct: true) }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(submitting || privacy.isEnabled || !dateConfirmed || !canSend() || !fieldsAreValid)
+                            .accessibilityIdentifier("recorder.dot.queue")
+                    }
+                }
             }
-        }.padding(24).frame(width: 700).fixedSize(horizontal: false, vertical: true)
+        }.interactiveDismissDisabled(submitting).padding(24).frame(width: 700).fixedSize(horizontal: false, vertical: true)
             .accessibilityIdentifier("recorder.dot.send-sheet")
             .background(RecorderDestinationAccessibilityMarker(identifier: "recorder.dot.send-sheet.marker"))
     }
@@ -111,11 +123,23 @@ struct DotShareSheet: View {
             && (0...32_503_680_000).contains(meetingStart.timeIntervalSince1970)
     }
 
-    private func submit() {
-        guard canSend(), dateConfirmed, let request = try? DotShareRequest.make(
+    private func submit(direct: Bool = false) {
+        guard !queued, !submitting, canSend(), dateConfirmed, let request = try? DotShareRequest.make(
             title: title, meetingStart: meetingStart, timeZoneID: timeZoneID,
             instructions: instructions, transcript: draft.transcript) else {
             errorMessage = "Check the meeting details. The recording must still be available."
+            return
+        }
+        if direct && feature.pluginHandoffAvailable {
+            submitting = true
+            errorMessage = nil
+            Task { @MainActor in
+                defer { submitting = false }
+                guard canSend() else { errorMessage = "Recording unavailable."; return }
+                let outcome = await feature.handoffConfirmed(request)
+                if outcome.route == .pluginOutbox { queued = true }
+                else { errorMessage = outcome.message }
+            }
             return
         }
         let result = feature.prepareManualSend(request)
@@ -135,7 +159,7 @@ struct DotSharingSettingsView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text("Your dot").font(.title2.bold())
-            Text("Use Send to Your dot in a transcript. Review its meeting date, time and time zone, add your task details, then choose Copy and Open Your dot. Paste the complete message and press Send.")
+            Text(feature.pluginHandoffAvailable ? "逐字稿右上角撳紙飛機，再揀「一鍵交畀 Dot」。手動複製亦可以保留。" : "Use Send to Your dot in a transcript. Review its meeting date, time and time zone, add your task details, then choose Copy and Open Your dot. Paste the complete message and press Send.")
             Text("Manual sharing works without a plugin, Tunnel or event subscription.")
             Text(feature.status).font(.caption).foregroundStyle(.secondary)
             GroupBox("Manual sharing") {
@@ -162,7 +186,7 @@ struct DotSharingSettingsView: View {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(receipt.meetingTitle).font(.headline)
                         Text(receipt.meetingStartedAt).font(.caption)
-                        Text(privacy.isEnabled && receipt.state != .delivered ? "Paused by Privacy Mode" : receipt.state.label)
+                        Text(privacy.isEnabled && receipt.state != .delivered ? "Paused by Privacy Mode" : (feature.pluginHandoffAvailable && receipt.state == .waitingForConnection ? "已排隊，請喺 Dot 查看整理結果" : receipt.state.label))
                             .font(.caption).foregroundStyle(.secondary)
                         if receipt.state == .failed {
                             Text(receipt.message).font(.caption).foregroundStyle(.secondary)

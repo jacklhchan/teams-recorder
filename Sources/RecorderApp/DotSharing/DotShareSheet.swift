@@ -84,7 +84,7 @@ struct DotShareSheet: View {
                 .background(.background, in: RoundedRectangle(cornerRadius: 8))
                 .overlay(RoundedRectangle(cornerRadius: 8).stroke(.separator))
                 .accessibilityIdentifier("recorder.dot.full-transcript-preview")
-            Text("The message includes the complete current editor text, including unsaved edits. The saved transcript is unchanged. No plugin or Tunnel is required for manual sharing.")
+            Text(feature.astraOnly ? DotSharingFeatureModel.astraOnlyMessage : "The message includes the complete current editor text, including unsaved edits. The saved transcript is unchanged. No plugin or Tunnel is required for manual sharing.")
                 .font(.caption).foregroundStyle(.secondary)
             if privacy.isEnabled { Text(PrivacyModePolicy.localOnlyMessage).foregroundStyle(.orange) }
             if let errorMessage { Text(errorMessage).foregroundStyle(.red) }
@@ -136,13 +136,13 @@ struct DotShareSheet: View {
             Task { @MainActor in
                 defer { submitting = false }
                 guard canSend() else { errorMessage = "Recording unavailable."; return }
-                let outcome = await feature.handoffConfirmed(request)
+                let outcome = await feature.handoffConfirmed(request, sourceFolder: draft.sessionID)
                 if outcome.route == .pluginOutbox { queued = true }
                 else { errorMessage = outcome.message }
             }
             return
         }
-        let result = feature.prepareManualSend(request)
+        let result = feature.prepareManualSend(request, sourceFolder: draft.sessionID)
         if result.accepted { dismiss() } else { errorMessage = result.message }
     }
 }
@@ -159,6 +159,7 @@ struct DotSharingSettingsView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text("Your dot").font(.title2.bold())
+            if feature.astraOnly { Text(DotSharingFeatureModel.astraOnlyMessage) }
             Text(feature.pluginHandoffAvailable ? "逐字稿右上角撳紙飛機，再揀「一鍵交畀 Dot」。手動複製亦可以保留。" : "Use Send to Your dot in a transcript. Review its meeting date, time and time zone, add your task details, then choose Copy and Open Your dot. Paste the complete message and press Send.")
             Text("Manual sharing works without a plugin, Tunnel or event subscription.")
             Text(feature.status).font(.caption).foregroundStyle(.secondary)

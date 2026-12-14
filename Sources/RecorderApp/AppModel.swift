@@ -436,7 +436,8 @@ final class AppModel: ObservableObject {
             store: .init(root: appPaths.appSupportDirectory.appendingPathComponent("Your dot", isDirectory: true)),
             privacyPolicy: activePrivacyModePolicy,
             manualSharingClient: dotManualSharingClient,
-            pluginHandoffAvailable: defaults.bool(forKey: "dotRetrievalConfigured")
+            pluginHandoffAvailable: defaults.bool(forKey: "dotRetrievalConfigured"),
+            astraOnly: defaults.bool(forKey: "dotAstraOnly")
         )
         privacyModeEnabled = activePrivacyModePolicy.isEnabled
         let activeLifecyclePolicyStore = RecordingDataLifecyclePolicyStore(defaults: defaults)
@@ -3824,7 +3825,7 @@ extension AppModel {
             let request = try DotShareRequest.make(title: session.displayName, meetingStart: job.meetingStart,
                 timeZoneID: job.timezoneID, instructions: housekeepingInstructions, transcript: text)
             if notesRunningID == id { cancelTeamsNotes(id) }
-            let result = await dotSharingFeature.handoffConfirmed(request)
+            let result = await dotSharingFeature.handoffConfirmed(request, sourceFolder: usingNotes ? nil : job.folderURL)
             statusMessage = result.message
             guard result.accepted else { return false }
             try postMeetingQueue.setStage(.completed, for: id, in: workspace)

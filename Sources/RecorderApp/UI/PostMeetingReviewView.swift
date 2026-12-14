@@ -196,13 +196,15 @@ struct TeamsNotesSheet: View {
                         Button("Show in Finder") {
                             NSWorkspace.shared.activateFileViewerSelecting([notes.url(in: job.folderURL)])
                         }
-                        Button("Review for Your dot…") {
-                            confirmation = PostMeetingPreview(id: preview.id, title: preview.title,
-                                transcript: draft, meetingStart: preview.meetingStart, timeZoneID: preview.timeZoneID)
+                        if !model.dotSharingFeature.astraOnly {
+                            Button("Review for Your dot…") {
+                                confirmation = PostMeetingPreview(id: preview.id, title: preview.title,
+                                    transcript: draft, meetingStart: preview.meetingStart, timeZoneID: preview.timeZoneID)
+                            }
+                            .disabled(model.privacyModeEnabled)
+                            .buttonStyle(.borderedProminent)
+                            .accessibilityIdentifier("recorder.teams.notes.review")
                         }
-                        .disabled(model.privacyModeEnabled)
-                        .buttonStyle(.borderedProminent)
-                        .accessibilityIdentifier("recorder.teams.notes.review")
                     }
                 }
             }

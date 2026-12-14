@@ -38,11 +38,15 @@ final class DotSharingFeatureModel: ObservableObject {
     let privacyPolicy: PrivacyModePolicy
     // Enabled locally only after the user configures a Dot retrieval task.
     let pluginHandoffAvailable: Bool
+    let astraOnly: Bool
+    static let astraOnlyMessage = "Dot 只收 Astra High 原版會後稿。Live 字幕、會議筆記同改過嘅稿都唔會送出。"
     private var active = false
     private let manualSharingClient: DotManualSharingClient
 
     init(store: DotShareOutbox, privacyPolicy: PrivacyModePolicy,
-         manualSharingClient: DotManualSharingClient? = nil, pluginHandoffAvailable: Bool = false) {
+         manualSharingClient: DotManualSharingClient? = nil, pluginHandoffAvailable: Bool = false,
+         astraOnly: Bool = false) {
+        self.astraOnly = astraOnly
         self.pluginHandoffAvailable = pluginHandoffAvailable
         if pluginHandoffAvailable { status = "直接交稿已啟用。排隊後由 Dot 自動讀取，唔使複製貼上。" }
         self.store = store
@@ -51,12 +55,21 @@ final class DotSharingFeatureModel: ObservableObject {
     }
 
     /// Call after the user confirms this exact meeting, task, and transcript snapshot.
-    func handoffConfirmed(_ request: DotShareRequest) async -> DotShareSubmissionOutcome {
-        if pluginHandoffAvailable { return await enqueueConfirmed(request) }
-        return prepareManualSend(request)
+    func handoffConfirmed(_ request: DotShareRequest, sourceFolder: URL? = nil) async -> DotShareSubmissionOutcome {
+        guard pluginHandoffAvailable else { return prepareManualSend(request, sourceFolder: sourceFolder) }
+        guard allows(request, in: sourceFolder) else { return .init(Self.astraOnlyMessage) }
+        return await enqueueConfirmed(request)
     }
 
-    func prepareManualSend(_ request: DotShareRequest) -> DotShareSubmissionOutcome {
+    private func allows(_ request: DotShareRequest, in folder: URL?) -> Bool {
+        guard astraOnly else { return true }
+        guard let folder, let original = try? TeamsPostMeetingTranscriptSource.originalAstra(in: folder)
+        else { return false }
+        return request.transcript.utf8.elementsEqual(original.text.utf8)
+    }
+
+    func prepareManualSend(_ request: DotShareRequest, sourceFolder: URL? = nil) -> DotShareSubmissionOutcome {
+        guard allows(request, in: sourceFolder) else { return .init(Self.astraOnlyMessage) }
         guard privacyPolicy.admitThirdPartyProcessing() == .allowed else {
             return .init(PrivacyModePolicy.localOnlyMessage)
         }

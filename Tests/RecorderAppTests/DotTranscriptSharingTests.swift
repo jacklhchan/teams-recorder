@@ -5,6 +5,74 @@ import XCTest
 
 final class DotTranscriptSharingTests: XCTestCase {
     @MainActor
+    func testAstraOnlyRejectsUnverifiedTextInBothHandoffRoutes() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let defaults = UserDefaults(suiteName: UUID().uuidString)!
+        defaults.set(true, forKey: "dotRetrievalConfigured")
+        defaults.set(true, forKey: "dotAstraOnly")
+        let model = AppModel(defaults: defaults,
+            appPaths: AppPaths(homeDirectory: root, applicationSupportRoot: root),
+            performStartupWork: false,
+            dotManualSharingClient: .init(copyText: { _ in XCTFail("clipboard"); return false },
+                                          openURL: { _ in XCTFail("browser"); return false }))
+        let feature = model.dotSharingFeature
+        let live = try request(transcript: "Live captions")
+        let outcome = await feature.handoffConfirmed(live)
+        XCTAssertFalse(outcome.accepted)
+        XCTAssertTrue(outcome.message.contains("Astra"))
+        XCTAssertFalse(feature.prepareManualSend(live).accepted)
+        XCTAssertTrue(try feature.store.receipts().isEmpty)
+    }
+
+    @MainActor
+    func testAstraOnlyRequiresOriginalHighTranscriptEvenWhenLiveExists() async throws {
+        let root = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let folder = root.appendingPathComponent("meeting", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let feature = DotSharingFeatureModel(store: .init(root: root.appendingPathComponent("outbox")),
+            privacyPolicy: PrivacyModePolicy(defaults: UserDefaults(suiteName: UUID().uuidString)!),
+            manualSharingClient: .init(copyText: { _ in XCTFail("clipboard"); return false },
+                                       openURL: { _ in XCTFail("browser"); return false }),
+            pluginHandoffAvailable: true, astraOnly: true)
+        let live = try request(transcript: "Live captions")
+        let final = try request(transcript: "Astra 會後稿")
+        try Data(live.transcript.utf8).write(to: folder.appendingPathComponent(TranscriptDocumentStore.liveFinalName))
+        func publish(_ model: String, _ effort: String) throws {
+            let manifest = TranscriptionPublicationManifest(model: model, language: "en", chunkCount: 1,
+                responseFormats: ["json"], quality: TranscriptQualityReport(chunks: [], finalText: final.transcript),
+                reasoningEffort: effort)
+            _ = try TranscriptionArtifactPublisher().publish(rawText: "raw", finalText: final.transcript,
+                manifest: manifest, logEvents: [.started, .completed], sessionFolder: folder)
+        }
+        func blocked(_ item: DotShareRequest) async {
+            let outcome = await feature.handoffConfirmed(item, sourceFolder: folder)
+            XCTAssertFalse(outcome.accepted)
+            XCTAssertTrue(outcome.message.contains("Astra"))
+            XCTAssertFalse(feature.prepareManualSend(item, sourceFolder: folder).accepted)
+        }
+        await blocked(live)
+        try publish("other", "high")
+        await blocked(final)
+        try publish("gpt-6.3-astra", "low")
+        await blocked(final)
+        try publish("gpt-6.3-astra", "high")
+        await blocked(live)
+        let edited = try request(transcript: "Edited transcript")
+        await blocked(edited)
+        XCTAssertTrue(try feature.store.receipts().isEmpty)
+        let sent = await feature.handoffConfirmed(final, sourceFolder: folder)
+        XCTAssertEqual(sent.route, .pluginOutbox)
+        try Data(edited.transcript.utf8).write(to: TranscriptDocumentStore.editableURL(in: folder))
+        await blocked(edited)
+        await blocked(final)
+        XCTAssertEqual(try feature.store.receipts().count, 1)
+        XCTAssertEqual(try feature.store.readRequest(id: final.id), final)
+    }
+
+    @MainActor
     func testDirectDotDoesNotCopyOrOpenBrowserAndDeduplicates() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

@@ -173,16 +173,9 @@ final class TeamsPostMeetingQueue {
               job.codexAuthorization == codex, job.meetingStart.timeIntervalSince1970 >= max(since, codex),
               job.createdAt.timeIntervalSince1970 >= max(since, codex),
               jobIsCurrent(job, in: workspace), try store.sharingAllowed(),
-              TeamsPostMeetingTranscriptSource.resolve(in: job.folderURL) == .canonical else { return nil }
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        let manifest = try decoder.decode(TranscriptionPublicationManifest.self,
-            from: TranscriptionArtifactPublisher.readQualityManifest(in: job.folderURL))
-        let snapshot = try SecureTranscriptDocumentReader().readCanonical(in: job.folderURL, allowLegacy: false)
-        guard manifest.model == "gpt-6.3-astra", manifest.reasoningEffort == "high",
-              snapshot.revision.sha256 == committedSHA,
-              let text = String(data: snapshot.data, encoding: .utf8), manifest.quality?.matches(text) == true
-        else { return nil }
+              let original = try TeamsPostMeetingTranscriptSource.originalAstra(in: job.folderURL),
+              original.sha256 == committedSHA else { return nil }
+        let text = original.text
         if let prepared = job.preparedDotID, let prior = try? store.readRequest(id: prepared) {
             guard prior.transcript.utf8.elementsEqual(text.utf8) else { return nil }
             return prepared

@@ -70,6 +70,19 @@ enum TeamsPostMeetingTranscriptSource: Equatable {
         return matchesCompletedLive(document.revision, in: folder) ? .completedLive : .missing
     }
 
+    static func originalAstra(in folder: URL) throws -> (text: String, sha256: String)? {
+        guard resolve(in: folder) == .canonical else { return nil }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let manifest = try decoder.decode(TranscriptionPublicationManifest.self,
+            from: TranscriptionArtifactPublisher.readQualityManifest(in: folder))
+        let snapshot = try SecureTranscriptDocumentReader().readCanonical(in: folder, allowLegacy: false)
+        guard manifest.model == "gpt-6.3-astra", manifest.reasoningEffort == "high",
+              let text = String(data: snapshot.data, encoding: .utf8), manifest.quality?.matches(text) == true
+        else { return nil }
+        return (text, snapshot.revision.sha256)
+    }
+
     static func matchesCompletedLive(_ revision: TranscriptDocumentRevision, in folder: URL) -> Bool {
         guard let data = try? OwnerOnlyArtifactWriter.readRegularFile(at: folder.appendingPathComponent(markerName),
                                                                       maximumBytes: 2048),

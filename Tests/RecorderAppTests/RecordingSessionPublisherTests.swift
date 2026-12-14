@@ -119,7 +119,8 @@ final class RecordingSessionPublisherTests: XCTestCase {
         item.publishedRecordingName = published.recordingURL.lastPathComponent
         try Data("edited metadata".utf8).write(to: published.folderURL.appendingPathComponent("recording-info.json"))
         try Data("new transcript".utf8).write(to: published.folderURL.appendingPathComponent("transcript.txt"))
-        _ = try await fixture.publisher.validatePublished(item: item, destination: fixture.destination)
+        let verified = try await fixture.publisher.validatePublished(item: item, destination: fixture.destination)
+        XCTAssertEqual(verified.verifiedMediaSHA, DotShareRequest.digest(try Data(contentsOf: published.recordingURL)))
         let repeated = try await fixture.publisher.publish(item: fixture.item, destination: fixture.destination)
         XCTAssertEqual(repeated.folderURL, published.folderURL)
         let original = try Data(contentsOf: published.recordingURL)

@@ -157,6 +157,50 @@ final class TeamsPostMeetingQueueTests: XCTestCase {
         XCTAssertFalse(f.queue.jobIsCurrent(job, in: f.workspace))
     }
 
+    func testMetadataDriftRequiresPublisherDigestForStagingAndManualHandoff() async throws {
+        let f = try PostMeetingFixture()
+        let since = Date().timeIntervalSince1970 - 1
+        var completion = f.completion()
+        completion.verifiedMediaSHA = DotShareRequest.digest(try Data(contentsOf: f.recording))
+        try f.queue.enqueue(completion: completion, workspace: f.workspace, enabled: true,
+                            language: .english, codexSince: since)
+        let job = try XCTUnwrap(f.queue.next(in: f.workspace))
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: f.recording.path)
+        let staged = try TeamsPostMeetingQueue.stageAudio(for: job, in: f.workspace)
+        defer { staged.cleanup() }
+        XCTAssertEqual(try Data(contentsOf: staged.url), Data([1]))
+        let accepted = job.manualAstraDigest(folder: f.folder, recording: f.recording, since: since, codex: since)
+        XCTAssertEqual(accepted, completion.verifiedMediaSHA)
+        XCTAssertNil(job.manualAstraDigest(folder: f.folder, recording: f.recording, since: since + 30, codex: since))
+        XCTAssertNil(job.manualAstraDigest(folder: f.folder, recording: staged.url, since: since, codex: since))
+        // The ASR worker now has a private immutable copy. Metadata changes in
+        // the cloud folder must not invalidate the already-verified input.
+        try FileManager.default.setAttributes([.posixPermissions: 0o640], ofItemAtPath: f.recording.path)
+        try RecordingSessionMetadataStore.save(.init(source: .teamsAutomatic), in: f.folder)
+        let session = RecordingSessionStore.session(for: f.folder, recordingURL: f.recording)
+        let text = "Synthetic Astra after cloud sync"
+        let manifest = TranscriptionPublicationManifest(model: "gpt-6.3-astra", language: "en", chunkCount: 1,
+            responseFormats: ["json"], quality: TranscriptQualityReport(chunks: [], finalText: text), reasoningEffort: "high")
+        _ = try TranscriptionArtifactPublisher().publish(rawText: "raw", finalText: text, manifest: manifest,
+            logEvents: [.started, .completed], sessionFolder: f.folder)
+        let revision = try TeamsPostMeetingTranscriptSource.reviewDocument(in: f.folder).revision
+        let input = try XCTUnwrap(ManualAstraInput(session: session))
+        XCTAssertNotEqual(input.revision, job.recordingRevision)
+        let hash = try input.digest(at: f.recording)
+        try f.queue.rememberManualAstra(session: session, revision: revision, dotSince: since, codexSince: since,
+                                        mediaSHA: hash)
+        let outbox = DotShareOutbox(root: f.root.appendingPathComponent("outbox"))
+        try outbox.setSharingAllowed(true)
+        XCTAssertTrue(try f.queue.reconcileAstra(in: f.workspace, dotSince: since, codexSince: since, store: outbox))
+        let ready = try XCTUnwrap(f.queue.jobs(in: f.workspace).first)
+        XCTAssertEqual(ready.pendingDotSHA, revision.sha256)
+        XCTAssertNotNil(try f.queue.enqueueAstraForDot(ready, workspace: f.workspace, committedSHA: revision.sha256,
+            dotSince: since, codexSince: since, instructions: "Summarise", store: outbox))
+        try Data([2]).write(to: f.recording)
+        XCTAssertThrowsError(try TeamsPostMeetingQueue.stageAudio(for: job, in: f.workspace))
+        XCTAssertThrowsError(try input.digest(at: f.recording))
+    }
+
     func testStagedAudioOwnsPrivateSnapshotAndCleansUp() throws {
         let f = try PostMeetingFixture()
         let payload = Data((0..<(300 * 1024)).map { UInt8(truncatingIfNeeded: $0) })

@@ -18,6 +18,7 @@ final class TranscriptionFeatureModel: ObservableObject {
     private let thirdPartyProcessingAdmission: any ThirdPartyProcessingAdmitting
     let publicationSourceID: UUID
 
+    var onManualAstraCommit: ((RecordingSession, TranscriptDocumentRevision, String?) -> Void)?
     var onStatusMessage: ((String) -> Void)? {
         didSet { coordinator.onStatusMessage = isShutdown ? nil : onStatusMessage }
     }
@@ -87,17 +88,31 @@ final class TranscriptionFeatureModel: ObservableObject {
             onStatusMessage?("Configure and save an AI provider before starting transcription.")
             return
         }
-        coordinator.start(session: session, options: options, admission: thirdPartyProcessingAdmission)
+        let input = options.engine == .codex ? ManualAstraInput(session: session) : nil
+        coordinator.start(session: session, options: options, admission: thirdPartyProcessingAdmission,
+                          onCommittedRevision: { [weak self] revision in
+            guard options.engine == .codex, session.metadata.source == .teamsAutomatic else { return }
+            guard let input, input == ManualAstraInput(session: session) else {
+                self?.onManualAstraCommit?(session, revision, nil)
+                return
+            }
+            Task { @MainActor [weak self] in
+                let url = session.recordingURL
+                let sha = await Task.detached(priority: .utility) { try? input.digest(at: url) }.value
+                self?.onManualAstraCommit?(session, revision, input == ManualAstraInput(session: session) ? sha : nil)
+            }
+        })
     }
 
     func startPostMeeting(session: RecordingSession, job: TeamsPostMeetingJob, workspace: URL,
+                          manualOptions: TranscriptionRequestOptions? = nil,
                           onCommittedRevision: @escaping (TranscriptDocumentRevision) -> Void) {
         guard !isShutdown else { return }
         guard thirdPartyProcessingAdmission.admitThirdPartyProcessing() == .allowed else {
             onStatusMessage?(PrivacyModePolicy.localOnlyMessage)
             return
         }
-        let options = TranscriptionRequestOptions(language: job.language,
+        let options = manualOptions ?? TranscriptionRequestOptions(language: job.language,
                                                   engine: job.codexAuthorization == nil ? .provider : .codex)
         coordinator.start(session: session, options: options, admission: thirdPartyProcessingAdmission,
                           onCommittedRevision: onCommittedRevision) {
@@ -162,6 +177,7 @@ final class TranscriptionFeatureModel: ObservableObject {
     func shutdown() {
         guard !isShutdown else { return }
         isShutdown = true
+        onManualAstraCommit = nil
         coordinator.onStatusMessage = nil
         successfulPublicationToken = nil
         successfulPublicationCallback = nil

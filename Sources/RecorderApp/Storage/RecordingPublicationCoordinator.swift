@@ -25,6 +25,7 @@ struct RecordingPublicationCompleted: Equatable, Sendable {
     let source: RecordingSource
     let health: RecordingHealthReport
     let metadataWarning: String?
+    var verifiedMediaSHA: String? = nil
 }
 
 struct RecordingPublicationPresentation: Equatable, Sendable {
@@ -159,11 +160,46 @@ final class RecordingPublicationCoordinator: RecordingPublicationCoordinating {
         publishPresentation(); wakeWorker()
     }
 
-    func resume() { if loadIfNeeded() { startWorker() }; publishPresentation() }
+    private func canRevalidate(_ item: RecordingPublicationItem) -> Bool {
+        item.state == .needsAttention && item.failureCategory == "invalidSource"
+            && (item.recordingSource == .teamsAutomatic || item.verificationRetries != nil)
+            && completePublication(item)
+    }
+
+    private func completePublication(_ item: RecordingPublicationItem) -> Bool {
+        item.publishedFolderName != nil && item.publishedRecordingName != nil
+            && item.sourceIdentity != nil && item.sourceRootIdentity != nil
+            && item.publishedSourceDevice != nil && item.publishedSourceInode != nil
+            && item.publishedSourceRootDevice != nil && item.publishedSourceRootInode != nil
+            && !items.contains { $0.id != item.id && $0.sessionDirectoryName == item.sessionDirectoryName }
+    }
+
+    // Revalidate the same publication. Never copy over a destination or skip the
+    // publisher's checks when reviving an older, already-renamed recording.
+    private func rearmVerification(legacyOnly: Bool) -> Bool {
+        var changed = false
+        for i in items.indices where canRevalidate(items[i]) && (!legacyOnly || items[i].verificationRetries == nil) {
+            items[i].state = .published
+            items[i].failureCategory = nil
+            items[i].verificationRetries = 0
+            items[i].lastAttemptAt = nil
+            changed = true
+        }
+        return changed
+    }
+
+    func resume() {
+        defer { publishPresentation() }
+        guard loadIfNeeded() else { return }
+        let old = items
+        if rearmVerification(legacyOnly: true), !persist() { items = old; return }
+        startWorker()
+    }
 
     func retryNow() {
         guard loadIfNeeded() else { publishPresentation(); return }
         let old = items
+        _ = rearmVerification(legacyOnly: false)
         for index in items.indices where canRetryRecoveryMetadata(items[index]) {
             _ = RecordingPublicationManifestStore.resumeInterruptedCapture(&items[index], in: pendingStore)
         }
@@ -267,7 +303,7 @@ final class RecordingPublicationCoordinator: RecordingPublicationCoordinating {
                 try pendingStore.removeRetainedSession(session)
             }
             guard current(workerGeneration) else { return }
-            let completed = RecordingPublicationCompleted(itemID: item.id, destinationIdentity: item.destinationIdentity, folderURL: validated.folderURL, recordingURL: validated.folderURL.appendingPathComponent(recording).standardizedFileURL, workspaceFence: .init(revision: item.workspaceFenceRevision), source: item.recordingSource, health: item.health, metadataWarning: item.metadataWarning)
+            let completed = RecordingPublicationCompleted(itemID: item.id, destinationIdentity: item.destinationIdentity, folderURL: validated.folderURL, recordingURL: validated.folderURL.appendingPathComponent(recording).standardizedFileURL, workspaceFence: .init(revision: item.workspaceFenceRevision), source: item.recordingSource, health: item.health, metadataWarning: item.metadataWarning, verifiedMediaSHA: validated.verifiedMediaSHA)
             if !deliveredIDs.contains(item.id), let onCompleted {
                 do {
                     try onCompleted(completed)
@@ -287,6 +323,9 @@ final class RecordingPublicationCoordinator: RecordingPublicationCoordinating {
             guard current(workerGeneration) else { return }
             if case RecordingPublicationError.destinationUnavailable = error {
                 _ = recordPublishedDestinationUnavailable(item.id)
+            } else if completePublication(item), let failure = error as? RecordingPublicationError,
+                      [.verificationMismatch, .unsafeEntry, .invalidMedia, .invalidSource].contains(failure) {
+                recordVerificationFailure(item.id)
             } else if isTerminalPublicationError(error) {
                 _ = recordFailure(item.id, error: error)
             } else {
@@ -330,6 +369,19 @@ final class RecordingPublicationCoordinator: RecordingPublicationCoordinating {
         publishPresentation()
         return true
     }
+    private func recordVerificationFailure(_ id: UUID) {
+        guard let index = items.firstIndex(where: { $0.id == id }) else { return }
+        let old = items[index]
+        let count = old.verificationRetries ?? 0
+        let retry = count < 3
+        items[index].verificationRetries = retry ? count + 1 : count
+        items[index].state = retry ? .published : .needsAttention
+        items[index].failureCategory = retry ? "transient" : "invalidSource"
+        items[index].lastAttemptAt = Date()
+        if !persist() { items[index] = old }
+        publishPresentation()
+    }
+
     private func recordPublishedTransient(_ id: UUID) -> Bool {
         guard let index = items.firstIndex(where: { $0.id == id }) else { return false }
         let old = items[index]
@@ -359,7 +411,10 @@ final class RecordingPublicationCoordinator: RecordingPublicationCoordinating {
         return deadlines.min()
     }
     private func isEligible(_ item: RecordingPublicationItem, now: Date) -> Bool { guard let last = item.lastAttemptAt else { return true }; return now.timeIntervalSince(last) >= retryDelay(for: item) }
-    private func retryDelay(for item: RecordingPublicationItem) -> TimeInterval { retryDelays[min(max(item.attemptCount - 1, 0), retryDelays.count - 1)] }
+    private func retryDelay(for item: RecordingPublicationItem) -> TimeInterval {
+        let attempt = max(item.attemptCount, item.verificationRetries ?? 0)
+        return retryDelays[min(max(attempt - 1, 0), retryDelays.count - 1)]
+    }
     private func isTerminalPublicationError(_ error: Error) -> Bool {
         switch error as? RecordingPublicationError {
         case .some(.invalidSource), .some(.unsafeEntry), .some(.invalidMedia), .some(.verificationMismatch), .some(.destinationCollision), .some(.directorySyncUnsupported): return true
@@ -406,6 +461,10 @@ final class RecordingPublicationCoordinator: RecordingPublicationCoordinating {
             return .init(id: item.id, source: item.recordingSource, createdAt: item.createdAt, state: .needsAttention,
                          safeStatusText: "The destination cannot confirm durable storage. Local recording retained. Retry when the destination supports directory sync.",
                          canRetry: true)
+        }
+        if canRevalidate(item) {
+            return .init(id: item.id, source: item.recordingSource, createdAt: item.createdAt, state: .needsAttention,
+                         safeStatusText: "Could not verify the saved copy. Original retained. Retry verification.", canRetry: true)
         }
         let needsAttention = item.sourceIdentity == nil || item.sourceRootIdentity == nil || item.state == .needsAttention
         if needsAttention {

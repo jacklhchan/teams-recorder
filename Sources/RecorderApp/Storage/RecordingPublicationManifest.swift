@@ -25,6 +25,8 @@ struct RecordingPublicationItem: Codable, Equatable, Identifiable, Sendable {
     var attemptCount: Int
     var state: RecordingPublicationState
     var failureCategory: String?
+    // Nil also identifies legacy publications not yet rechecked by the new policy.
+    var verificationRetries: Int? = nil
     /// Names are persisted rather than reconstructed from a URL after rename.
     var publishedFolderName: String? = nil
     var publishedRecordingName: String? = nil

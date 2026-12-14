@@ -198,7 +198,7 @@ struct PostMeetingSettingsControls: View {
                     ))
                     .disabled(model.privacyModeEnabled && model.autoDotSince == nil)
                     .accessibilityIdentifier("recorder.teams.post-meeting.dot.auto")
-                    Text("只限啟用後開始嘅新 Teams 自動錄音。會議名、時間、指示同 Astra 會後稿會自動排隊，毋須逐場確認。關閉後停止新增，私隱模式會暫停讀取。")
+                    Text("只限啟用後開始嘅新 Teams 自動錄音。自動或手動完成 Astra 轉錄後，會議名、時間、指示同原版會後稿會自動排隊一次。關閉後停止新增，私隱模式會暫停讀取。")
                         .font(.caption).foregroundStyle(.secondary)
                     Text("Uses your ChatGPT login and keeps a separate post-call transcript. Privacy Mode pauses uploads.")
                         .font(.caption).foregroundStyle(.secondary)

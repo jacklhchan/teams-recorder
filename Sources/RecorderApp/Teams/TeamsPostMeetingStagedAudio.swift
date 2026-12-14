@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 
@@ -7,6 +8,10 @@ struct PostMeetingAudioRevision: Codable, Equatable, Sendable {
     let modifiedNanoseconds: Int
     let changedSeconds: Int
     let changedNanoseconds: Int
+
+    func sameSizeAndModification(as other: Self) -> Bool {
+        size == other.size && modifiedSeconds == other.modifiedSeconds && modifiedNanoseconds == other.modifiedNanoseconds
+    }
 
     init(_ info: stat) {
         size = info.st_size
@@ -109,7 +114,9 @@ extension TeamsPostMeetingQueue {
         guard fstat(workspaceFD, &rootInfo) == 0, PostMeetingFileIdentity(rootInfo, kind: S_IFDIR) == job.workspaceIdentity,
               fstat(folderFD, &folderInfo) == 0, PostMeetingFileIdentity(folderInfo, kind: S_IFDIR) == job.folderIdentity,
               fstat(audio, &audioInfo) == 0, PostMeetingFileIdentity(audioInfo, kind: S_IFREG) == job.recordingIdentity,
-              PostMeetingAudioRevision(audioInfo) == revision else { throw StagingError.sourceChanged }
+              PostMeetingAudioRevision(audioInfo).sameSizeAndModification(as: revision) else { throw StagingError.sourceChanged }
+        let current = PostMeetingAudioRevision(audioInfo)
+        guard current == revision || job.verifiedMediaSHA != nil else { throw StagingError.sourceChanged }
 
         let staged = try TeamsPostMeetingStagedAudio(under: temporaryRoot, fileExtension: job.recordingURL.pathExtension)
         do {
@@ -118,7 +125,7 @@ extension TeamsPostMeetingQueue {
             guard output >= 0 else { throw StagingError.copyFailed }
             let count: Int64
             do {
-                count = try copyAudio(from: audio, to: output, size: revision.size, checkCancellation: checkCancellation)
+                count = try copyAudio(from: audio, to: output, size: revision.size, expectedSHA: job.verifiedMediaSHA, checkCancellation: checkCancellation)
             } catch {
                 close(output)
                 throw error
@@ -126,13 +133,13 @@ extension TeamsPostMeetingQueue {
             guard close(output) == 0 else { throw StagingError.copyFailed }
             try checkCancellation()
             guard count == revision.size,
-                  fstat(audio, &audioInfo) == 0, PostMeetingAudioRevision(audioInfo) == revision,
+                  fstat(audio, &audioInfo) == 0, PostMeetingAudioRevision(audioInfo) == current,
                   lstat(root.path, &rootInfo) == 0, PostMeetingFileIdentity(rootInfo, kind: S_IFDIR) == job.workspaceIdentity,
                   fstatat(workspaceFD, folderName, &folderInfo, AT_SYMLINK_NOFOLLOW) == 0,
                   PostMeetingFileIdentity(folderInfo, kind: S_IFDIR) == job.folderIdentity,
                   fstatat(folderFD, mediaName, &audioInfo, AT_SYMLINK_NOFOLLOW) == 0,
                   PostMeetingFileIdentity(audioInfo, kind: S_IFREG) == job.recordingIdentity,
-                  PostMeetingAudioRevision(audioInfo) == revision else { throw StagingError.sourceChanged }
+                  PostMeetingAudioRevision(audioInfo) == current else { throw StagingError.sourceChanged }
             return staged
         } catch {
             staged.cleanup()
@@ -141,9 +148,10 @@ extension TeamsPostMeetingQueue {
     }
 
     private nonisolated static func copyAudio(
-        from input: Int32, to output: Int32, size: Int64, checkCancellation: () throws -> Void
+        from input: Int32, to output: Int32, size: Int64, expectedSHA: String?, checkCancellation: () throws -> Void
     ) throws -> Int64 {
         var buffer = [UInt8](repeating: 0, count: 128 * 1024)
+        var digest = SHA256()
         var total: Int64 = 0
         while total < size {
             try checkCancellation()
@@ -151,6 +159,7 @@ extension TeamsPostMeetingQueue {
             let count = Darwin.read(input, &buffer, capacity)
             if count < 0 && errno == EINTR { continue }
             guard count > 0 else { throw StagingError.sourceChanged }
+            if expectedSHA != nil { digest.update(data: buffer.prefix(count)) }
             try buffer.withUnsafeBytes { bytes in
                 var offset = 0
                 while offset < count {
@@ -161,6 +170,9 @@ extension TeamsPostMeetingQueue {
                 }
             }
             total += Int64(count)
+        }
+        if let expectedSHA, digest.finalize().map({ String(format: "%02x", $0) }).joined() != expectedSHA {
+            throw StagingError.sourceChanged
         }
         return total
     }

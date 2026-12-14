@@ -156,8 +156,10 @@ final class AppModel: ObservableObject {
     }
     private let postMeetingQueue: TeamsPostMeetingQueue
     private var postMeetingRunning: TeamsPostMeetingJob?
+    private var reportedProcessingFailures = Set<UUID>()
     private var postMeetingCommittedRevision: TranscriptDocumentRevision?
     private var postMeetingTask: Task<Void, Never>?
+    private var receiptMonitor: Task<Void, Never>?
     private var confirmingPostMeeting: Set<UUID> = []
 
     let captions: MeetingCaptions
@@ -762,8 +764,21 @@ final class AppModel: ObservableObject {
                 self?.objectWillChange.send()
             }
             .store(in: &cancellables)
+        self.transcriptionFeature.onManualAstraCommit = { [weak self] session, revision, sha in
+            guard let self, self.autoDotSince != nil else { return }
+            guard let sha else {
+                self.statusMessage = "Audio verification failed. Automatic Dot sharing was stopped."
+                self.reportProcessingFailure(self.postMeetingJobs.first { $0.folderURL.path == session.folderURL.path }?.id ?? UUID())
+                return
+            }
+            self.manualAstraCommitted(session: session, revision: revision, mediaSHA: sha)
+        }
         self.transcriptionFeature.onStatusMessage = { [weak self] message in
             self?.statusMessage = message
+            if let self, self.lastTranscriptionDidFail, let failed = self.lastTranscriptionSessionID,
+               let job = self.postMeetingJobs.first(where: { $0.folderURL == failed && $0.dotRequestID == nil }) {
+                self.reportProcessingFailure(job.id)
+            }
             self?.schedulePostMeetingWork()
         }
         let retainedFeatureBoundaries = PRBFeatureBoundaries(
@@ -813,7 +828,11 @@ final class AppModel: ObservableObject {
             self?.projectRecordingPublicationStatus(presentation)
         }
         self.recordingPublicationCoordinator.onRecoveryCenterSnapshotChange = { [weak self] snapshot in
-            self?.recoveryCenterSnapshot = snapshot
+            guard let self else { return }
+            self.recoveryCenterSnapshot = snapshot
+            for item in snapshot.items where item.source == .teamsAutomatic && item.state == .needsAttention {
+                self.reportProcessingFailure(item.id)
+            }
         }
         self.recordingPublicationCoordinator.onCompleted = { [weak self] completion in
             try self?.acceptRecordingPublicationCompletion(completion)
@@ -858,6 +877,7 @@ final class AppModel: ObservableObject {
         refreshPostMeetingJobs()
         schedulePostMeetingWork()
         dotSharingFeature.start()
+        monitorDotFailures()
         installTeamsApplicationLifecycleMonitoring()
         do {
             try LegacyTeamsIntegrationCleaner(
@@ -1116,6 +1136,7 @@ final class AppModel: ObservableObject {
         guard !isShutDown else { return }
         isShutDown = true
         postMeetingTask?.cancel()
+        receiptMonitor?.cancel()
         if let id = notesRunningID { cancelTeamsNotes(id) }
         if !recorder.isRecording && !recorder.isStopping { captureLifecycleTask?.cancel() }
         testRecordingStopTask?.cancel()
@@ -2595,6 +2616,18 @@ final class AppModel: ObservableObject {
             statusMessage = "The recording is no longer available."
             return
         }
+        // Use a verified private snapshot for an eligible manual Teams run,
+        // just as for automatic transcription. Preserve the chosen language.
+        if options.engine == .codex, let since = autoDotSince, let codex = codexPostCallSince,
+           let job = postMeetingJobs.first(where: { $0.folderURL.path == session.folderURL.path }),
+           let digest = job.manualAstraDigest(folder: session.folderURL, recording: session.recordingURL,
+                                              since: since, codex: codex) {
+            transcriptionFeature.startPostMeeting(session: session, job: job, workspace: outputFolder,
+                                                   manualOptions: options) { [weak self] revision in
+                self?.manualAstraCommitted(session: session, revision: revision, mediaSHA: digest)
+            }
+            return
+        }
         transcriptionFeature.start(
             session: session,
             providerIsConfigured: aiProviderSettingsModel.hasSavedProfile,
@@ -3106,16 +3139,21 @@ final class AppModel: ObservableObject {
                     codexSince: codexPostCallSince)
             } catch {
                 statusMessage = error.localizedDescription
+                reportProcessingFailure(completion.itemID)
                 throw error
             }
         }
         let autoplayIntent = testRecordingAutoplayIntents.removeValue(forKey: completion.itemID)
-        guard completion.destinationIdentity == recordingDestinationIdentity,
-              completion.workspaceFence == workspacePublicationFence else { return }
-        if teamsPostMeetingEnabled, completion.source == .teamsAutomatic {
+        guard completion.destinationIdentity == recordingDestinationIdentity else { return }
+        // A recovered job can have an older UI fence. Process only the current
+        // workspace's validated queue, still fencing the UI and autoplay below.
+        if teamsPostMeetingEnabled, completion.source == .teamsAutomatic,
+           completion.folderURL.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL.path ==
+               outputFolder.resolvingSymlinksInPath().standardizedFileURL.path {
             refreshPostMeetingJobs()
             schedulePostMeetingWork()
         }
+        guard completion.workspaceFence == workspacePublicationFence else { return }
         prbFeatureBridge?.recordingDidFinalize(.init(
             finalizationID: completion.itemID,
             folder: RecordingLibraryURLIdentity.normalized(completion.folderURL),
@@ -3575,6 +3613,7 @@ extension AppModel {
         try postMeetingQueue.setStage(stage, for: job.id, in: outputFolder, errorMessage: message,
                                       queuedNotes: stage == .ready ? queuedNotes(for: job, committed: committed) : nil,
                                       pendingDotSHA: autoDot ? committed?.sha256 : nil)
+        if stage == .needsAttention { reportProcessingFailure(job.id) }
         refreshPostMeetingJobs()
     }
 
@@ -3586,6 +3625,47 @@ extension AppModel {
         catch { statusMessage = error.localizedDescription }
     }
 
+    private func monitorDotFailures() {
+        guard dotSharingFeature.pluginHandoffAvailable else { return }
+        receiptMonitor = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                guard self != nil else { return }
+                await self?.checkDotFailures()
+                do { try await Task.sleep(for: .seconds(60)) } catch { return }
+            }
+        }
+    }
+
+    private func checkDotFailures() async {
+        guard defaults.bool(forKey: RecordingAlerts.key), !privacyModeEnabled else { return }
+        let ids = postMeetingJobs.compactMap { $0.dotRequestID }
+        guard !ids.isEmpty else { return }
+        let store = dotSharingFeature.store
+        let failed = await Task.detached(priority: .utility) { try? store.failedRequests(ids: ids) }.value
+        guard !isShutDown, !privacyModeEnabled, let failed, !failed.isEmpty else { return }
+        for job in postMeetingJobs {
+            if let id = job.dotRequestID, failed.contains(id) { reportProcessingFailure(job.id) }
+        }
+    }
+
+    private func reportProcessingFailure(_ id: UUID) {
+        guard reportedProcessingFailures.insert(id).inserted else { return }
+        RecordingAlerts.notifyPostMeetingFailure(id: id, defaults: defaults)
+    }
+
+    func manualAstraCommitted(session: RecordingSession, revision: TranscriptDocumentRevision, mediaSHA: String? = nil) {
+        guard !isShutDown, teamsPostMeetingEnabled, let since = autoDotSince, let codex = codexPostCallSince,
+              privacyModePolicy.admitThirdPartyProcessing() == .allowed else { return }
+        do {
+            try postMeetingQueue.rememberManualAstra(session: session, revision: revision,
+                dotSince: since, codexSince: codex, mediaSHA: mediaSHA)
+            schedulePostMeetingWork()
+        } catch {
+            statusMessage = "Could not save the Astra handoff. Check the Dot queue."
+            reportProcessingFailure(UUID())
+        }
+    }
+
     private func schedulePostMeetingWork() {
         guard !isShutDown, postMeetingTask == nil,
               postMeetingRunning != nil || (teamsPostMeetingEnabled && !postMeetingJobs.isEmpty) else { return }
@@ -3593,7 +3673,10 @@ extension AppModel {
             guard let self, !Task.isCancelled else { return }
             self.postMeetingTask = nil
             do { try self.advancePostMeetingWork() }
-            catch { self.statusMessage = error.localizedDescription }
+            catch {
+                self.statusMessage = error.localizedDescription
+                if let id = self.postMeetingJobs.first?.id { self.reportProcessingFailure(id) }
+            }
         }
     }
 
@@ -3613,18 +3696,38 @@ extension AppModel {
                 try changePostMeetingStage(.needsAttention, running, message: lastTranscriptionStatus)
             }
         }
-        if autoDotSince != nil, privacyModePolicy.admitThirdPartyProcessing() == .allowed {
+        if let since = autoDotSince, let codex = codexPostCallSince,
+           privacyModePolicy.admitThirdPartyProcessing() == .allowed {
+            do {
+                if try postMeetingQueue.reconcileAstra(in: outputFolder, dotSince: since,
+                        codexSince: codex, store: dotSharingFeature.store) {
+                    let previous = Set(postMeetingJobs.filter { $0.stage == .needsAttention }.map(\.id))
+                    refreshPostMeetingJobs()
+                    for job in postMeetingJobs where job.stage == .needsAttention && !previous.contains(job.id) {
+                        reportProcessingFailure(job.id)
+                    }
+                }
+            } catch {
+                statusMessage = "Could not verify the Astra handoff. Check the Dot queue."
+                if let id = postMeetingJobs.first?.id { reportProcessingFailure(id) }
+            }
             for job in postMeetingJobs where job.stage == .ready && job.pendingDotSHA != nil {
                 do {
                     guard let digest = job.pendingDotSHA, let id = try postMeetingQueue.enqueueAstraForDot(
                         job, workspace: outputFolder, committedSHA: digest, dotSince: autoDotSince,
                         codexSince: codexPostCallSince, instructions: housekeepingInstructions, store: dotSharingFeature.store)
-                    else { continue }
+                    else {
+                        if job.codexAuthorization == codex && job.meetingStart.timeIntervalSince1970 >= since {
+                            reportProcessingFailure(job.id)
+                        }
+                        continue
+                    }
                     try postMeetingQueue.recordDotRequest(id, for: job, in: outputFolder)
                     refreshPostMeetingJobs()
                     statusMessage = "Astra transcript queued for Your dot."
                 } catch {
                     refreshPostMeetingJobs()
+                    reportProcessingFailure(job.id)
                     statusMessage = "Could not verify Your dot queue status. Check the outbox before resending."
                 }
             }

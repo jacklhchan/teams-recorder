@@ -320,8 +320,48 @@ final class RecordingPublicationCoordinatorTests: XCTestCase {
         XCTAssertLessThan(fixture.publisher.attemptCount, 4)
     }
 
+    func testRecheckOfPublishedCopyResumesOnceWithoutRepublishing() async throws {
+        let f = try CoordinatorFixture(manifestState: .published, retryDelays: [0.01])
+        f.publisher.validationErrors = [.verificationMismatch, .verificationMismatch]
+        f.coordinator.resume()
+        await f.waitForIdle()
+        XCTAssertEqual(f.publisher.validationIDs.count, 3)
+        XCTAssertTrue(f.publisher.publishedIDs.isEmpty)
+        XCTAssertEqual(f.completions.values.count, 1)
+        XCTAssertFalse(f.sourceExists)
+    }
+
+    func testRecoveryOfPreviouslyPublishedInvalidSourceRequiresRevalidation() async throws {
+        let f = try CoordinatorFixture(manifestState: .needsAttention, publishedEvidence: true, source: .teamsAutomatic)
+        var item = try XCTUnwrap(f.persistedItems.first)
+        item.failureCategory = "invalidSource"
+        try f.manifest.save([item])
+        f.coordinator.resume()
+        await f.waitForIdle()
+        XCTAssertEqual(f.publisher.validationIDs, [item.id])
+        XCTAssertTrue(f.publisher.publishedIDs.isEmpty)
+        XCTAssertEqual(f.completions.values.count, 1)
+        XCTAssertTrue(f.persistedItems.isEmpty)
+    }
+
+    func testPersistentVerificationMismatchStopsRetryingAndRetainsOriginal() async throws {
+        let f = try CoordinatorFixture(manifestState: .published, retryDelays: [0.01])
+        f.publisher.validationError = .verificationMismatch
+        f.coordinator.resume()
+        await f.waitForIdle()
+        XCTAssertEqual(f.publisher.validationIDs.count, 4)
+        XCTAssertTrue(f.sourceExists)
+        XCTAssertTrue(f.completions.values.isEmpty)
+        XCTAssertEqual(f.coordinator.presentation.needsAttentionCount, 1)
+        XCTAssertEqual(f.coordinator.recoveryCenterSnapshot.items.first?.canRetry, true)
+        f.publisher.validationError = nil
+        f.coordinator.retryNow()
+        await f.waitForIdle()
+        XCTAssertEqual(f.completions.values.count, 1)
+    }
+
     func testPublishedValidationFailureNeedsAttentionBeforeCallbackOrDelete() async throws {
-        let fixture = try CoordinatorFixture(manifestState: .published)
+        let fixture = try CoordinatorFixture(manifestState: .published, retryDelays: [0.01])
         fixture.publisher.validationError = .verificationMismatch
         fixture.coordinator.resume()
         await fixture.waitForIdle()
@@ -704,7 +744,7 @@ private final class CoordinatorFixture {
 
     var persistedItems: [RecordingPublicationItem] { (try? manifest.loadOrRebuild(from: pending)) ?? [] }
 
-    init(destinationAvailable: Bool = true, manifestState: RecordingPublicationState? = nil, publishedEvidence: Bool = false, publisherError: RecordingPublicationError? = nil, publisherErrors: [RecordingPublicationError] = [], retryDelays: [TimeInterval] = [0]) throws {
+    init(destinationAvailable: Bool = true, manifestState: RecordingPublicationState? = nil, publishedEvidence: Bool = false, publisherError: RecordingPublicationError? = nil, publisherErrors: [RecordingPublicationError] = [], retryDelays: [TimeInterval] = [0], source: RecordingSource = .manual) throws {
         temporaryRoot = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         let root = temporaryRoot.appendingPathComponent("pending", isDirectory: true)
         pending = RecordingPendingStore(root: root)
@@ -723,7 +763,7 @@ private final class CoordinatorFixture {
         if let manifestState {
             let session = try pending.openSession(for: name)
             let hasPublishedEvidence = manifestState == .published || publishedEvidence
-            try manifest.save([.init(id: request.id, sessionDirectoryName: name, destinationIdentity: identity, workspaceFenceRevision: 3, recordingSource: .manual, health: .init(), metadataWarning: nil, sourceIdentity: session.identity, sourceRootIdentity: session.rootIdentity, createdAt: Date(), lastAttemptAt: nil, attemptCount: 0, state: manifestState, failureCategory: publishedEvidence ? "transient" : nil, publishedFolderName: hasPublishedEvidence ? "meeting" : nil, publishedRecordingName: hasPublishedEvidence ? "recording.m4a" : nil, publishedSourceDevice: hasPublishedEvidence ? session.identity.device : nil, publishedSourceInode: hasPublishedEvidence ? session.identity.inode : nil, publishedSourceRootDevice: hasPublishedEvidence ? session.rootIdentity.device : nil, publishedSourceRootInode: hasPublishedEvidence ? session.rootIdentity.inode : nil)])
+            try manifest.save([.init(id: request.id, sessionDirectoryName: name, destinationIdentity: identity, workspaceFenceRevision: 3, recordingSource: source, health: .init(), metadataWarning: nil, sourceIdentity: session.identity, sourceRootIdentity: session.rootIdentity, createdAt: Date(), lastAttemptAt: nil, attemptCount: 0, state: manifestState, failureCategory: publishedEvidence ? "transient" : nil, publishedFolderName: hasPublishedEvidence ? "meeting" : nil, publishedRecordingName: hasPublishedEvidence ? "recording.m4a" : nil, publishedSourceDevice: hasPublishedEvidence ? session.identity.device : nil, publishedSourceInode: hasPublishedEvidence ? session.identity.inode : nil, publishedSourceRootDevice: hasPublishedEvidence ? session.rootIdentity.device : nil, publishedSourceRootInode: hasPublishedEvidence ? session.rootIdentity.inode : nil)])
         } else {
             try manifest.save([])
         }

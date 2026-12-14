@@ -118,10 +118,14 @@ struct DotShareDraft: Identifiable {
     }
 
     static func recordingStart(for session: RecordingSession, timeZoneID: String) -> Date? {
-        guard session.metadata.source != .imported,
-              session.folderURL.lastPathComponent.hasPrefix("meeting-"),
+        guard session.metadata.source != .imported else { return nil }
+        return recordingStart(folder: session.folderURL, timeZoneID: timeZoneID)
+    }
+
+    static func recordingStart(folder: URL, timeZoneID: String) -> Date? {
+        guard folder.lastPathComponent.hasPrefix("meeting-"),
               let zone = TimeZone(identifier: timeZoneID) else { return nil }
-        let name = session.folderURL.lastPathComponent
+        let name = folder.lastPathComponent
         let stamp = String(name.dropFirst("meeting-".count).prefix(17))
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")

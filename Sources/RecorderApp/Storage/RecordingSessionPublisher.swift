@@ -10,6 +10,7 @@ struct RecordingPublicationSuccess: Equatable, Sendable {
     let sourceInode: Int64
     let sourceRootDevice: Int64
     let sourceRootInode: Int64
+    var verifiedMediaSHA: String? = nil
 }
 
 enum RecordingPublicationError: Error, Equatable, Sendable {
@@ -324,7 +325,7 @@ struct RecordingSessionPublisher: RecordingSessionPublishing, @unchecked Sendabl
             }
             try confirmDurability(marker: marker, folder: folder, parent: destinationFD)
             let folderURL = destination.url.appendingPathComponent(folderName, isDirectory: true).standardizedFileURL
-            return .init(itemID: item.id, folderURL: folderURL, recordingURL: folderURL.appendingPathComponent(recordingName).standardizedFileURL, sourceDevice: 0, sourceInode: 0, sourceRootDevice: 0, sourceRootInode: 0)
+            return .init(itemID: item.id, folderURL: folderURL, recordingURL: folderURL.appendingPathComponent(recordingName).standardizedFileURL, sourceDevice: 0, sourceInode: 0, sourceRootDevice: 0, sourceRootInode: 0, verifiedMediaSHA: marker.version == 2 ? marker.media?.sha256 : nil)
         }
     }
 

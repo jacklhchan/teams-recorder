@@ -4,6 +4,20 @@ import XCTest
 @testable import RecorderApp
 
 final class DotTranscriptSharingTests: XCTestCase {
+    func testOnlyTerminalDotReceiptFailuresTriggerProcessingAlert() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = DotShareOutbox(root: root)
+        let initial = try store.enqueue(request())
+        XCTAssertTrue(try store.failedRequests(ids: [initial.id]).isEmpty)
+        let failure = DotShareReceipt(id: initial.id, meetingTitle: initial.meetingTitle,
+            meetingStartedAt: initial.meetingStartedAt, state: .failed, attempts: 6, message: "Failure")
+        let url = root.appendingPathComponent("receipts/").appendingPathComponent(initial.id + ".json")
+        try JSONEncoder().encode(failure).write(to: url)
+        XCTAssertEqual(try store.failedRequests(ids: [initial.id]), [initial.id])
+        XCTAssertTrue(try store.failedRequests(ids: []).isEmpty)
+    }
+
     @MainActor
     func testAstraOnlyRejectsUnverifiedTextInBothHandoffRoutes() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

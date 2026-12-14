@@ -343,6 +343,13 @@ enum TranscriptionStateStore {
 
 enum TranscriptDocumentStore {
     static let liveDraftName = "Live Transcript.txt"
+    static let liveFinalName = "Live Transcript - Final.txt"
+
+    // Keep live text out of resolvedURL: publication, sharing and editing use the post-call file.
+    static func liveFinalURL(in folder: URL) -> URL? {
+        firstExisting([liveFinalName], in: folder)
+    }
+
     static let editedDraftName = "Live Transcript - Edited.txt"
 
     static func editedDraftURL(in folder: URL) -> URL? {

@@ -6,9 +6,10 @@ struct TranscriptionRequestDraft: Identifiable, Equatable {
     let sessionName: String
     var language: MeetingLanguage = .cantonese
     var prompt = ""
+    var engine: PostCallEngine = .provider
 
     var options: TranscriptionRequestOptions {
-        .init(language: language, prompt: prompt)
+        .init(language: language, prompt: prompt, engine: engine)
     }
 
 }
@@ -31,6 +32,15 @@ struct TranscriptionRequestSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Transcribe \(draft.sessionName)").font(.headline)
+            Picker("Post-call transcription", selection: $draft.engine) {
+                ForEach(PostCallEngine.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+            }
+            .pickerStyle(.menu)
+            .accessibilityIdentifier("recorder.post-call.engine")
+            Text(draft.engine == .codex
+                 ? "Send this recording’s audio and optional prompt to Codex using your ChatGPT login. The live transcript stays separate."
+                 : "Send audio to your saved provider. The live transcript stays separate.")
+                .font(.callout).foregroundStyle(.secondary)
             Picker("Language", selection: $draft.language) {
                 ForEach(MeetingLanguage.allCases, id: \.rawValue) {
                     Text($0.displayName).tag($0)

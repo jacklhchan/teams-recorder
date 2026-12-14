@@ -136,6 +136,8 @@ final class AppModel: ObservableObject {
     @Published private(set) var teamsScreenCaptureCandidates: [TeamsWindowDescriptor] = []
 
     @Published private(set) var teamsPostMeetingEnabled: Bool
+    @Published private(set) var codexPostCallSince: Double?
+    var codexPostCallEnabled: Bool { codexPostCallSince != nil }
     @Published private(set) var postMeetingJobs: [TeamsPostMeetingJob] = []
     @Published var housekeepingInstructions: String {
         didSet { defaults.set(housekeepingInstructions, forKey: "teamsHousekeepingInstructions") }
@@ -532,6 +534,8 @@ final class AppModel: ObservableObject {
         silenceReminderMinutes = defaults.integer(forKey: "silenceReminderMinutes") == 10 ? 10 : 5
         silenceAutoStopEnabled = defaults.bool(forKey: "silenceAutoStopEnabled")
         teamsPostMeetingEnabled = defaults.bool(forKey: "teamsPostMeetingEnabled")
+        let codexSince = defaults.double(forKey: "teamsCodexPostCallSince")
+        codexPostCallSince = defaults.bool(forKey: "teamsPostMeetingEnabled") && codexSince > 0 ? codexSince : nil
         autoTeamsNotesEnabled = defaults.bool(forKey: "teamsPostMeetingEnabled") && defaults.bool(forKey: "teamsAutoNotesEnabled")
         teamsNotesTemplate = defaults.string(forKey: "teamsNotesTemplate").flatMap(TeamsNotesTemplate.init(rawValue:)) ?? .internalMeeting
         housekeepingInstructions = defaults.string(forKey: "teamsHousekeepingInstructions")
@@ -2629,7 +2633,8 @@ final class AppModel: ObservableObject {
         }
         transcriptionRequestDraft = .init(
             sessionID: session.id,
-            sessionName: session.displayName
+            sessionName: session.displayName,
+            engine: codexPostCallEnabled || !aiProviderSettingsModel.hasSavedProfile ? .codex : .provider
         )
     }
 
@@ -3092,7 +3097,8 @@ final class AppModel: ObservableObject {
             do {
                 _ = try postMeetingQueue.enqueue(completion: completion,
                     workspace: completion.folderURL.deletingLastPathComponent(), enabled: true,
-                    language: captions.selectedLanguage, enabledSince: enabledSince)
+                    language: captions.selectedLanguage, enabledSince: enabledSince,
+                    codexSince: codexPostCallSince)
             } catch {
                 statusMessage = error.localizedDescription
                 throw error
@@ -3503,12 +3509,30 @@ private enum StorageCapacityCheck: Sendable {
 }
 
 extension AppModel {
+    func setCodexPostCallEnabled(_ enabled: Bool) {
+        guard enabled != codexPostCallEnabled else { return }
+        if enabled {
+            guard teamsPostMeetingEnabled, !privacyModeEnabled else { return }
+            let since = Date().timeIntervalSince1970
+            defaults.set(since, forKey: "teamsCodexPostCallSince")
+            codexPostCallSince = since
+        } else {
+            if postMeetingRunning?.codexAuthorization != nil { pauseRunningPostMeeting() }
+            // A delayed publication from the previous mode cannot switch destinations.
+            defaults.set(Date(), forKey: "teamsPostMeetingEnabledSince")
+            defaults.removeObject(forKey: "teamsCodexPostCallSince")
+            codexPostCallSince = nil
+        }
+        schedulePostMeetingWork()
+    }
+
     func setTeamsPostMeetingEnabled(_ enabled: Bool) {
         guard enabled != teamsPostMeetingEnabled else { return }
         if enabled {
             defaults.set(Date(), forKey: "teamsPostMeetingEnabledSince")
         } else {
             pauseRunningPostMeeting()
+            setCodexPostCallEnabled(false)
             setAutoTeamsNotesEnabled(false)
             if let id = notesRunningID { cancelTeamsNotes(id) }
         }
@@ -3558,7 +3582,8 @@ extension AppModel {
             guard transcribingSessionID != running.folderURL else { return }
             postMeetingRunning = nil
             if postMeetingQueue.jobIsCurrent(running, in: outputFolder),
-               TeamsPostMeetingTranscriptSource.resolve(in: running.folderURL) != .missing {
+               TeamsPostMeetingTranscriptSource.resolve(in: running.folderURL) == .canonical,
+               running.codexAuthorization == nil || postMeetingCommittedRevision != nil {
                 try changePostMeetingStage(.ready, running, committed: postMeetingCommittedRevision)
             } else if privacyModePolicy.isEnabled {
                 try changePostMeetingStage(.pending, running)
@@ -3571,8 +3596,15 @@ extension AppModel {
                 try changePostMeetingStage(.needsAttention, job, message: "The original recording is no longer available.")
                 continue
             }
-            if TeamsPostMeetingTranscriptSource.resolve(in: job.folderURL) != .missing {
+            let source = TeamsPostMeetingTranscriptSource.resolve(in: job.folderURL)
+            if source == .canonical || (job.codexAuthorization == nil && source == .completedLive) {
                 try changePostMeetingStage(.ready, job)
+                continue
+            }
+            if let authorization = job.codexAuthorization,
+               authorization != codexPostCallSince || job.meetingStart.timeIntervalSince1970 < authorization ||
+               job.createdAt.timeIntervalSince1970 < authorization {
+                try changePostMeetingStage(.needsAttention, job, message: "Codex permission changed. Use Transcribe in Recordings for this meeting.")
                 continue
             }
             guard !privacyModePolicy.isEnabled, transcribingSessionID == nil,
@@ -3607,7 +3639,7 @@ extension AppModel {
     func postMeetingTranscript(_ id: UUID) throws -> String {
         guard let job = postMeetingJobs.first(where: { $0.id == id && $0.stage == .ready }),
               postMeetingQueue.jobIsCurrent(job, in: outputFolder) else { throw DotSharingError.unavailable }
-        let snapshot = try SecureTranscriptDocumentReader().readCanonical(in: job.folderURL, allowLegacy: false)
+        let snapshot = try TeamsPostMeetingTranscriptSource.reviewDocument(in: job.folderURL)
         guard postMeetingQueue.jobIsCurrent(job, in: outputFolder),
               let text = String(data: snapshot.data, encoding: .utf8) else { throw DotSharingError.unavailable }
         return text
@@ -3639,7 +3671,7 @@ extension AppModel {
     // only the current ASR attempt or matching live marker can authorize automation.
     private func queuedNotes(for job: TeamsPostMeetingJob, committed: TranscriptDocumentRevision?) -> TeamsNotesState? {
         guard allowsAutoNotes(job), postMeetingQueue.jobIsCurrent(job, in: outputFolder),
-              let snapshot = try? SecureTranscriptDocumentReader().readCanonical(in: job.folderURL, allowLegacy: false),
+              let snapshot = try? TeamsPostMeetingTranscriptSource.reviewDocument(in: job.folderURL),
               snapshot.revision == committed ||
                 TeamsPostMeetingTranscriptSource.matchesCompletedLive(snapshot.revision, in: job.folderURL),
               postMeetingQueue.jobIsCurrent(job, in: outputFolder) else { return nil }

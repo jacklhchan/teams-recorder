@@ -119,8 +119,8 @@ struct PostMeetingInbox: View {
             throw DotSharingError.unavailable
         }
         _ = try model.postMeetingTranscript(id)
-        let session = RecordingSessionStore.session(for: job.folderURL, recordingURL: job.recordingURL)
-        model.openTranscript(for: session)
+        let document = try TeamsPostMeetingTranscriptSource.reviewDocument(in: job.folderURL)
+        NSWorkspace.shared.open(document.url)
     }
 
     private func notesLabel(_ phase: TeamsNotesPhase?) -> String {
@@ -184,9 +184,18 @@ struct PostMeetingSettingsControls: View {
             ))
             .accessibilityIdentifier("recorder.teams.post-meeting.enabled")
             .background(RecorderDestinationAccessibilityMarker(identifier: "recorder.teams.post-meeting.enabled.marker"))
-            Text("For automatically recorded Teams meetings, Recorder uses the completed transcript when available. If it is incomplete, enabling this setting allows Recorder to send meeting audio to your configured AI provider. You review each transcript before it goes to Your dot.")
+            Text("The default uses complete live captions or sends audio to your saved provider. Enabling Codex sends each new auto-recorded Teams call’s audio to Codex instead, even with complete captions.")
                 .font(.caption).foregroundStyle(.secondary)
             if model.teamsPostMeetingEnabled {
+                Toggle("Transcribe new Teams recordings with Codex · GPT-6.3 Astra High", isOn: Binding(
+                    get: { model.codexPostCallEnabled }, set: { model.setCodexPostCallEnabled($0) }
+                ))
+                .disabled(model.privacyModeEnabled && !model.codexPostCallEnabled)
+                .accessibilityIdentifier("recorder.teams.post-meeting.codex.audio")
+                if model.codexPostCallEnabled {
+                    Text("Uses your ChatGPT login and keeps a separate post-call transcript. Privacy Mode pauses uploads.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 PostMeetingLanguageNote(captions: model.captions)
                 Toggle("Automatically prepare meeting notes with Codex", isOn: Binding(
                     get: { model.autoTeamsNotesEnabled }, set: { model.setAutoTeamsNotesEnabled($0) }

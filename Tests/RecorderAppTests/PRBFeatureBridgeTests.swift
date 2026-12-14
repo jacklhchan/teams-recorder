@@ -26,6 +26,17 @@ final class PRBFeatureBridgeTests: XCTestCase {
         XCTAssertEqual(route.miTranscriptAttemptIDs, [event.identity.attemptID])
     }
 
+    func testCodexAudioPublishesToLibraryWithoutForwardingToSavedProvider() {
+        let (bridge, route) = makeSUT()
+        bridge.start()
+        let event = publication("codex", engine: .codex)
+        route.emitTranscript(event)
+        route.emitLibraryCommit(committed(event))
+        XCTAssertEqual(route.acceptedTranscriptAttemptIDs, [event.identity.attemptID])
+        XCTAssertTrue(route.miTranscriptAttemptIDs.isEmpty)
+        XCTAssertEqual(route.miStaleSessions, [session.id])
+    }
+
     func testOrphanOrForgedLibraryCommitCannotTriggerMI() {
         let (bridge, route) = makeSUT(); bridge.start()
         let orphan = publication("orphan")
@@ -337,9 +348,9 @@ private func libraryIdentity(_ name: String, session: RecordingSession, fence: W
     .init(librarySourceID: librarySourceID, mutationID: UUID(), sessionID: session.id, normalizedSessionFolder: RecordingLibraryURLIdentity.normalized(session.folderURL), transcriptRevision: revision ?? .init(sha256: name, byteCount: 1), workspaceFence: fence)
 }
 
-private func publication(_ name: String, sourceID: UUID = transcriptionSourceID, fence: WorkspacePublicationFence = currentFence, workspace folderWorkspace: URL = workspace) -> TranscriptPublished {
+private func publication(_ name: String, sourceID: UUID = transcriptionSourceID, fence: WorkspacePublicationFence = currentFence, workspace folderWorkspace: URL = workspace, engine: PostCallEngine = .provider) -> TranscriptPublished {
     let publishedSession = folderWorkspace == workspace ? session : .init(id: folderWorkspace.appendingPathComponent("old"), folderURL: folderWorkspace.appendingPathComponent("old"), recordingURL: folderWorkspace.appendingPathComponent("old/recording.m4a"), createdAt: .distantPast, duration: 1, fileSize: 1, metadata: .init())
-    return .init(session: publishedSession, canonicalURL: publishedSession.folderURL.appendingPathComponent("transcript.txt"), revision: .init(sha256: name, byteCount: 1), normalizedSessionFolder: RecordingLibraryURLIdentity.normalized(publishedSession.folderURL), identity: .init(coordinatorInstanceID: sourceID, generation: 1, attemptID: UUID()), workspaceFence: fence)
+    return .init(session: publishedSession, canonicalURL: publishedSession.folderURL.appendingPathComponent("transcript.txt"), revision: .init(sha256: name, byteCount: 1), normalizedSessionFolder: RecordingLibraryURLIdentity.normalized(publishedSession.folderURL), identity: .init(coordinatorInstanceID: sourceID, generation: 1, attemptID: UUID()), workspaceFence: fence, engine: engine)
 }
 
 private func committed(_ event: TranscriptPublished) -> LibraryTranscriptProjectionCommitted {

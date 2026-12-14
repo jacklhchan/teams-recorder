@@ -54,6 +54,8 @@ struct TeamsPostMeetingJob: Identifiable, Codable, Equatable, Sendable {
     var stage: TeamsPostMeetingStage
     var errorMessage: String?
     var notes: TeamsNotesState? = nil
+    // Missing on pre-411 jobs. Bind routing to the opt-in active when the meeting started.
+    var codexAuthorization: Double? = nil
     let workspaceURL: URL
     let workspaceIdentity: PostMeetingFileIdentity
     let folderIdentity: PostMeetingFileIdentity
@@ -93,7 +95,7 @@ final class TeamsPostMeetingQueue {
     @discardableResult
     func enqueue(
         completion: RecordingPublicationCompleted, workspace: URL, enabled: Bool,
-        language: MeetingLanguage, enabledSince: Date? = nil
+        language: MeetingLanguage, enabledSince: Date? = nil, codexSince: Double? = nil
     ) throws -> Bool {
         guard enabled, completion.source == .teamsAutomatic,
               workspace.isFileURL, completion.folderURL.isFileURL, completion.recordingURL.isFileURL else { return false }
@@ -116,6 +118,7 @@ final class TeamsPostMeetingQueue {
         guard !records.contains(where: { $0.id == completion.itemID }) else { return false }
         records.append(.init(id: completion.itemID, folderURL: folder, recordingURL: media, language: language,
                              createdAt: Date(), meetingStart: started, timezoneID: zone, stage: .pending,
+                             codexAuthorization: codexSince.flatMap { $0 > 0 && started.timeIntervalSince1970 >= $0 ? $0 : nil },
                              workspaceURL: root, workspaceIdentity: workspaceID,
                              folderIdentity: folderID, recordingIdentity: mediaSnapshot.identity,
                              recordingRevision: mediaSnapshot.revision))

@@ -574,12 +574,20 @@ final class LibraryFeatureModelTests: XCTestCase {
         let indexingStarted = expectation(description: "publication indexing started")
         blocker.onFirstBlocked = { indexingStarted.fulfill() }
         let refreshReconciled = expectation(description: "refresh retains current transcript projection while durable indexing completes")
+        let followUp = expectation(description: "post-commit refresh publishes the disk projection")
         feature.onSessionsLoaded = { snapshot in
             if snapshot.sessions == [session] { refreshReconciled.fulfill() }
+            if snapshot.sessions == [refreshed] { followUp.fulfill() }
         }
         let committed = expectation(description: "exactly one transcript publication committed")
         var commits = 0
-        feature.onTranscriptPublicationCommitted = { _ in commits += 1; committed.fulfill() }
+        feature.onTranscriptPublicationCommitted = { event in
+            commits += 1
+            // The loader can already have completed a second refresh when the awaiting test resumes.
+            XCTAssertEqual(event.canonicalSession.searchDocument.transcriptText, "indexed transcript")
+            XCTAssertEqual(feature.session(withID: session.id)?.searchDocument.transcriptText, "indexed transcript")
+            committed.fulfill()
+        }
 
         feature.acceptTranscriptPublication(LibraryFeatureFixture.publication(for: session, fence: .initial))
         await fulfillment(of: [indexingStarted], timeout: 1)
@@ -587,9 +595,9 @@ final class LibraryFeatureModelTests: XCTestCase {
         await fulfillment(of: [refreshReconciled], timeout: 1)
         blocker.releaseFirst()
 
-        await fulfillment(of: [committed], timeout: 1)
+        await fulfillment(of: [committed, followUp], timeout: 1, enforceOrder: true)
         XCTAssertEqual(commits, 1)
-        XCTAssertEqual(feature.session(withID: session.id)?.searchDocument.transcriptText, "indexed transcript")
+        XCTAssertEqual(feature.session(withID: session.id)?.searchDocument.transcriptText, "new transcript")
     }
 
     func testTranscriptFailureEmitsNoEditedEventAndReturnsFailure() async {

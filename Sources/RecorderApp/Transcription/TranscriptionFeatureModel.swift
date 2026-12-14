@@ -83,11 +83,11 @@ final class TranscriptionFeatureModel: ObservableObject {
             onStatusMessage?(PrivacyModePolicy.localOnlyMessage)
             return
         }
-        guard providerIsConfigured else {
+        guard options.engine == .codex || providerIsConfigured else {
             onStatusMessage?("Configure and save an AI provider before starting transcription.")
             return
         }
-        coordinator.start(session: session, options: options)
+        coordinator.start(session: session, options: options, admission: thirdPartyProcessingAdmission)
     }
 
     func startPostMeeting(session: RecordingSession, job: TeamsPostMeetingJob, workspace: URL,
@@ -97,8 +97,9 @@ final class TranscriptionFeatureModel: ObservableObject {
             onStatusMessage?(PrivacyModePolicy.localOnlyMessage)
             return
         }
-        // The coordinator snapshots the saved provider when the job starts, even before Settings opens.
-        coordinator.start(session: session, options: .init(language: job.language, prompt: ""),
+        let options = TranscriptionRequestOptions(language: job.language,
+                                                  engine: job.codexAuthorization == nil ? .provider : .codex)
+        coordinator.start(session: session, options: options, admission: thirdPartyProcessingAdmission,
                           onCommittedRevision: onCommittedRevision) {
             let copy = Task.detached(priority: .utility) {
                 try TeamsPostMeetingQueue.stageAudio(for: job, in: workspace)

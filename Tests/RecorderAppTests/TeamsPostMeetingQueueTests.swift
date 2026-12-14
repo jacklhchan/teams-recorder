@@ -172,7 +172,7 @@ final class TeamsPostMeetingQueueTests: XCTestCase {
         let store = RecordingPendingStore(root: f.workspace)
         let session = try store.openSession(for: f.folder.lastPathComponent)
         let body = "Speaker one: Good morning.\n"
-        try store.saveLiveCaptionDraft(body, in: session, seedEditableTranscript: true)
+        try store.saveLiveCaptionDraft(body, in: session, finalizeLiveTranscript: true)
         XCTAssertEqual(TeamsPostMeetingTranscriptSource.resolve(in: f.folder), .missing)
         try TeamsPostMeetingTranscriptSource.markCompletedLive(editableText: body, in: session)
         XCTAssertEqual(TeamsPostMeetingTranscriptSource.resolve(in: f.folder), .completedLive)
@@ -187,7 +187,7 @@ final class TeamsPostMeetingQueueTests: XCTestCase {
         let store = RecordingPendingStore(root: f.workspace)
         let session = try store.openSession(for: f.folder.lastPathComponent)
         let text = "A synthetic meeting transcript.\n"
-        try store.saveLiveCaptionDraft(text, in: session, seedEditableTranscript: true)
+        try store.saveLiveCaptionDraft(text, in: session, finalizeLiveTranscript: true)
         try TeamsPostMeetingTranscriptSource.markCompletedLive(editableText: text, in: session)
         let item = RecordingPublicationItem(id: UUID(), sessionDirectoryName: session.directoryName,
                                             destinationIdentity: .init(id: UUID()), workspaceFenceRevision: 1,

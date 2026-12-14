@@ -4,6 +4,96 @@ import XCTest
 
 @MainActor
 final class AppModelRecordingPublicationTests: XCTestCase {
+    func testEditedFinalLiveCanBeReviewedButDoesNotAuthorizeAutomaticWork() async throws {
+        let f = try AppModelPublicationFixture()
+        defer { f.model.shutdown() }
+        f.model.setTeamsPostMeetingEnabled(true)
+        let job = try await f.publishCompletedTranscript()
+        let edited = "Manually edited"
+        try Data(edited.utf8).write(to: XCTUnwrap(TranscriptDocumentStore.liveFinalURL(in: job.folderURL)))
+        XCTAssertEqual(TeamsPostMeetingTranscriptSource.resolve(in: job.folderURL), .missing)
+        XCTAssertEqual(try f.model.postMeetingTranscript(job.id), edited)
+    }
+
+    func testTurningOffCodexBeforePublicationNeverRedirectsAudio() async throws {
+        let f = try AppModelPublicationFixture()
+        defer { f.model.shutdown() }
+        f.model.setTeamsPostMeetingEnabled(true)
+        f.model.setCodexPostCallEnabled(true)
+        var health = RecordingHealthReport()
+        health.startedAt = Date()
+        let request = RecordingPublicationRequest(id: UUID(), sessionDirectoryName: "meeting-20261214-100000-teams",
+            destinationIdentity: f.destinationStore.identity, workspaceFence: .initial,
+            source: .teamsAutomatic, health: health, metadataWarning: nil)
+        let completion = try f.makeDestinationCompletion(for: request)
+        f.model.setCodexPostCallEnabled(false)
+        f.publication.complete(with: completion)
+        await f.settleInitialLibraryLoad()
+        XCTAssertTrue(f.model.postMeetingJobs.isEmpty)
+    }
+
+    func testAstraIsForNewMeetingsOnlyAndDoesNotReuseCompleteCaptions() async throws {
+        let fixture = try AppModelPublicationFixture()
+        let model = fixture.model
+        defer { model.shutdown() }
+        model.setTeamsPostMeetingEnabled(true)
+        let old = Date()
+        try await Task.sleep(for: .milliseconds(10))
+        model.setCodexPostCallEnabled(true)
+        model.setPrivacyModeEnabled(true)
+        for (name, start) in [("previous", old), ("new", Date())] {
+            var health = RecordingHealthReport()
+            health.startedAt = start
+            let request = RecordingPublicationRequest(id: UUID(), sessionDirectoryName: name,
+                destinationIdentity: fixture.destinationStore.identity, workspaceFence: .initial,
+                source: .teamsAutomatic, health: health, metadataWarning: nil)
+            let completion = try fixture.makeDestinationCompletion(for: request)
+            let session = try RecordingPendingStore(root: fixture.destination).openSession(for: name)
+            try RecordingPendingStore(root: fixture.destination).saveLiveCaptionDraft("Live", in: session, finalizeLiveTranscript: true)
+            try TeamsPostMeetingTranscriptSource.markCompletedLive(editableText: "Live", in: session)
+            fixture.publication.complete(with: completion)
+            await fixture.settleInitialLibraryLoad()
+        }
+        XCTAssertEqual(model.postMeetingJobs.count, 2)
+        let prior = try XCTUnwrap(model.postMeetingJobs.first { $0.folderURL.lastPathComponent == "previous" })
+        let current = try XCTUnwrap(model.postMeetingJobs.first { $0.folderURL.lastPathComponent == "new" })
+        XCTAssertNil(prior.codexAuthorization)
+        XCTAssertEqual(prior.stage, .ready)
+        XCTAssertNotNil(current.codexAuthorization)
+        XCTAssertEqual(current.stage, .pending)
+        XCTAssertNil(model.transcribingSessionID)
+        model.setCodexPostCallEnabled(false)
+        model.setCodexPostCallEnabled(true)
+        await fixture.settleInitialLibraryLoad()
+        XCTAssertEqual(model.postMeetingJobs.first { $0.id == current.id }?.stage, .needsAttention)
+    }
+
+    func testAstraBadAudioDoesNotSubstituteLiveOrSavedProvider() async throws {
+        let fixture = try AppModelPublicationFixture(service: PostMeetingFixtureASR())
+        let model = fixture.model
+        defer { model.shutdown() }
+        model.setTeamsPostMeetingEnabled(true)
+        model.setCodexPostCallEnabled(true)
+        var health = RecordingHealthReport()
+        health.startedAt = Date()
+        let request = RecordingPublicationRequest(id: UUID(), sessionDirectoryName: "test-bad-audio",
+            destinationIdentity: fixture.destinationStore.identity, workspaceFence: .initial,
+            source: .teamsAutomatic, health: health, metadataWarning: nil)
+        let completion = try fixture.makeDestinationCompletion(for: request)
+        let store = RecordingPendingStore(root: fixture.destination)
+        let session = try store.openSession(for: completion.folderURL.lastPathComponent)
+        try store.saveLiveCaptionDraft("Live", in: session, finalizeLiveTranscript: true)
+        try TeamsPostMeetingTranscriptSource.markCompletedLive(editableText: "Live", in: session)
+        fixture.publication.complete(with: completion)
+        for _ in 0..<300 where model.postMeetingJobs.first?.stage != .needsAttention {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(model.postMeetingJobs.first?.stage, .needsAttention, model.statusMessage)
+        XCTAssertEqual(TeamsPostMeetingTranscriptSource.resolve(in: completion.folderURL), .completedLive)
+        XCTAssertNil(TranscriptDocumentStore.resolvedURL(in: completion.folderURL))
+        XCTAssertFalse(model.lastTranscriptionStatus.contains("Configure"))
+    }
+
     func testCodexNotesOffByDefaultForCompletedLocalTranscript() async throws {
         let f = try AppModelPublicationFixture()
         defer { f.model.shutdown() }
@@ -747,7 +837,7 @@ private final class AppModelPublicationFixture {
         let store = RecordingPendingStore(root: destination)
         let session = try store.openSession(for: completion.folderURL.lastPathComponent)
         let text = "00:05 我：Switch.\n"
-        try store.saveLiveCaptionDraft(text, in: session, seedEditableTranscript: true)
+        try store.saveLiveCaptionDraft(text, in: session, finalizeLiveTranscript: true)
         try TeamsPostMeetingTranscriptSource.markCompletedLive(editableText: text, in: session)
         publication.complete(with: completion)
         await waitUntil { self.model.postMeetingJobs.first?.stage == .ready }

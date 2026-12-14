@@ -86,6 +86,7 @@ final class TranscriptionJobCoordinator: ObservableObject {
     func start(
         session: RecordingSession,
         options: TranscriptionRequestOptions = .init(),
+        admission: (any ThirdPartyProcessingAdmitting)? = nil,
         onCommittedRevision: ((TranscriptDocumentRevision) -> Void)? = nil,
         stageInput: (@Sendable () async throws -> TeamsPostMeetingStagedAudio)? = nil
     ) {
@@ -94,10 +95,15 @@ final class TranscriptionJobCoordinator: ObservableObject {
             return
         }
 
-        let snapshot: OpenAICompatibleProviderSnapshot
+        let snapshot: OpenAICompatibleProviderSnapshot?
+        let publisher = failureDiagnosticPublisher
         do {
-            snapshot = try providerRepository.snapshot()
-                .applyingTranscriptionOptions(options)
+            if options.engine == .codex {
+                guard admission?.admitThirdPartyProcessing() == .allowed else { throw CodexCaptionReviewError.privacyBlocked }
+                snapshot = nil
+            } else {
+                snapshot = try providerRepository.snapshot().applyingTranscriptionOptions(options)
+            }
         } catch {
             lastTranscriptionSessionID = session.id
             lastTranscriptionStatus = error.localizedDescription
@@ -154,23 +160,23 @@ final class TranscriptionJobCoordinator: ObservableObject {
                     return
                 }
 
-                let result = try await service.transcribe(
-                    .init(
-                        audioURL: audio.audioURL,
-                        sessionFolder: session.folderURL,
-                        snapshot: snapshot
-                    ),
-                    onProgress: { [weak self] progress in
-                        Task { @MainActor [weak self] in
-                            self?.apply(
-                                progress,
-                                session: session,
-                                generation: attemptGeneration,
-                                attempt: attempt
-                            )
-                        }
+                let progressHandler: @Sendable (TranscriptionServiceProgress) -> Void = { [weak self] progress in
+                    Task { @MainActor [weak self] in
+                        self?.apply(progress, session: session, generation: attemptGeneration, attempt: attempt)
                     }
-                )
+                }
+                let result: TranscriptionServiceResult
+                if let snapshot {
+                    result = try await service.transcribe(
+                        .init(audioURL: audio.audioURL, sessionFolder: session.folderURL, snapshot: snapshot),
+                        onProgress: progressHandler
+                    )
+                } else if let admission {
+                    result = try await CodexPostCallTranscriber(publisher: publisher, admission: admission)
+                        .run(audio: audio.audioURL, folder: session.folderURL, options: options, onProgress: progressHandler)
+                } else {
+                    throw CodexCaptionReviewError.privacyBlocked
+                }
                 guard self?.isActive(
                     generation: attemptGeneration,
                     attempt: attempt
@@ -233,7 +239,8 @@ final class TranscriptionJobCoordinator: ObservableObject {
                             generation: attemptGeneration,
                             attemptID: attempt
                         ),
-                        workspaceFence: attemptWorkspaceFence
+                        workspaceFence: attemptWorkspaceFence,
+                        engine: options.engine
                     )
                 }
                 onCommittedRevision?(event.revision)
@@ -509,7 +516,7 @@ final class TranscriptionJobCoordinator: ObservableObject {
         _ error: Error,
         prepared: PreparedTranscriptionAudio?,
         session: RecordingSession,
-        snapshot: OpenAICompatibleProviderSnapshot,
+        snapshot: OpenAICompatibleProviderSnapshot?,
         generation: UInt64,
         attempt: UUID
     ) {
@@ -536,7 +543,7 @@ final class TranscriptionJobCoordinator: ObservableObject {
             : "Transcription launch failed"
         let detail = redacted(
             error.localizedDescription,
-            secret: snapshot.apiKey
+            secret: snapshot?.apiKey
         )
         finishFailure(
             session: session,

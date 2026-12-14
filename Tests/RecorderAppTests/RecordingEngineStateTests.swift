@@ -177,6 +177,12 @@ final class RecordingEngineStateTests: XCTestCase {
     }
     #endif
 
+    private func readFinalLive(in folder: URL) throws -> String {
+        XCTAssertNil(TranscriptDocumentStore.resolvedURL(in: folder))
+        let url = try XCTUnwrap(TranscriptDocumentStore.liveFinalURL(in: folder))
+        return try String(contentsOf: url, encoding: .utf8)
+    }
+
     func testInterruptedWorkerRepairsOnlyMissingSpeechBeforePublicationAndKeepsUserEdits() async throws {
         let root = temporaryFolder()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -222,7 +228,7 @@ final class RecordingEngineStateTests: XCTestCase {
         let raw = try String(contentsOf: folder.appendingPathComponent(TranscriptDocumentStore.liveDraftName), encoding: .utf8)
         XCTAssertTrue(raw.contains("forty gate"))
         XCTAssertTrue(raw.contains("Back"))
-        let result = try String(contentsOf: folder.appendingPathComponent(TranscriptDocumentStore.editableFileName), encoding: .utf8)
+        let result = try readFinalLive(in: folder)
         XCTAssertEqual(result, "對方：FortiGate\n對方：Backfilled\n")
         XCTAssertEqual(TeamsPostMeetingTranscriptSource.resolve(in: folder), .completedLive)
         XCTAssertEqual(defaults.string(forKey: "liveCaptionAliases"), "forty gate = FortiGate")
@@ -247,6 +253,7 @@ final class RecordingEngineStateTests: XCTestCase {
         let revised = await PlaybackTimeline.load(session: session, duration: 2)
         XCTAssertEqual(revised.plainText, "Edited after the call")
         XCTAssertEqual(revised.rows.map(\.bookmark), [true])
+        XCTAssertEqual(try String(contentsOf: XCTUnwrap(TranscriptDocumentStore.liveFinalURL(in: folder)), encoding: .utf8), result)
     }
 
     func testStopDuringCaptionRecoveryCancelsRestartAndFinalizesPartialDraft() async throws {
@@ -280,7 +287,7 @@ final class RecordingEngineStateTests: XCTestCase {
         XCTAssertEqual(try String(contentsOf: starts, encoding: .utf8), "x\n")
         XCTAssertTrue(engine.isRecording)
         _ = await engine.stop()
-        let saved = try TranscriptDocumentStore.read(in: folder)
+        let saved = try readFinalLive(in: folder)
         XCTAssertTrue(saved.contains("saved before exit"))
         XCTAssertTrue(saved.contains("辨識曾中斷"))
     }
@@ -370,7 +377,7 @@ final class RecordingEngineStateTests: XCTestCase {
             expected += encoder.encode(.init(microphone: liveMic, system: liveSystem))
             XCTAssertEqual(try Data(contentsOf: received), expected)
             XCTAssertEqual(TeamsPostMeetingTranscriptSource.resolve(in: folder), openingAvailable && !earlyLiveAudio ? .completedLive : .missing)
-            let draft = try TranscriptDocumentStore.read(in: folder)
+            let draft = try readFinalLive(in: folder)
             XCTAssertEqual(draft.contains("錄音開首"), !openingAvailable)
             XCTAssertEqual(draft.contains("辨識曾中斷"), earlyLiveAudio)
             XCTAssertFalse(captions.reviewSessionEnabled)
@@ -402,14 +409,14 @@ final class RecordingEngineStateTests: XCTestCase {
         await settle()
         _ = await engine.stop()
         XCTAssertEqual(try String(contentsOf: first.appendingPathComponent(TranscriptDocumentStore.liveDraftName), encoding: .utf8), "大家早晨\n")
-        XCTAssertEqual(try TranscriptDocumentStore.read(in: first), "大家早晨\n")
+        XCTAssertEqual(try readFinalLive(in: first), "大家早晨\n")
         let second = try await engine.start(selection: .allSystemAudio, microphoneUID: "A", baseFolder: root)
         captions.beginIfRequested(on: engine)
         _ = await engine.stop()
         XCTAssertNil(TranscriptDocumentStore.liveDraftURL(in: second))
     }
 
-    func testLiveEditSurvivesNewCaptionAndSeedsMinutesWithoutOverwritingRawSpeech() async throws {
+    func testLiveEditSurvivesNewCaptionWithoutOverwritingRawSpeechOrCreatingPostCallText() async throws {
         let root = temporaryFolder()
         defer { try? FileManager.default.removeItem(at: root) }
         let runtime = try createCaptionRuntime(in: root)
@@ -440,7 +447,7 @@ final class RecordingEngineStateTests: XCTestCase {
         try captions.saveLiveWording(id: row.id, text: "咪高峰")
         XCTAssertEqual(try String(contentsOf: folder.appendingPathComponent("Live Transcript - Edited.txt"), encoding: .utf8), "我：咪高峰\n")
         _ = await engine.stop()
-        XCTAssertEqual(try TranscriptDocumentStore.read(in: folder), "我：咪高峰\n對方：好。\n")
+        XCTAssertEqual(try readFinalLive(in: folder), "我：咪高峰\n對方：好。\n")
         XCTAssertEqual(review.reviewedText, "我：咪高峰\n對方：好。")
         XCTAssertEqual(try String(contentsOf: folder.appendingPathComponent(TranscriptDocumentStore.liveDraftName), encoding: .utf8), "我：咪高風\n對方：好\n")
     }
@@ -477,7 +484,7 @@ final class RecordingEngineStateTests: XCTestCase {
         XCTAssertEqual(captions.displayedReviewLines.first?.prefix, "Alice：")
         try captions.resolveReviewWord(line: line.id, part: change.id, decision: .edit("Fortinet"))
         _ = await engine.stop()
-        XCTAssertEqual(try TranscriptDocumentStore.read(in: folder), "Alice：use Fortinet\n")
+        XCTAssertEqual(try readFinalLive(in: folder), "Alice：use Fortinet\n")
         let raw = folder.appendingPathComponent(TranscriptDocumentStore.liveDraftName)
         XCTAssertEqual(try String(contentsOf: raw, encoding: .utf8), "對方 1：use forty\n")
         let names = try JSONDecoder().decode([String: String].self, from: Data(contentsOf: folder.appendingPathComponent("speakers.json")))
@@ -521,7 +528,7 @@ final class RecordingEngineStateTests: XCTestCase {
         XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), expected)
         _ = await engine.stop()
         XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), expected)
-        XCTAssertEqual(try TranscriptDocumentStore.read(in: folder), expected + "\n")
+        XCTAssertEqual(try readFinalLive(in: folder), expected + "\n")
         let raw = folder.appendingPathComponent(TranscriptDocumentStore.liveDraftName)
         XCTAssertEqual(try String(contentsOf: raw, encoding: .utf8), "我：use forty and aruba today\n")
     }
@@ -764,7 +771,7 @@ final class RecordingEngineStateTests: XCTestCase {
             }
             print("Two-source fixture before Stop: " + shown + " | input-to-first-caption " + String(describing: delayByRole))
         }
-        XCTAssertEqual(try TranscriptDocumentStore.read(in: folder), saved)
+        XCTAssertEqual(try readFinalLive(in: folder), saved)
         XCTAssertEqual(captions.status, "Live draft saved with recording")
         if env["RECORDER_CAPTION_TEST_REVIEW"] == "1" {
             let reviewed = try String(contentsOf: XCTUnwrap(TranscriptDocumentStore.reviewedDraftURL(in: folder)), encoding: .utf8)

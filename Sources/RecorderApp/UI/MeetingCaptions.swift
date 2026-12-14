@@ -626,7 +626,7 @@ final class MeetingCaptions: ObservableObject {
             do { try timeline.save(in: session) }
             catch { Self.log.error("Unable to save caption timeline") }
         }
-        let saved = await persist(draft + "\n", seedEditableTranscript: !timeline.cues.isEmpty || !text.isEmpty, reviewDraft: finalReview.isEmpty ? "" : withOpeningNote(finalReview), editableText: editableText) && editedCopySaved
+        let saved = await persist(draft + "\n", finalizeLiveTranscript: !timeline.cues.isEmpty || !text.isEmpty, reviewDraft: finalReview.isEmpty ? "" : withOpeningNote(finalReview), editableText: editableText) && editedCopySaved
         if saved, coveredRecordingStart, missedOpeningDuration == 0, repaired || (!interrupted && !text.isEmpty), let session = draftSession {
             try? TeamsPostMeetingTranscriptSource.markCompletedLive(editableText: editableText ?? (draft + "\n"), in: session)
         }
@@ -664,19 +664,19 @@ final class MeetingCaptions: ObservableObject {
         }
     }
 
-    private func persist(_ snapshot: String, seedEditableTranscript: Bool = false, reviewDraft: String = "", editableText: String? = nil) async -> Bool {
+    private func persist(_ snapshot: String, finalizeLiveTranscript: Bool = false, reviewDraft: String = "", editableText: String? = nil) async -> Bool {
         guard let session = draftSession else { return false }
         let rawSaved = await Task.detached(priority: .utility) {
             do {
                 let store = RecordingPendingStore(root: session.displayURL.deletingLastPathComponent())
-                try store.saveLiveCaptionDraft(snapshot, in: session, seedEditableTranscript: seedEditableTranscript, editableText: editableText)
+                try store.saveLiveCaptionDraft(snapshot, in: session, finalizeLiveTranscript: finalizeLiveTranscript, editableText: editableText)
                 return true
             } catch { return false }
         }.value
         guard rawSaved else { return false }
         // A word may have been edited while the raw draft was being written.
         // Serialize review writes with resolveReviewWord and use the latest live value.
-        let currentReview = seedEditableTranscript ? reviewDraft : reviewBody(confirmed: revision.reviewedText)
+        let currentReview = finalizeLiveTranscript ? reviewDraft : reviewBody(confirmed: revision.reviewedText)
         guard !currentReview.isEmpty else { return true }
         reviewSequence += 1
         let sequence = reviewSequence

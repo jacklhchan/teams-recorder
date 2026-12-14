@@ -54,6 +54,7 @@ final class PRBFeatureBridge {
         let folder: URL
         let revision: TranscriptDocumentRevision
         let fence: WorkspacePublicationFence
+        let engine: PostCallEngine
     }
 
     private let routes: Routes
@@ -267,7 +268,7 @@ final class PRBFeatureBridge {
     }
 
     private func receiveTranscript(_ event: TranscriptPublished) {
-        let identity = TranscriptIdentity(identity: event.identity, folder: event.normalizedSessionFolder, revision: event.revision, fence: event.workspaceFence)
+        let identity = TranscriptIdentity(identity: event.identity, folder: event.normalizedSessionFolder, revision: event.revision, fence: event.workspaceFence, engine: event.engine)
         guard isAdmitting, let current = routes.currentWorkspace(), valid(event, workspace: current), transcriptAdmissions.insert(identity) else { return }
         _ = pendingTranscriptCommits.insert(identity)
         routes.acceptTranscriptPublication(event)
@@ -285,9 +286,14 @@ final class PRBFeatureBridge {
               valid(event.publication, workspace: current),
               event.identity.transcriptRevision == event.publication.revision,
               sameCanonicalSession(event.publication.session, event.canonicalSession),
-              pendingTranscriptCommits.consume(.init(identity: event.publication.identity, folder: event.publication.normalizedSessionFolder, revision: event.publication.revision, fence: event.publication.workspaceFence)),
+              pendingTranscriptCommits.consume(.init(identity: event.publication.identity, folder: event.publication.normalizedSessionFolder, revision: event.publication.revision, fence: event.publication.workspaceFence, engine: event.publication.engine)),
               libraryAdmissions.insert(.transcriptCommit(event.identity)) else { return }
-        routes.handleCommittedTranscriptPublication(event.publication)
+        // Codex audio consent does not authorize a second provider to receive this text.
+        if event.publication.engine == .codex {
+            routes.markTranscriptStale(event.canonicalSession)
+        } else {
+            routes.handleCommittedTranscriptPublication(event.publication)
+        }
     }
 
     private func receiveTranscriptEdit(_ event: TranscriptEdited) {

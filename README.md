@@ -219,11 +219,25 @@ their folder directly from the app.
 
 ## Teams post-meeting transcripts
 
-Under **Settings → Recording → Teams**, turn on **Prepare a transcript after Teams meetings**.
-This applies to Teams auto-recordings started after you enable it. Once the recording has
-been published, Recorder reuses a complete transcript or sends the audio to your saved
-transcription provider with the spoken language selected under Live Transcript. Local Only
-pauses provider transcription and sharing. Pending work resumes when the app reopens.
+In **Recordings**, select a meeting to open **Live Transcript** or **Post-call Transcript**.
+The final live copy (`Live Transcript - Final.txt`) preserves caption edits and any local
+gap repair. `Live Transcript.txt` holds the original live draft. Post-call recognition
+writes `transcript.txt`, `transcript.raw.txt` and `transcription.json` in the same folder.
+Existing folders keep their files. When replacing a combined live transcript from build
+410 for the first time, Recorder preserves the prior editable live copy.
+
+Under **Settings → Recording → Teams**, enable **Prepare a transcript after Teams meetings**.
+By default, Recorder reuses complete live captions or sends audio to your saved transcription
+provider when captions are incomplete. With **Transcribe new Teams recordings with Codex**
+enabled, Recorder sends audio from newly started, automatically recorded Teams meetings
+to GPT-6.3 Astra with high reasoning effort using your ChatGPT login, even with complete
+captions. The app extracts audio from video and submits bounded sections in ephemeral
+Codex sessions. Each section uses Codex quota. Local Only pauses uploads.
+
+The recording menu's **Transcribe** action also offers a per-recording choice of Codex
+or your saved provider. Codex transcription requires a compatible Codex CLI and account.
+An error keeps the live transcript and offers retry for automatic jobs. Recorder does
+not switch to another provider on failure. Meeting notes and sharing are separate actions.
 
 Set your reusable **Instructions for Your dot** in the same section. Ready meetings appear
 in Recorder, with optional macOS notifications. Review the transcript, edit and reload it

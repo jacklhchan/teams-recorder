@@ -244,13 +244,13 @@ struct RecordingPendingStore: Sendable {
                                                    in: session.fileDescriptor)
     }
 
-    func saveLiveCaptionDraft(_ text: String, in session: RecordingPendingSession, seedEditableTranscript: Bool = false,
+    func saveLiveCaptionDraft(_ text: String, in session: RecordingPendingSession, finalizeLiveTranscript: Bool = false,
                               editableText: String? = nil) throws {
         try validateRetainedSession(session)
         try OwnerOnlyArtifactWriter.writeAtomically(Data(text.utf8), named: TranscriptDocumentStore.liveDraftName,
                                                    in: session.fileDescriptor)
-        if seedEditableTranscript {
-            try OwnerOnlyArtifactWriter.writeAtomically(Data((editableText ?? text).utf8), named: TranscriptDocumentStore.editableFileName,
+        if finalizeLiveTranscript {
+            try OwnerOnlyArtifactWriter.writeAtomically(Data((editableText ?? text).utf8), named: TranscriptDocumentStore.liveFinalName,
                                                        in: session.fileDescriptor, onlyIfMissing: true)
         }
     }

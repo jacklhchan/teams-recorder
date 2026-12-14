@@ -14,11 +14,18 @@ enum MeetingLanguage: String, CaseIterable, Sendable {
     }
 }
 
+enum PostCallEngine: String, Sendable, CaseIterable {
+    case provider = "Saved AI provider"
+    case codex = "Codex · GPT-6.3 Astra High"
+}
+
 struct TranscriptionRequestOptions: Equatable, Sendable {
     let language: MeetingLanguage
     let prompt: String
+    let engine: PostCallEngine
 
-    init(language: MeetingLanguage = .cantonese, prompt: String = "") {
+    init(language: MeetingLanguage = .cantonese, prompt: String = "", engine: PostCallEngine = .provider) {
+        self.engine = engine
         self.language = language
         self.prompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
     }

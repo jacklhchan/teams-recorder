@@ -22,9 +22,17 @@ final class PostMeetingReviewRenderTests: XCTestCase {
         XCTAssertTrue(editor.isSelectable)
         XCTAssertEqual(editor.string, initial)
         XCTAssertTrue(confirmed.isEmpty)
-        try await press("recorder.teams.post-meeting.reload.marker", in: view, window: window)
-        XCTAssertEqual(editor.string, replacement)
-        try await press("recorder.teams.post-meeting.confirm.marker", in: view, window: window)
+        try pressActionMarker("recorder.teams.post-meeting.reload.marker", in: view)
+        for _ in 0..<50 {
+            if (descendantView("recorder.teams.post-meeting.preview", in: view) as? NSTextView)?.string == replacement {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(10))
+            window.layoutIfNeeded()
+        }
+        let reloadedEditor = try XCTUnwrap(descendantView("recorder.teams.post-meeting.preview", in: view) as? NSTextView)
+        XCTAssertEqual(reloadedEditor.string, replacement)
+        try pressActionMarker("recorder.teams.post-meeting.confirm.marker", in: view)
         for _ in 0..<25 where confirmed.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
         XCTAssertEqual(confirmed, [replacement])
     }
@@ -83,6 +91,11 @@ final class PostMeetingReviewRenderTests: XCTestCase {
     private func descendantView(_ identifier: String, in view: NSView) -> NSView? {
         if view.accessibilityIdentifier() == identifier { return view }
         return view.subviews.lazy.compactMap { self.descendantView(identifier, in: $0) }.first
+    }
+
+    private func pressActionMarker(_ identifier: String, in view: NSView) throws {
+        let button = try XCTUnwrap(descendantView(identifier, in: view) as? RecorderSettingsAccessibilityMarkerView)
+        XCTAssertTrue(button.accessibilityPerformPress(), "Could not activate: \(identifier)")
     }
 
     private func press(_ id: String, in view: NSView, window: NSWindow) async throws {

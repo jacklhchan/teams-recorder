@@ -96,6 +96,10 @@ final class CaptionWordEditorWindowTests: XCTestCase {
         try await pressCaptionButton("caption.word.\(data.line.id).0")
         XCTAssertEqual(data.line.parts[0].text, "Forti")
         try await pressCaptionButton("caption.word.discard")
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while data.line.parts[0].text != "forty", ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
         XCTAssertEqual(data.line.parts[0].text, "forty")
         XCTAssertNil(window.attachedSheet)
     }
@@ -119,6 +123,10 @@ extension XCTestCase {
             for window in NSApp.windows where window.isVisible {
                 guard let root = window.contentView,
                       let marker = marker(id + ".marker", in: root) else { continue }
+                if let action = marker as? RecorderSettingsAccessibilityMarkerView {
+                    if action.accessibilityPerformPress() { return }
+                    continue
+                }
                 let location = marker.convert(CGPoint(x: marker.bounds.midX, y: marker.bounds.midY), to: nil)
                 let down = try XCTUnwrap(NSEvent.mouseEvent(
                     with: .leftMouseDown, location: location, modifierFlags: [],

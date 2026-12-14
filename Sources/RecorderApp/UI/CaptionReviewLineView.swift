@@ -15,13 +15,12 @@ struct CaptionReviewLineView: View {
                 CaptionWordLayout {
                     ForEach(line.parts) { part in
                         if part.isChange {
-                            CaptionChangeButton(part: part, editable: resolve != nil, pauseFollowing: pauseFollowing) {
+                            CaptionChangeButton(part: part, actionID: "caption.word.\(line.id).\(part.id)", editable: resolve != nil, pauseFollowing: pauseFollowing) {
                                 beginEditing(CaptionWordEditTarget(lineID: line.id, part: part))
                             } discard: {
                                 guard let resolve else { throw CaptionWordError.stale }
                                 try resolve(line.id, part.id, .discard)
                             }
-                            .captionActionIdentifier("caption.word.\(line.id).\(part.id)")
                         } else {
                             let words = CaptionReviewPart.tokens(part.text)
                             ForEach(words.indices, id: \.self) { index in
@@ -42,6 +41,7 @@ struct CaptionReviewLineView: View {
 
 private struct CaptionChangeButton: View {
     let part: CaptionReviewPart
+    let actionID: String
     let editable: Bool
     let pauseFollowing: () -> Void
     let edit: () -> Void
@@ -51,14 +51,12 @@ private struct CaptionChangeButton: View {
     private var reduceMotion: Bool { reduceMotionOverride ?? systemReduceMotion }
     @State private var hovering = false
     @State private var open = false
+    private enum CloseAction { case edit, discard }
+    @State private var closeAction: CloseAction?
     @State private var error: String?
 
     var body: some View {
-        Button {
-            pauseFollowing()
-            error = nil
-            open = true
-        } label: {
+        Button(action: showActions) {
             VStack(alignment: .leading, spacing: 1) {
                 Text(verbatim: part.text.isEmpty ? "刪除" : display(part.text))
                     .font(.title3.weight(.medium))
@@ -82,6 +80,7 @@ private struct CaptionChangeButton: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .captionActionIdentifier(actionID, onPress: showActions)
         .disabled(!editable)
         .onHover { hovering = editable && $0 }
         .help("修改字詞或撤回這項校訂")
@@ -89,22 +88,13 @@ private struct CaptionChangeButton: View {
         .popover(isPresented: $open, arrowEdge: .bottom) {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 8) {
-                    Button {
-                        open = false
-                        edit()
-                    } label: { Label("編輯", systemImage: "pencil") }
+                    Button(action: startEdit) { Label("編輯", systemImage: "pencil") }
                     .buttonStyle(.borderedProminent)
-                    .captionActionIdentifier("caption.word.edit")
-                    Button {
-                        do {
-                            try withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) { try discard() }
-                            open = false
-                        }
-                        catch { self.error = error.localizedDescription }
-                    } label: { Label("撤回", systemImage: "xmark") }
+                    .captionActionIdentifier("caption.word.edit", onPress: startEdit)
+                    Button(action: startDiscard) { Label("撤回", systemImage: "xmark") }
                     .buttonStyle(.bordered)
                     .help("捨棄這項 AI 修改，還原原文")
-                    .captionActionIdentifier("caption.word.discard")
+                    .captionActionIdentifier("caption.word.discard", onPress: startDiscard)
                 }
                 if let error {
                     Label(error, systemImage: "exclamationmark.circle")
@@ -112,7 +102,44 @@ private struct CaptionChangeButton: View {
                 }
             }
             .padding(12)
+            .onDisappear {
+                guard let action = closeAction else { return }
+                Task { @MainActor in
+                    closeAction = nil
+                    switch action {
+                    case .edit:
+                        edit()
+                    case .discard:
+                        do {
+                            try withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) { try discard() }
+                        } catch {
+                            self.error = error.localizedDescription
+                            open = true
+                        }
+                    }
+                }
+            }
         }
+    }
+
+    private func showActions() {
+        guard editable, closeAction == nil else { return }
+        pauseFollowing()
+        error = nil
+        open = true
+    }
+
+    private func startEdit() {
+        guard open, closeAction == nil else { return }
+        closeAction = .edit
+        open = false
+    }
+
+    private func startDiscard() {
+        guard open, closeAction == nil else { return }
+        // Restoring the original removes this button from the row.
+        closeAction = .discard
+        open = false
     }
 
     private func display(_ value: String) -> String {
@@ -168,7 +195,7 @@ struct CaptionWordEditor: View {
                 Button("儲存", action: commit)
                     .keyboardShortcut(.defaultAction)
                     .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    .captionActionIdentifier("caption.word.save")
+                    .captionActionIdentifier("caption.word.save", onPress: commit)
             }
         }
         .padding(20)
@@ -222,9 +249,13 @@ private struct CaptionWordLayout: Layout {
 
 extension View {
     @ViewBuilder
-    func captionActionIdentifier(_ id: String) -> some View {
+    func captionActionIdentifier(_ id: String, onPress: (() -> Void)? = nil) -> some View {
         #if DEBUG
-        accessibilityIdentifier(id).background(RecorderPanelRenderLocationMarker(productionIdentifier: id))
+        if let onPress {
+            accessibilityIdentifier(id).background(RecorderSettingsAccessibilityMarker(identifier: id + ".marker", onPress: onPress))
+        } else {
+            accessibilityIdentifier(id).background(RecorderPanelRenderLocationMarker(productionIdentifier: id))
+        }
         #else
         accessibilityIdentifier(id)
         #endif

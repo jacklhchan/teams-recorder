@@ -158,4 +158,3 @@ actual dot event/read/reply must be verified separately in your account.
 
 - [Secure MCP Tunnel](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels)
 - [MCP Events for dots](https://developers.openai.com/plugins/build/mcp-events)
-

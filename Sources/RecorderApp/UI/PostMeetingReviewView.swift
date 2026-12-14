@@ -57,13 +57,12 @@ struct PostMeetingReviewSheet: View {
                     }
                     .disabled(submitting)
                 }
-                Button("Reload Preview") {
-                    do { transcript = try reload(); errorMessage = nil }
-                    catch { errorMessage = error.localizedDescription }
-                }
-                .disabled(submitting)
-                .accessibilityIdentifier("recorder.teams.post-meeting.reload")
-                .background(RecorderDestinationAccessibilityMarker(identifier: "recorder.teams.post-meeting.reload.marker"))
+                Button("Reload Preview", action: reloadPreview)
+                    .accessibilityIdentifier("recorder.teams.post-meeting.reload")
+                    .background(RecorderSettingsAccessibilityMarker(
+                        identifier: "recorder.teams.post-meeting.reload.marker", onPress: reloadPreview
+                    ))
+                    .disabled(submitting)
             }
             if !instructions.isEmpty {
                 Text("Instructions for Your dot").font(.headline)
@@ -79,24 +78,34 @@ struct PostMeetingReviewSheet: View {
             HStack {
                 Spacer()
                 Button("Later", action: close).keyboardShortcut(.cancelAction).disabled(submitting)
-                Button(pluginAvailable ? "一鍵交畀 Dot" : "Copy and Open Your dot") {
-                    guard !submitting else { return }
-                    submitting = true
-                    let displayed = transcript
-                    Task {
-                        errorMessage = await confirm(displayed)
-                        submitting = false
-                    }
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(localOnly || submitting || transcript.isEmpty)
-                .accessibilityIdentifier("recorder.teams.post-meeting.confirm")
-                .background(RecorderDestinationAccessibilityMarker(identifier: "recorder.teams.post-meeting.confirm.marker"))
+                Button(pluginAvailable ? "一鍵交畀 Dot" : "Copy and Open Your dot", action: confirmPreview)
+                    .buttonStyle(.borderedProminent)
+                    .accessibilityIdentifier("recorder.teams.post-meeting.confirm")
+                    .background(RecorderSettingsAccessibilityMarker(
+                        identifier: "recorder.teams.post-meeting.confirm.marker", onPress: confirmPreview
+                    ))
+                    .disabled(localOnly || submitting || transcript.isEmpty)
             }
         }
         .padding(22)
         .frame(minWidth: 500, idealWidth: 580, minHeight: 410, idealHeight: 480)
         .interactiveDismissDisabled(submitting)
+    }
+
+    private func reloadPreview() {
+        guard !submitting else { return }
+        do { transcript = try reload(); errorMessage = nil }
+        catch { errorMessage = error.localizedDescription }
+    }
+
+    private func confirmPreview() {
+        guard !localOnly, !submitting, !transcript.isEmpty else { return }
+        submitting = true
+        let displayed = transcript
+        Task {
+            errorMessage = await confirm(displayed)
+            submitting = false
+        }
     }
 }
 

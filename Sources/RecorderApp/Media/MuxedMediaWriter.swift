@@ -53,6 +53,7 @@ enum MuxedMediaWriterError: Error, Equatable {
 /// tests drive the same admission, FIFO, drain and finalization state machine.
 protocol MuxedMediaWriterBackend: AnyObject {
     var isAudioReady: Bool { get }
+    var isVideoReady: Bool { get }
     var failureDescription: String? { get }
     var outputURL: URL? { get }
     func installReadinessHandler(on queue: DispatchQueue, _ handler: @escaping () -> Void)
@@ -93,6 +94,7 @@ final class MuxedMediaWriter: MuxedMediaWriting, @unchecked Sendable {
         timescale: MuxedMediaProfile.encodedVideoTimescale
     )
     static let maximumAudioFIFO = CMTime(value: 240_000, timescale: 48_000)
+    private static let criticalVideoReadinessTimeout: Duration = .milliseconds(250)
 
     private let backend: MuxedMediaWriterBackend
     private let audioFormat: CMAudioFormatDescription
@@ -221,7 +223,19 @@ final class MuxedMediaWriter: MuxedMediaWriting, @unchecked Sendable {
                 if failureIsTerminal { throw latch(error) }
                 throw error
             }
-            guard backend.appendVideo(pixelBuffer, at: time) else {
+            if failureIsTerminal {
+                // A closing black frame must not be dropped. Give the encoder a
+                // short, bounded chance to accept it while preserving frame order.
+                // If it still cannot be accepted, retain the terminal failure.
+                let clock = ContinuousClock()
+                let deadline = clock.now.advanced(by: Self.criticalVideoReadinessTimeout)
+                while !backend.isVideoReady, backend.failureDescription == nil, clock.now < deadline {
+                    drainAudio()
+                    if let terminalError { throw terminalError }
+                    Thread.sleep(forTimeInterval: 0.002)
+                }
+            }
+            guard backend.isVideoReady, backend.appendVideo(pixelBuffer, at: time) else {
                 if let description = backend.failureDescription { throw latch(.writerFailed(description: description)) }
                 if failureIsTerminal { throw latch(.criticalVideoAppendFailed) }
                 throw MuxedMediaWriterError.videoAppendDropped
@@ -418,6 +432,7 @@ private final class AVFoundationMuxedBackend: MuxedMediaWriterBackend, @unchecke
     private var readinessObservation: NSKeyValueObservation?
     private var failureObservation: NSKeyValueObservation?
     var isAudioReady: Bool { audioInput.isReadyForMoreMediaData }
+    var isVideoReady: Bool { videoInput.isReadyForMoreMediaData }
     var failureDescription: String? { writer.status == .failed ? (writer.error?.localizedDescription ?? "writer status failed") : nil }
     var outputURL: URL? { writer.outputURL }
 

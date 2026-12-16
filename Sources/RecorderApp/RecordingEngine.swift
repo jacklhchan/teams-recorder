@@ -253,7 +253,9 @@ final class RecordingEngine: ObservableObject {
 
     var currentRecordingEpoch: UInt64? { recordingEpoch }
 
-    var supportsLiveMicrophoneSwitch: Bool { captureSource.supportsLiveMicrophoneSwitch }
+    var supportsLiveMicrophoneSwitch: Bool {
+        activeSelection?.webinarWindow == nil && captureSource.supportsLiveMicrophoneSwitch
+    }
 
     func switchMicrophone(to microphoneUID: String?) async -> MicrophoneSwitchOutcome {
         guard isRecording,
@@ -262,7 +264,7 @@ final class RecordingEngine: ObservableObject {
               let recordingEpoch else {
             return .unavailable(requestedUID: microphoneUID, reason: .notRecording)
         }
-        guard captureSource.supportsLiveMicrophoneSwitch else {
+        guard supportsLiveMicrophoneSwitch else {
             return .unavailable(requestedUID: microphoneUID, reason: .unsupported)
         }
 
@@ -332,6 +334,7 @@ final class RecordingEngine: ObservableObject {
         if forTeamsOpening, !isMonitoring, monitoringTransition == nil {
             openingMonitorLease = UUID()
         }
+        let microphoneUID = selection.webinarWindow == nil ? microphoneUID : nil
         let request = MonitoringRequest(
             selection: selection,
             microphoneUID: microphoneUID
@@ -395,13 +398,19 @@ final class RecordingEngine: ObservableObject {
         sourceSessionID = sessionID
         activeSelection = request.selection
         activeMicrophoneUID = request.microphoneUID
-        virtualMicPublisherState = microphoneAudioPaths.start(sessionID: sessionID)
+        let isWebinar = request.selection.webinarWindow != nil
+        if isWebinar {
+            isMicrophoneCaptureConnected = false
+        } else {
+            virtualMicPublisherState = microphoneAudioPaths.start(sessionID: sessionID)
+        }
 
         do {
             try await captureSource.start(
                 selection: request.selection,
                 microphoneUID: request.microphoneUID,
                 onAudio: { [weak self, callbackGate, microphoneAudioPaths] block in
+                    guard !isWebinar || block.source == .system else { return }
                     guard let ticket = callbackGate.begin(sessionID: sessionID) else { return }
                     let source = block.source
                     microphoneAudioPaths.process(block, ticket: ticket) { [weak self] update in
@@ -505,6 +514,7 @@ final class RecordingEngine: ObservableObject {
               !isSystemCaptureConnected,
               case let .application(targetApplication) = selection,
               case let .application(activeApplication) = activeSelection,
+              targetApplication.webinarWindow == nil, activeApplication.webinarWindow == nil,
               targetApplication.bundleIdentifier == activeApplication.bundleIdentifier else {
             throw CaptureSourceError.selectedApplicationUnavailable
         }
@@ -613,7 +623,7 @@ final class RecordingEngine: ObservableObject {
         if isRecording {
             return outputFolder ?? baseFolder
         }
-        guard let sourceSessionID else {
+        guard let sourceSessionID, activeSelection == selection else {
             throw RecordingEngineError.captureStartFailed("Capture session did not start.")
         }
 
@@ -632,6 +642,9 @@ final class RecordingEngine: ObservableObject {
         guard let admittedSession = admittedPendingSession else { throw RecordingEngineError.cannotCreateFolder }
         let pendingStore = RecordingPendingStore(root: baseFolder)
 
+        if selection.webinarWindow != nil {
+            activeFilterRevision = CaptureFilterCoordinator.startupRevision
+        }
         let outputs = RecordingOutputURLs(folder: folder)
         nextRecordingEpoch &+= 1
         let epoch = nextRecordingEpoch
@@ -699,6 +712,17 @@ final class RecordingEngine: ObservableObject {
         meetingScreenCaptureState = .off
         hasHardScreenFailure = false
         hasCountedMuxFallback = false
+        if let window = selection.webinarWindow {
+            screenToggleGeneration &+= 1
+            let descriptor = TeamsWindowDescriptor(identity: window.identity, title: window.title, frame: .zero,
+                                                   isOnScreen: true, layer: 0, firstSeenAt: recordingStart, lastSurfacedAt: nil)
+            screenTarget = descriptor
+            screenCaptureRequested = true
+            activeScreenFilterRevision = activeFilterRevision
+            mediaCoordinator?.setScreenCaptureRequested(true, expectedRevision: activeFilterRevision,
+                window: .init(processID: window.identity.processID, windowID: window.identity.windowID, title: window.title))
+            meetingScreenCaptureState = .awaitingFrames(descriptor)
+        }
         videoIngress.activate(sessionID: sourceSessionID, epoch: epoch, coordinator: mediaCoordinator)
         return folder
     }
@@ -770,7 +794,8 @@ final class RecordingEngine: ObservableObject {
                             mediaKind: outcome.mediaKind,
                             screenIntervals: outcome.screenIntervals,
                             capturedTeamsWindow: outcome.capturedWindow,
-                            recoveryState: outcome.recoveryState
+                            recoveryState: outcome.recoveryState,
+                            source: activeSelection?.webinarWindow != nil ? .webinar : .manual
                         ),
                         recordingSession
                     )
@@ -827,6 +852,7 @@ final class RecordingEngine: ObservableObject {
         includeAudioActivity: Bool = false,
         manualOverride: TeamsWindowIdentity?
     ) async -> TeamsWindowRefreshOutcome {
+        guard activeSelection?.webinarWindow == nil else { return .unknown }
         screenToggleGeneration &+= 1
         let generation = screenToggleGeneration
         let previousManualOverride = teamsManualWindowOverride
@@ -939,6 +965,7 @@ final class RecordingEngine: ObservableObject {
     }
 
     func resetTeamsWindowResolution() {
+        guard activeSelection?.webinarWindow == nil else { return }
         screenToggleGeneration &+= 1
         teamsWindowResolver.resetForApplicationRestart()
         teamsSourceProcessID = nil
@@ -954,7 +981,7 @@ final class RecordingEngine: ObservableObject {
     }
 
     func setScreenCaptureRequested(_ requested: Bool) async {
-        guard isRecording, let coordinator = mediaCoordinator else { return }
+        guard activeSelection?.webinarWindow == nil, isRecording, let coordinator = mediaCoordinator else { return }
         screenToggleGeneration &+= 1
         let generation = screenToggleGeneration
         screenCaptureRequested = requested
@@ -1194,7 +1221,7 @@ final class RecordingEngine: ObservableObject {
         default:
             break
         }
-        captureStatus = CaptureStatusMapper.status(for: event)
+        captureStatus = CaptureStatusMapper.status(for: event, isWebinar: activeSelection?.webinarWindow != nil)
 
         switch event {
         case .applicationDisconnected, .selectedApplicationRequiresReconnect,
@@ -1232,6 +1259,14 @@ final class RecordingEngine: ObservableObject {
                activeFilterRevision == revision {
                 mediaCoordinator?.markScreenSourceUnavailable()
                 meetingScreenCaptureState = .targetLost(screenTarget)
+                if activeSelection?.webinarWindow != nil, !isStopping {
+                    hasHardScreenFailure = true
+                    if let onUnexpectedStopRequested {
+                        onUnexpectedStopRequested(event)
+                    } else {
+                        Task { @MainActor [weak self] in _ = await self?.stop() }
+                    }
+                }
             }
         case let .screenFrameUnavailable(revision):
             if isRecording,

@@ -33,7 +33,7 @@ enum CaptureStatus: Equatable {
 }
 
 enum CaptureStatusMapper {
-    static func status(for event: CaptureEvent) -> CaptureStatus {
+    static func status(for event: CaptureEvent, isWebinar: Bool = false) -> CaptureStatus {
         switch event {
         case .applicationDisconnected, .selectedApplicationRequiresReconnect:
             return .warning("App audio disconnected")
@@ -62,9 +62,9 @@ enum CaptureStatusMapper {
         case .streamFailed:
             return .error("Audio capture failed")
         case .screenTargetLost:
-            return .warning("Teams screen target was closed")
+            return .warning(isWebinar ? "Webinar window was closed" : "Teams screen target was closed")
         case .screenFrameUnavailable:
-            return .warning("Teams screen frame unavailable")
+            return .warning(isWebinar ? "Webinar window frame unavailable" : "Teams screen frame unavailable")
         case .screenCaptureFailed:
             return .warning("Screen frame capture unavailable")
         }
@@ -208,11 +208,13 @@ enum CaptureMicrophoneAuthorization {
 enum CapturePermissionPreflight {
     static func error(
         screenCaptureAllowed: Bool,
-        microphoneAuthorization: CaptureMicrophoneAuthorization
+        microphoneAuthorization: CaptureMicrophoneAuthorization,
+        requiresMicrophone: Bool = true
     ) -> CaptureEvent? {
         guard screenCaptureAllowed else {
             return .screenRecordingPermissionDenied
         }
+        guard requiresMicrophone else { return nil }
         switch microphoneAuthorization {
         case .authorized:
             return nil
@@ -547,6 +549,7 @@ struct SelectedApplicationSessionState {
         to application: CaptureApplication
     ) -> SelectedApplicationReconnectUpdate? {
         guard isDisconnected,
+              self.application.webinarWindow == nil, application.webinarWindow == nil,
               reconnectUpdate == nil,
               application.bundleIdentifier == self.application.bundleIdentifier else {
             return nil
@@ -796,8 +799,9 @@ final class ScreenCaptureSource: NSObject {
                 SelectedApplicationSessionState.init(application:)
             )
             self.selectedMicrophoneUID = selectedMicrophoneUID
+            self.committedScreenTarget = selectedApplication?.webinarWindow?.identity
             let initialIntent = selectedApplication.map {
-                CaptureStreamIntent(filter: .application($0), cadence: .idle)
+                CaptureStreamIntent(filter: .application($0), cadence: $0.webinarWindow == nil ? .idle : .enabled)
             }
             let initialRevision = initialIntent.map { _ in
                 CaptureFilterCoordinator.startupRevision
@@ -841,7 +845,7 @@ final class ScreenCaptureSource: NSObject {
         to microphoneUID: String?,
         lifecycle token: MicrophoneSwitchLifecycleToken
     ) async -> MicrophoneSwitchOutcome {
-        guard let session = currentSession() else {
+        guard let session = currentSession(), session.routingPlan.outputs.contains(.microphone) else {
             return .unavailable(requestedUID: microphoneUID, reason: .streamStopped)
         }
         do {
@@ -1385,11 +1389,12 @@ final class ScreenCaptureSource: NSObject {
         var pendingSession: ActiveSession?
         var didInstallSession = false
         do {
+            let isWebinar = selection.webinarWindow != nil
             if let permissionError = CapturePermissionPreflight.error(
                 screenCaptureAllowed: CGPreflightScreenCaptureAccess(),
                 microphoneAuthorization: CaptureMicrophoneAuthorization(
                     AVCaptureDevice.authorizationStatus(for: .audio)
-                )
+                ), requiresMicrophone: !isWebinar
             ) {
                 throw CaptureErrorMapper.sourceError(for: permissionError)
             }
@@ -1406,7 +1411,7 @@ final class ScreenCaptureSource: NSObject {
                 content: content,
                 display: display
             )
-            let captureDeviceUID = try MicrophoneDeviceResolver.resolveCurrentCaptureDeviceUID(
+            let captureDeviceUID = isWebinar ? nil : try MicrophoneDeviceResolver.resolveCurrentCaptureDeviceUID(
                 coreAudioUID: microphoneUID
             )
 
@@ -1420,7 +1425,8 @@ final class ScreenCaptureSource: NSObject {
                 }
                 let configuration = Self.startupConfiguration(
                     pixelFormat: pixelFormat,
-                    microphoneUID: captureDeviceUID
+                    microphoneUID: captureDeviceUID,
+                    isWebinar: isWebinar
                 )
                 let stream = SCStream(filter: filter, configuration: configuration, delegate: self)
                 let token = sessionGate.issueToken(streamIdentity: ObjectIdentifier(stream))
@@ -1520,6 +1526,14 @@ final class ScreenCaptureSource: NSObject {
             false,
             onScreenWindowsOnly: false
         ) else {
+            return
+        }
+        if let target = snapshot.application.webinarWindow {
+            guard target.resolve(in: content) == nil,
+                  observeSelectedApplication(session, snapshot: snapshot, listed: false, process: .unknown) != nil
+            else { return }
+            // Never apply the Teams app-wide fallback to a lost webinar window.
+            session.output.enqueue(event: .screenTargetLost(CaptureFilterCoordinator.startupRevision))
             return
         }
         let isCurrentProcessPresent = content.applications.contains {
@@ -1626,6 +1640,15 @@ final class ScreenCaptureSource: NSObject {
                 exceptingWindows: []
             )
         case let .application(selected):
+            if let target = selected.webinarWindow {
+                guard target.application == selected, let window = target.resolve(in: content),
+                      window.isOnScreen, !window.frame.isEmpty else {
+                    throw CaptureSourceError.selectedApplicationUnavailable
+                }
+                // ScreenCaptureKit scopes video to this window and audio to
+                // the owning app, including audio attributed to it by macOS.
+                return SCContentFilter(desktopIndependentWindow: window)
+            }
             guard let currentApplication = content.applications.first(where: {
                 $0.processID == selected.processID &&
                     $0.bundleIdentifier == selected.bundleIdentifier
@@ -1721,16 +1744,17 @@ final class ScreenCaptureSource: NSObject {
 
     private static func startupConfiguration(
         pixelFormat: ScreenCaptureStartupPixelFormat,
-        microphoneUID: String?
+        microphoneUID: String?,
+        isWebinar: Bool
     ) -> SCStreamConfiguration {
         let configuration = SCStreamConfiguration()
         configuration.capturesAudio = true
-        configuration.captureMicrophone = true
+        configuration.captureMicrophone = !isWebinar
         configuration.sampleRate = Int(SampleBufferConverter.outputSampleRate)
         configuration.channelCount = 2
         configuration.excludesCurrentProcessAudio = true
         configuration.microphoneCaptureDeviceID = microphoneUID
-        configureScreenFrames(configuration, cadence: .idle)
+        configureScreenFrames(configuration, cadence: isWebinar ? .enabled : .idle)
         configuration.pixelFormat = pixelFormat.coreVideoValue
         return configuration
     }
@@ -2226,7 +2250,7 @@ final class ScreenCaptureSource: NSObject {
         silenceThreshold: TimeInterval
     ) -> (ActiveSession, CaptureEvent)? {
         stateLock.lock()
-        guard let session = activeSession,
+        guard let session = activeSession, session.routingPlan.outputs.contains(.microphone),
               lifecycle.isActive(session.token) else {
             stateLock.unlock()
             return nil

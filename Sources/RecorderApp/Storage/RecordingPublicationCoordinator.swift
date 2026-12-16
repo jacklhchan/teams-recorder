@@ -162,7 +162,7 @@ final class RecordingPublicationCoordinator: RecordingPublicationCoordinating {
 
     private func canRevalidate(_ item: RecordingPublicationItem) -> Bool {
         item.state == .needsAttention && item.failureCategory == "invalidSource"
-            && (item.recordingSource == .teamsAutomatic || item.verificationRetries != nil)
+            && (item.recordingSource.isPostMeetingSource || item.verificationRetries != nil)
             && completePublication(item)
     }
 

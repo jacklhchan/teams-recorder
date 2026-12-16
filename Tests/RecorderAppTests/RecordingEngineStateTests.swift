@@ -47,6 +47,167 @@ final class RecordingEngineStateTests: XCTestCase {
         XCTAssertLessThan((5500..<8500).map { abs(mono[$0]) }.max() ?? 1, 0.01)
     }
 
+    private func webinarModel(_ source: FakeCaptureSource) throws -> (AppModel, WebinarWindow) {
+        let root = temporaryFolder()
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defaults.set("yue", forKey: "liveTranscriptLanguage")
+        // Destination publication uses O_NOFOLLOW for every ancestor.
+        let out = URL(fileURLWithPath: "/private/tmp", isDirectory: true)
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
+        let app = AppModel(defaults: defaults,
+            appPaths: .init(homeDirectory: root, applicationSupportRoot: root),
+            recorder: RecordingEngine(captureSource: source, onRecordingStopped: { result in
+                print("Webinar media outcome", result?.health.summary ?? "none", result?.warning ?? "no warning",
+                      result?.mediaKind.rawValue ?? "none", result?.recordingURL.lastPathComponent ?? "none")
+            }),
+            recordingDestinationStore: WebinarTestDestination(url: out),
+            inputDevices: { [] }, defaultInputDeviceID: { nil },
+            performStartupWork: false, initialOutputFolder: out)
+        app.systemAudioPermission = .granted
+        app.microphonePermission = .denied
+        addTeardownBlock { @MainActor in
+            app.shutdown()
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: out)
+            try? FileManager.default.removeItem(at: root)
+        }
+        return (app, WebinarWindow(identity: .init(processID: 80, windowID: 24), title: "Fixture",
+                                   name: "Safari", bundleIdentifier: "com.apple.Safari", launchDate: Date()))
+    }
+
+    func testWebinarPreviewStopDuringDelayedStartCannotLeaveCaptureRunning() async throws {
+        let source = FakeCaptureSource()
+        let (model, window) = try webinarModel(source)
+        source.pauseStarts = true
+        XCTAssertTrue(model.scheduleWebinar(window, preview: true))
+        for _ in 0..<100 where !source.hasPausedStart { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(source.hasPausedStart, model.statusMessage)
+        XCTAssertEqual(model.stopRecordingFromControl(), .accepted)
+        try await Task.sleep(for: .milliseconds(30))
+        XCTAssertTrue(model.isCaptureLifecycleWorking)
+        source.resumeAllStarts()
+        for _ in 0..<200 where model.isCaptureLifecycleWorking { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertFalse(model.recorder.isRecording)
+        XCTAssertNil(model.webinarWindow)
+        XCTAssertNil(model.webinarSchedule)
+        XCTAssertTrue(model.postMeetingJobs.isEmpty)
+        if model.recorder.isRecording { _ = await model.recorder.stop() }
+    }
+
+    func testScheduledWebinarCancellationAndSingleStartWithRealMovie() async throws {
+        let source = FakeCaptureSource()
+        let (model, window) = try webinarModel(source)
+        let original = model.captureSelection
+        XCTAssertFalse(model.scheduleWebinar(window, start: .distantPast))
+        XCTAssertTrue(model.scheduleWebinar(window, start: Date().addingTimeInterval(0.1)))
+        XCTAssertFalse(model.scheduleWebinar(window, start: Date().addingTimeInterval(0.2)))
+        model.cancelWebinarSchedule()
+        try await Task.sleep(for: .milliseconds(180))
+        XCTAssertEqual(source.startCount, 0)
+        XCTAssertTrue(model.scheduleWebinar(window, start: Date().addingTimeInterval(0.1)))
+        for _ in 0..<200 where model.recordingOwnership != .webinar { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(model.recordingOwnership, .webinar, model.statusMessage)
+        XCTAssertEqual(model.captions.activeLanguage, .mandarin)
+        XCTAssertEqual(model.captions.selectedLanguage, .cantonese)
+        XCTAssertNil(model.webinarSchedule)
+        XCTAssertEqual(source.startedSelections, [.application(window.application)])
+        XCTAssertFalse(model.scheduleWebinar(window))
+        let tone = (0..<960).map { Float(sin(Double($0) * Double.pi / 48)) * 0.5 }
+        for frame in 0..<60 {
+            source.emit(try block(.system, frame: Int64(frame * 960), samples: tone))
+            if frame % 5 == 0 {
+                // Use the same IOSurface-backed buffer the real capture writer receives.
+                let pixels = try VideoFrameSurface.makeBlack(format: .bgra).pixelBuffer
+                CVPixelBufferLockBaseAddress(pixels, [])
+                memset(CVPixelBufferGetBaseAddress(pixels), frame < 30 ? 130 : 220, CVPixelBufferGetDataSize(pixels))
+                CVPixelBufferUnlockBaseAddress(pixels, [])
+                source.emit(video: .init(pixelBuffer: pixels, sourcePTS: CMTime(value: Int64(frame), timescale: 50),
+                    status: .complete, filterRevision: CaptureFilterCoordinator.startupRevision))
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(model.stopRecordingFromControl(), .accepted)
+        for _ in 0..<400 where model.isCaptureLifecycleWorking || model.statusMessage != "Published" {
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        XCTAssertNil(model.webinarWindow)
+        XCTAssertEqual(model.captureSelection, original)
+        XCTAssertEqual(model.captions.liveLanguageCode, "yue")
+        // Startup library refresh is disabled in this isolated fixture. Read the published artifact.
+        let session = try XCTUnwrap(RecordingSessionStore.load(from: model.outputFolder).first, model.statusMessage)
+        XCTAssertEqual(session.metadata.source, .webinar)
+        XCTAssertTrue(model.postMeetingJobs.isEmpty)
+        XCTAssertTrue(model.lastHealthReport?.systemSignalSeen == true)
+        XCTAssertFalse(model.lastHealthReport?.micSignalSeen == true)
+        let asset = AVURLAsset(url: session.recordingURL)
+        let video = try await asset.loadTracks(withMediaType: .video)
+        let audio = try await asset.loadTracks(withMediaType: .audio)
+        print("Webinar session", session.recordingURL.lastPathComponent, session.metadata.screenIntervals)
+        XCTAssertEqual(video.count, 1)
+        XCTAssertEqual(audio.count, 1)
+        guard !video.isEmpty else { return }
+        let generator = AVAssetImageGenerator(asset: asset)
+        // Exclude the initial black keyframe. Require a frame near the requested midpoint.
+        generator.requestedTimeToleranceBefore = CMTime(value: 1, timescale: 8)
+        generator.requestedTimeToleranceAfter = CMTime(value: 1, timescale: 8)
+        let image = try await generator.image(at: CMTime(value: 1, timescale: 2)).image
+        let context = try XCTUnwrap(CGContext(data: nil, width: 1, height: 1, bitsPerComponent: 8,
+            bytesPerRow: 4, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
+        context.draw(image, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+        XCTAssertGreaterThan(try XCTUnwrap(context.data).load(as: UInt8.self), 50, "Expected synthetic window content rather than a black fallback")
+    }
+
+    func testWebinarReplacesTeamsMonitorPinsVideoAndIgnoresMicrophone() async throws {
+        let (engine, media, source) = coordinatorEngine()
+        let root = temporaryFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let teams = CaptureApplication(processID: teamsProcessID, bundleIdentifier: "com.microsoft.teams2", name: "Teams")
+        try await engine.startMonitoring(selection: .application(teams), microphoneUID: "A")
+        let window = WebinarWindow(identity: .init(processID: 812, windowID: 42), title: "Session",
+                                   name: "Safari", bundleIdentifier: "com.apple.Safari", launchDate: Date())
+        _ = try await engine.start(selection: .application(window.application), microphoneUID: "A", baseFolder: root)
+        XCTAssertEqual(source.startedSelections, [.application(teams), .application(window.application)])
+        XCTAssertNil(source.startedMicrophoneUID)
+        XCTAssertFalse(engine.isMicrophoneCaptureConnected)
+        XCTAssertFalse(engine.supportsLiveMicrophoneSwitch)
+        XCTAssertEqual(media.screenRequests.count, 1)
+        XCTAssertEqual(media.screenRequests.first?.window?.windowID, window.identity.windowID)
+        XCTAssertEqual(media.screenRequests.first?.revision, CaptureFilterCoordinator.startupRevision)
+        await engine.setScreenCaptureRequested(false)
+        engine.resetTeamsWindowResolution()
+        assertAwaitingFrames(engine.meetingScreenCaptureState, identity: window.identity)
+        XCTAssertTrue(source.videoTargets.isEmpty)
+        var captions = [CaptionAudioBlock]()
+        engine.subtitleAudio = { captions.append($0) }
+        source.emit(try block(.system, frame: 100, samples: [0.25, 0.25, 0.25, 0.25]))
+        XCTAssertEqual(media.audioBlocks.count, 1, "No microphone packet is required for live output")
+        source.emit(try block(.microphone, frame: 104, samples: [0.5, 0.5, 0.5, 0.5]))
+        source.emit(try block(.system, frame: 104, samples: [0.25, 0.25, 0.25, 0.25]))
+        let original = try videoFrame(seconds: 0)
+        source.emit(video: ScreenVideoFrame(pixelBuffer: original.pixelBuffer, sourcePTS: original.sourcePTS,
+                                            status: .complete, filterRevision: CaptureFilterCoordinator.startupRevision))
+        for _ in 0..<100 {
+            if engine.screenThumbnail != nil { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertNotNil(engine.screenThumbnail)
+        XCTAssertEqual(media.videoFrames.count, 1)
+        var stop: CaptureEvent?
+        engine.onUnexpectedStopRequested = { stop = $0 }
+        source.emit(event: .screenTargetLost(CaptureFilterCoordinator.startupRevision))
+        await waitUntil { stop != nil }
+        assertTargetLost(engine.meetingScreenCaptureState, identity: window.identity)
+        XCTAssertEqual(engine.captureStatus, .warning("Webinar window was closed"))
+        XCTAssertNil(engine.screenThumbnail)
+        _ = await engine.stop()
+        XCTAssertEqual(media.audioBlocks.count, 2)
+        XCTAssertEqual(media.audioBlocks.last?.left, [0.12, 0.12, 0.12, 0.12])
+        XCTAssertEqual(captions.last?.microphone, [0, 0, 0, 0])
+        XCTAssertEqual(captions.first?.system, [0.25, 0.25, 0.25, 0.25])
+    }
+
     func testOpeningAudioRequiresUncancelledAutomaticAdmission() async throws {
         for (admitted, cancelled) in [(true, false), (false, false), (true, true)] {
             let (engine, media, source) = coordinatorEngine()
@@ -3601,4 +3762,19 @@ private func XCTAssertThrowsErrorAsync(
         try await expression()
         XCTFail("Expected error", file: file, line: line)
     } catch {}
+}
+
+private final class WebinarTestDestination: RecordingDestinationStoring {
+    let currentIdentity: RecordingDestinationIdentity? = .init(id: UUID())
+    let url: URL
+    init(url: URL) { self.url = url }
+    func restore(defaultURL: URL) -> RecordingDestinationSelection {
+        .init(identity: currentIdentity, url: url, state: .ready)
+    }
+    func save(_ url: URL) throws { XCTAssertEqual(url, self.url) }
+    func access(identity: RecordingDestinationIdentity) throws -> RecordingDestinationAccess {
+        XCTAssertEqual(identity, currentIdentity)
+        return .init(url: url, close: {})
+    }
+    func prune(keeping: Set<RecordingDestinationIdentity>) {}
 }

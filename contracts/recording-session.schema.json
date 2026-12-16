@@ -135,6 +135,7 @@
       "enum": [
         "manual",
         "teamsAutomatic",
+        "webinar",
         "imported"
       ]
     },

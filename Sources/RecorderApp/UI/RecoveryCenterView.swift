@@ -162,6 +162,7 @@ struct RecoveryCenterView: View {
         switch source {
         case .manual: "Manual recording"
         case .teamsAutomatic: "Automatic meeting recording"
+        case .webinar: "Webinar recording"
         case .imported: "Imported recording"
         }
     }

@@ -19,7 +19,7 @@ private struct SystemPostMeetingNoticeClient: PostMeetingNoticeClient {
     func deliver(_ id: UUID) async throws {
         guard PostMeetingNotifications.hasNotificationHost else { throw CocoaError(.featureUnsupported) }
         let content = UNMutableNotificationContent()
-        content.title = "Teams transcript ready"
+        content.title = "Meeting transcript ready"
         content.body = "Open Recorder to review the transcript and check sharing status."
         content.categoryIdentifier = PostMeetingNotifications.category
         // Lock-screen notifications contain no meeting titles, transcript or local paths.

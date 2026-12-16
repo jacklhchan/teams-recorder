@@ -27,7 +27,7 @@ private enum StagingError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
-        case .sourceChanged: "The original Teams recording changed or is unavailable."
+        case .sourceChanged: "The original recording changed or is unavailable."
         case .copyFailed: "The recording could not be prepared for transcription."
         }
     }

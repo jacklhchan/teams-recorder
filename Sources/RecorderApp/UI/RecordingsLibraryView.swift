@@ -852,6 +852,7 @@ private struct SessionListView: View {
     private func sourceTitle(for session: RecordingSession) -> String {
         switch session.metadata.source {
         case .teamsAutomatic: "Teams"
+        case .webinar: "Webinar"
         case .manual: "Manual"
         case .imported: "Imported"
         }

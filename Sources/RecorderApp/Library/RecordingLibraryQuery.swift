@@ -202,6 +202,8 @@ private extension RecordingSource {
             "Manual"
         case .teamsAutomatic:
             "Teams Automatic"
+        case .webinar:
+            "Webinar"
         case .imported:
             "Imported"
         }

@@ -136,13 +136,13 @@ struct DotShareSheet: View {
             Task { @MainActor in
                 defer { submitting = false }
                 guard canSend() else { errorMessage = "Recording unavailable."; return }
-                let outcome = await feature.handoffConfirmed(request, sourceFolder: draft.sessionID)
+                let outcome = await feature.handoffConfirmed(request, sourceFolder: draft.sessionID, webinar: draft.webinar)
                 if outcome.route == .pluginOutbox { queued = true }
                 else { errorMessage = outcome.message }
             }
             return
         }
-        let result = feature.prepareManualSend(request, sourceFolder: draft.sessionID)
+        let result = feature.prepareManualSend(request, sourceFolder: draft.sessionID, webinar: draft.webinar)
         if result.accepted { dismiss() } else { errorMessage = result.message }
     }
 }

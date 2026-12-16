@@ -73,7 +73,7 @@ struct ManualAstraInput: Equatable, Sendable {
 
     init?(session: RecordingSession) {
         var info = stat()
-        guard session.metadata.source == .teamsAutomatic,
+        guard session.metadata.source.isPostMeetingSource,
               let folder = PostMeetingFileIdentity(session.folderURL, kind: S_IFDIR),
               lstat(session.recordingURL.path, &info) == 0,
               let media = PostMeetingFileIdentity(info, kind: S_IFREG) else { return nil }
@@ -106,6 +106,21 @@ struct TeamsPostMeetingJob: Identifiable, Codable, Equatable, Sendable {
     let recordingIdentity: PostMeetingFileIdentity
     let recordingRevision: PostMeetingAudioRevision?
     var verifiedMediaSHA: String? = nil
+    // Older queue records are all Teams jobs.
+    var source: RecordingSource? = nil
+    var isWebinar: Bool { source == .webinar }
+
+    func reviewTranscript() throws -> String {
+        if isWebinar {
+            guard let original = try TeamsPostMeetingTranscriptSource.originalAstra(in: folderURL) else {
+                throw DotSharingError.unavailable
+            }
+            return original.text
+        }
+        let snapshot = try TeamsPostMeetingTranscriptSource.reviewDocument(in: folderURL)
+        guard let text = String(data: snapshot.data, encoding: .utf8) else { throw DotSharingError.unavailable }
+        return text
+    }
 
     func manualAstraDigest(folder: URL, recording: URL, since: Double, codex: Double) -> String? {
         guard folder.standardizedFileURL.path == folderURL.path, recording.standardizedFileURL.path == recordingURL.path,
@@ -120,7 +135,7 @@ private enum PostMeetingQueueError: LocalizedError {
     case unavailableStore, missingJob, invalidTransition
     var errorDescription: String? {
         switch self {
-        case .unavailableStore: "The Teams post-meeting queue could not be read."
+        case .unavailableStore: "The post-meeting queue could not be read."
         case .missingJob: "This meeting is outside the current queue."
         case .invalidTransition: "This meeting's review decision has already changed."
         }
@@ -150,7 +165,7 @@ final class TeamsPostMeetingQueue {
         completion: RecordingPublicationCompleted, workspace: URL, enabled: Bool,
         language: MeetingLanguage, enabledSince: Date? = nil, codexSince: Double? = nil
     ) throws -> Bool {
-        guard enabled, completion.source == .teamsAutomatic,
+        guard enabled, completion.source.isPostMeetingSource,
               workspace.isFileURL, completion.folderURL.isFileURL, completion.recordingURL.isFileURL else { return false }
         let root = workspace.resolvingSymlinksInPath().standardizedFileURL
         let suppliedFolder = completion.folderURL.standardizedFileURL
@@ -167,14 +182,19 @@ final class TeamsPostMeetingQueue {
             for: RecordingSessionStore.session(for: folder, recordingURL: media), timeZoneID: zone
         )
         guard let started, enabledSince.map({ started >= $0 }) ?? true else { return false }
+        let authorization = codexSince.flatMap { $0 > 0 && started.timeIntervalSince1970 >= $0 ? $0 : nil }
+        // Webinars must never fall back to the saved provider or completed live captions.
+        guard completion.source != .webinar || authorization != nil else { return false }
         var records = try readJobs()
         guard !records.contains(where: { $0.id == completion.itemID }) else { return false }
-        records.append(.init(id: completion.itemID, folderURL: folder, recordingURL: media, language: language,
+        records.append(.init(id: completion.itemID, folderURL: folder, recordingURL: media,
+                             language: completion.source == .webinar ? .mandarin : language,
                              createdAt: Date(), meetingStart: started, timezoneID: zone, stage: .pending,
-                             codexAuthorization: codexSince.flatMap { $0 > 0 && started.timeIntervalSince1970 >= $0 ? $0 : nil },
+                             codexAuthorization: authorization,
                              workspaceURL: root, workspaceIdentity: workspaceID,
                              folderIdentity: folderID, recordingIdentity: mediaSnapshot.identity,
-                             recordingRevision: mediaSnapshot.revision, verifiedMediaSHA: completion.verifiedMediaSHA))
+                             recordingRevision: mediaSnapshot.revision, verifiedMediaSHA: completion.verifiedMediaSHA,
+                             source: completion.source))
         try save(records)
         return true
     }
@@ -244,7 +264,7 @@ final class TeamsPostMeetingQueue {
         try OwnerOnlyArtifactWriter.writeAtomically(try JSONEncoder().encode(Array(commits.suffix(64))), to: commitsURL)
     }
 
-    // A manual run can finish before publication recovery creates the Teams job.
+    // A manual run can finish before publication recovery creates the post-meeting job.
     // Only a validated, consent-bound job may consume the local commit.
     func reconcileAstra(in workspace: URL, dotSince: Double, codexSince: Double,
                         store: DotShareOutbox) throws -> Bool {

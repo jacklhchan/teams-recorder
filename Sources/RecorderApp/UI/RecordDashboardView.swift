@@ -95,6 +95,7 @@ struct RecordDashboardView: View {
                         openCaptureSettings: openCaptureSettings
                     )
                 }
+                WebinarModeView(model: model, recorder: model.recorder)
                 let acknowledgmentKey = model.recoveryCenterSnapshot.dashboardAcknowledgmentKey
                 if model.recordingPublicationPresentation.dashboardRetainedCount > 0 && acknowledgmentKey != acknowledgedAttention {
                     RecordDashboardPendingPublicationBanner(model: model, dismiss: acknowledgmentKey.map { key in
@@ -112,8 +113,12 @@ struct RecordDashboardView: View {
                 VStack(alignment: .leading, spacing: 10) {
                     Label("Audio Sources", systemImage: "slider.horizontal.3")
                         .font(.headline).accessibilityAddTraits(.isHeader)
-                    CaptureSourceControlsView(model: model, content: .recording)
-                    RecordingMicrophonePicker(model: model)
+                    if let browser = model.webinarWindow {
+                        Label(browser.name + " · Browser audio only", systemImage: "speaker.wave.2")
+                    } else {
+                        CaptureSourceControlsView(model: model, content: .recording)
+                        RecordingMicrophonePicker(model: model)
+                    }
                 }
                 .padding(14)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -169,7 +174,7 @@ struct RecordDashboardView: View {
                         ? "local-muted"
                         : (model.nativeInputMicMuted ? "input-muted" : "active")
                 )
-                .disabled(toolbarPresentation.muteDisabled)
+                .disabled(toolbarPresentation.muteDisabled || model.webinarWindow != nil)
             }
 
             ToolbarSpacer(.fixed)
@@ -566,7 +571,7 @@ private struct RecordDashboardMeters: View {
                 .accessibilityIdentifier("system-meter")
                 .background(RecordDashboardFrameMarker(identifier: "system-meter"))
             Divider()
-            RecordDashboardMeter(title: "Mic Input", subtitle: model.selectedMicDevice?.name ?? "Microphone",
+            RecordDashboardMeter(title: "Mic Input", subtitle: model.webinarWindow != nil ? "Off for webinar" : (model.selectedMicDevice?.name ?? "Microphone"),
                                  state: microphoneState, level: recorder.micLevel,
                                  tint: recorder.micMuted ? .secondary : RecorderVisualStyle.microphone)
                 .accessibilityIdentifier("microphone-meter")

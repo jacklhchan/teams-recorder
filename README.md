@@ -177,6 +177,28 @@ The default capture path does not require BlackHole or a system-output change.
 Choose `All System Audio` or `Selected App`, then choose the microphone that
 should feed both the recording and `Local Recorder Virtual Mic`.
 
+## Webinar Mode
+
+Open the webinar in its own Safari, Chrome, Edge, Firefox, Arc or Brave window.
+In **Record → Webinar Mode → Choose Window**, select that window. Use
+**Test 20 Seconds** to save a temporary local preview with Mandarin captions.
+**Show Test** reveals the file. Previews skip library publication, Astra and Dot.
+
+Choose **Now** or **Schedule**. A schedule runs once in local time and can be
+cancelled on the Record screen. Keep Recorder running, your Mac awake and
+the window visible. Closing Recorder cancels the schedule. If the recorder is
+busy or the start is missed by more than a minute, it skips the webinar.
+
+Video follows the selected window, including any tab changes. Audio covers
+the entire browser, so silence other tabs. The microphone is excluded.
+Use **Stop Recording** at the end. Closing the selected window stops capture.
+The normal audio source and language preferences stay unchanged.
+
+Webinars start local Mandarin captions. The post-meeting Codex and Dot
+preferences apply to immediate and scheduled webinars. With both enabled,
+Recorder sends the audio to Astra High, then queues only the verified original
+Astra transcript for Dot. Live captions stay separate.
+
 ## Recording Output
 
 Each session creates a folder under the selected output folder:
@@ -194,7 +216,7 @@ Earlier versions used `recording.m4a`, which the library still supports.
 
 `recording-info.json` follows
 `contracts/recording-session.schema.json`. It includes a `schemaVersion`,
-recording source (`manual`, `teamsAutomatic`, or `imported`), media and recovery
+recording source (`manual`, `teamsAutomatic`, `webinar`, or `imported`), media and recovery
 details, and optional meeting metadata. Unknown metadata fields are preserved
 when an older app edits and saves a newer or cross-platform file.
 
@@ -226,10 +248,10 @@ writes `transcript.txt`, `transcript.raw.txt` and `transcription.json` in the sa
 Existing folders keep their files. When replacing a combined live transcript from build
 410 for the first time, Recorder preserves the prior editable live copy.
 
-Under **Settings → Recording → Teams**, enable **Prepare a transcript after Teams meetings**.
-By default, Recorder reuses complete live captions or sends audio to your saved transcription
-provider when captions are incomplete. With **Transcribe new Teams recordings with Codex**
-enabled, Recorder sends audio from newly started, automatically recorded Teams meetings
+Under **Settings → Recording → Teams**, enable **Prepare transcripts after Teams meetings and webinars**.
+For Teams, Recorder normally reuses complete live captions or sends audio to your saved transcription
+provider when captions are incomplete. With **Send new Teams and webinar audio to Codex**
+enabled, Recorder sends audio from newly started, automatically recorded Teams meetings and webinars
 to GPT-6.3 Astra with high reasoning effort using your ChatGPT login, even with complete
 captions. The app extracts audio from video and submits bounded sections in ephemeral
 Codex sessions. Each section uses Codex quota. Local Only pauses uploads.
@@ -240,7 +262,7 @@ An error keeps the live transcript and offers retry for automatic jobs. Recorder
 not switch to another provider on failure. Meeting notes and sharing are separate actions.
 
 **Astra 完稿後自動交畀 Your dot** is off by default. If enabled, only newly started
-automatic Teams calls with a verified, unchanged Astra High result enter the local
+automatic Teams calls and webinars with a verified, unchanged Astra High result enter the local
 Your dot outbox. The snapshot includes meeting title, start time, time zone, instructions
 and post-call text. It excludes audio and live captions. Turning off auto sharing stops
 new entries. Privacy Mode pauses access. Queued means available to the connected

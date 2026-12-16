@@ -3,7 +3,10 @@ import Foundation
 enum RecordingSource: String, Codable, Equatable, Hashable, Sendable {
     case manual
     case teamsAutomatic
+    case webinar
     case imported
+
+    var isPostMeetingSource: Bool { self == .teamsAutomatic || self == .webinar }
 }
 
 enum RecordingTitleOrigin: String, Codable, Equatable, Hashable, Sendable {

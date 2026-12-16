@@ -91,7 +91,7 @@ final class TranscriptionFeatureModel: ObservableObject {
         let input = options.engine == .codex ? ManualAstraInput(session: session) : nil
         coordinator.start(session: session, options: options, admission: thirdPartyProcessingAdmission,
                           onCommittedRevision: { [weak self] revision in
-            guard options.engine == .codex, session.metadata.source == .teamsAutomatic else { return }
+            guard options.engine == .codex, session.metadata.source.isPostMeetingSource else { return }
             guard let input, input == ManualAstraInput(session: session) else {
                 self?.onManualAstraCommit?(session, revision, nil)
                 return
@@ -114,6 +114,7 @@ final class TranscriptionFeatureModel: ObservableObject {
         }
         let options = manualOptions ?? TranscriptionRequestOptions(language: job.language,
                                                   engine: job.codexAuthorization == nil ? .provider : .codex)
+        guard !job.isWebinar || (job.codexAuthorization != nil && options.engine == .codex) else { return }
         coordinator.start(session: session, options: options, admission: thirdPartyProcessingAdmission,
                           onCommittedRevision: onCommittedRevision) {
             let copy = Task.detached(priority: .utility) {

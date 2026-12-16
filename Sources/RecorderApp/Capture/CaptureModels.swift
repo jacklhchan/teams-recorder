@@ -9,6 +9,7 @@ struct CaptureApplication: Identifiable, Codable, Hashable, Sendable {
     let processID: pid_t
     let bundleIdentifier: String
     let name: String
+    var webinarWindow: WebinarWindow? = nil
     var id: String { bundleIdentifier }
 }
 

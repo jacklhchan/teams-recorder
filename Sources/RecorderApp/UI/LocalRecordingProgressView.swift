@@ -37,7 +37,11 @@ struct LocalRecordingProgressView: View {
                             VStack(alignment: .leading, spacing: 2) {
                                 HStack {
                                     Text(item.createdAt, format: .dateTime.month().day().hour().minute().second())
-                                    Text(item.source == .teamsAutomatic ? "Teams recording" : "Recording")
+                                    switch item.source {
+                                    case .teamsAutomatic: Text("Teams recording")
+                                    case .webinar: Text("Webinar recording")
+                                    case .manual, .imported: Text("Recording")
+                                    }
                                     Spacer()
                                     Text(item.state == .needsAttention ? "Needs attention" : "Saved locally")
                                 }

@@ -104,6 +104,7 @@ struct DotShareRequest: Codable, Equatable, Sendable, Identifiable {
 struct DotShareDraft: Identifiable {
     let id = UUID()
     let sessionID: RecordingSession.ID
+    let webinar: Bool
     let title: String
     let transcript: String
     let meetingStart: Date?
@@ -111,6 +112,7 @@ struct DotShareDraft: Identifiable {
 
     init(session: RecordingSession, transcript: String, timeZoneID: String = TimeZone.current.identifier) {
         sessionID = session.id
+        webinar = session.metadata.source == .webinar
         title = session.displayName
         self.transcript = transcript
         self.timeZoneID = timeZoneID

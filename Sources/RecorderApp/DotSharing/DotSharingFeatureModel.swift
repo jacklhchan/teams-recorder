@@ -55,21 +55,22 @@ final class DotSharingFeatureModel: ObservableObject {
     }
 
     /// Call after the user confirms this exact meeting, task, and transcript snapshot.
-    func handoffConfirmed(_ request: DotShareRequest, sourceFolder: URL? = nil) async -> DotShareSubmissionOutcome {
-        guard pluginHandoffAvailable else { return prepareManualSend(request, sourceFolder: sourceFolder) }
-        guard allows(request, in: sourceFolder) else { return .init(Self.astraOnlyMessage) }
+    func handoffConfirmed(_ request: DotShareRequest, sourceFolder: URL? = nil, webinar: Bool = false) async -> DotShareSubmissionOutcome {
+        guard pluginHandoffAvailable else { return prepareManualSend(request, sourceFolder: sourceFolder, webinar: webinar) }
+        guard allows(request, in: sourceFolder, webinar: webinar) else { return .init(Self.astraOnlyMessage) }
         return await enqueueConfirmed(request)
     }
 
-    private func allows(_ request: DotShareRequest, in folder: URL?) -> Bool {
-        guard astraOnly else { return true }
-        guard let folder, let original = try? TeamsPostMeetingTranscriptSource.originalAstra(in: folder)
+    private func allows(_ request: DotShareRequest, in folder: URL?, webinar: Bool) -> Bool {
+        guard let folder else { return !astraOnly && !webinar }
+        guard webinar || astraOnly || RecordingSessionMetadataStoreAdapter().load(in: folder).source == .webinar else { return true }
+        guard let original = try? TeamsPostMeetingTranscriptSource.originalAstra(in: folder)
         else { return false }
         return request.transcript.utf8.elementsEqual(original.text.utf8)
     }
 
-    func prepareManualSend(_ request: DotShareRequest, sourceFolder: URL? = nil) -> DotShareSubmissionOutcome {
-        guard allows(request, in: sourceFolder) else { return .init(Self.astraOnlyMessage) }
+    func prepareManualSend(_ request: DotShareRequest, sourceFolder: URL? = nil, webinar: Bool = false) -> DotShareSubmissionOutcome {
+        guard allows(request, in: sourceFolder, webinar: webinar) else { return .init(Self.astraOnlyMessage) }
         guard privacyPolicy.admitThirdPartyProcessing() == .allowed else {
             return .init(PrivacyModePolicy.localOnlyMessage)
         }

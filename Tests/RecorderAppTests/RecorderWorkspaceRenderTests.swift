@@ -1677,6 +1677,45 @@ final class RecorderWorkspaceRenderTests: XCTestCase {
         )
     }
 
+    func testRecordingsOfferSeparateLiveAndPostCallTranscriptsAtMinimumSize() async throws {
+        let fixture = try RecordingsMeetingIntelligenceRenderFixture()
+        defer { fixture.remove() }
+        let live = fixture.session.folderURL.appendingPathComponent("Live Transcript - Final.txt")
+        try Data("Final live copy".utf8).write(to: live)
+        let host = try makeWorkspaceHost(model: fixture.model, size: .init(width: 860, height: 680))
+        defer { host.close() }
+        host.select(.recordings)
+        let rowID = fixture.session.id.lastPathComponent
+        let items = try XCTUnwrap(host.nativeMenuItems(forButton: "recorder.row.more.\(rowID)"))
+        XCTAssertTrue(items.contains { $0.title == "Open Live Transcript" && $0.isEnabled })
+        XCTAssertTrue(items.contains { $0.title == "Open Post-call Transcript" && $0.isEnabled })
+        XCTAssertTrue(host.click(atAccessibilityFrame: "recorder.row.card.\(rowID)"))
+        XCTAssertTrue(host.containsAccessibilityIdentifier("recorder.row.transcript.\(rowID)"))
+        XCTAssertTrue(host.click(atAccessibilityFrame: "recorder.row.live-final.\(rowID)"))
+        await waitUntilAsync(timeout: 3, message: "Live transcript preview") {
+            host.render()
+            return host.containsAccessibilityIdentifier("recorder.live-final.body")
+        }
+        XCTAssertNil(fixture.model.transcriptionRequestDraft)
+    }
+
+    func testLocalOnlyBlocksBothCurrentAndPreviouslyOpenedTranscribeMenu() throws {
+        let fixture = makeFixtureWithOneSession()
+        let host = try makeWorkspaceHost(model: fixture.model, size: .init(width: 860, height: 680))
+        defer { host.close() }
+        host.select(.recordings)
+        let row = fixture.session.id.lastPathComponent
+        let button = "recorder.row.more.\(row)"
+        let action = "recorder.row.transcribe.\(row)"
+        let before = try XCTUnwrap(host.captureNativeMenuAction(forButton: button, itemIdentifier: action))
+        fixture.model.setPrivacyModeEnabled(true)
+        host.render()
+        let items = try XCTUnwrap(host.nativeMenuItems(forButton: button))
+        XCTAssertEqual(items.first { $0.identifier == action }?.isEnabled, false)
+        XCTAssertTrue(host.invokeCapturedNativeMenuAction(before))
+        XCTAssertNil(fixture.model.transcriptionRequestDraft)
+    }
+
     func testRecordingsNativeMenuPreservesExplicitEnablementAndStableActions() throws {
         let fixture = makeFixtureWithOneSession()
         let host = try makeWorkspaceHost(
@@ -1712,7 +1751,7 @@ final class RecorderWorkspaceRenderTests: XCTestCase {
             [
                 "Open Folder": true,
                 "Edit Details": true,
-                "Transcribe": false,
+                "Transcribe": true,
                 "Open Transcript": false,
                 "Open ASR Log": false,
                 "Move to Trash": true

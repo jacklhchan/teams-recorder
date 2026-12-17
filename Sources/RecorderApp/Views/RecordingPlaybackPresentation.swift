@@ -77,6 +77,8 @@ struct RecordingPlaybackPresentation: Equatable {
             "Manual"
         case .teamsAutomatic:
             "Teams automatic"
+        case .webinar:
+            "Webinar"
         case .imported:
             "Imported"
         }

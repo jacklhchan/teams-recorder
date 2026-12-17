@@ -4,6 +4,213 @@ import XCTest
 
 @MainActor
 final class AppModelRecordingPublicationTests: XCTestCase {
+    func testVerifiedManualAstraBeforeAndAfterPublicationQueuesOnce() async throws {
+        for early in [true, false] {
+            let f = try AppModelPublicationFixture()
+            defer { f.model.shutdown() }
+            let model = f.model
+            model.setTeamsPostMeetingEnabled(true)
+            model.setCodexPostCallEnabled(true)
+            model.setAutoDotEnabled(true)
+            model.dotSharingFeature.start()
+            var health = RecordingHealthReport()
+            health.startedAt = Date()
+            let request = RecordingPublicationRequest(id: UUID(), sessionDirectoryName: "meeting-synthetic",
+                destinationIdentity: f.destinationStore.identity, workspaceFence: .initial,
+                source: .teamsAutomatic, health: health, metadataWarning: nil)
+            let completion = try f.makeDestinationCompletion(for: request)
+            let session = RecordingSessionStore.session(for: completion.folderURL, recordingURL: completion.recordingURL)
+            let text = "Synthetic manual Astra transcript."
+            let manifest = TranscriptionPublicationManifest(model: "gpt-6.3-astra", language: "en", chunkCount: 1,
+                responseFormats: ["json"], quality: TranscriptQualityReport(chunks: [], finalText: text), reasoningEffort: "high")
+            _ = try TranscriptionArtifactPublisher().publish(rawText: "raw", finalText: text, manifest: manifest,
+                logEvents: [.started, .completed], sessionFolder: completion.folderURL)
+            let revision = try TeamsPostMeetingTranscriptSource.reviewDocument(in: completion.folderURL).revision
+            if !early {
+                f.publication.complete(with: completion)
+                await f.settleInitialLibraryLoad()
+                XCTAssertTrue(try model.dotSharingFeature.store.receipts().isEmpty, "a folder alone cannot authorize sharing")
+            }
+            model.manualAstraCommitted(session: session, revision: revision)
+            if early { f.publication.complete(with: completion) }
+            await f.settleInitialLibraryLoad()
+            let id = try XCTUnwrap(model.postMeetingJobs.first?.dotRequestID)
+            XCTAssertEqual(try model.dotSharingFeature.store.readRequest(id: id).transcript, text)
+            model.housekeepingInstructions = "Changed instructions"
+            model.manualAstraCommitted(session: session, revision: revision)
+            await f.settleInitialLibraryLoad()
+            XCTAssertEqual(try model.dotSharingFeature.store.receipts().count, 1)
+        }
+    }
+
+    func testRecoveryLinksExistingAstraRequestWithPreRollWithoutResending() async throws {
+        let f = try AppModelPublicationFixture()
+        let model = f.model
+        defer { model.shutdown() }
+        model.setTeamsPostMeetingEnabled(true)
+        model.setCodexPostCallEnabled(true)
+        model.setAutoDotEnabled(true)
+        model.dotSharingFeature.start()
+        let start = Date()
+        let folderStart = start.addingTimeInterval(7)
+        let stamp = DateFormatter()
+        stamp.locale = Locale(identifier: "en_US_POSIX")
+        stamp.dateFormat = "yyyy-MM-dd-HHmmss"
+        var health = RecordingHealthReport()
+        health.startedAt = start
+        let request = RecordingPublicationRequest(id: UUID(), sessionDirectoryName: "meeting-" + stamp.string(from: folderStart) + "-test",
+            destinationIdentity: f.destinationStore.identity, workspaceFence: .init(revision: 4),
+            source: .teamsAutomatic, health: health, metadataWarning: nil)
+        let completion = try f.makeDestinationCompletion(for: request)
+        let text = "Previously shared, synthetic Astra transcript."
+        let manifest = TranscriptionPublicationManifest(model: "gpt-6.3-astra", language: "en", chunkCount: 1,
+            responseFormats: ["json"], quality: TranscriptQualityReport(chunks: [], finalText: text), reasoningEffort: "high")
+        _ = try TranscriptionArtifactPublisher().publish(rawText: "raw", finalText: text, manifest: manifest,
+            logEvents: [.started, .completed], sessionFolder: completion.folderURL)
+        let prior = try DotShareRequest.make(title: "Before rename", meetingStart: folderStart,
+            timeZoneID: TimeZone.current.identifier, instructions: "Earlier task", transcript: text)
+        _ = try model.dotSharingFeature.store.enqueue(prior)
+        f.publication.complete(with: completion)
+        await f.settleInitialLibraryLoad()
+        XCTAssertEqual(model.postMeetingJobs.first?.dotRequestID, prior.id)
+        XCTAssertEqual(try model.dotSharingFeature.store.receipts().count, 1)
+    }
+
+    func testManualAstraRejectsRewrittenRecordingAndRevokedConsent() async throws {
+        for rewrite in [true, false] {
+            let f = try AppModelPublicationFixture()
+            let model = f.model
+            defer { model.shutdown() }
+            model.setTeamsPostMeetingEnabled(true)
+            model.setCodexPostCallEnabled(true)
+            model.setAutoDotEnabled(true)
+            model.dotSharingFeature.start()
+            var health = RecordingHealthReport()
+            health.startedAt = Date()
+            let request = RecordingPublicationRequest(id: UUID(), sessionDirectoryName: "meeting-synthetic",
+                destinationIdentity: f.destinationStore.identity, workspaceFence: .initial,
+                source: .teamsAutomatic, health: health, metadataWarning: nil)
+            let completion = try f.makeDestinationCompletion(for: request)
+            let text = "Do not share this synthetic transcript"
+            let manifest = TranscriptionPublicationManifest(model: "gpt-6.3-astra", language: "en", chunkCount: 1,
+                responseFormats: ["json"], quality: TranscriptQualityReport(chunks: [], finalText: text), reasoningEffort: "high")
+            _ = try TranscriptionArtifactPublisher().publish(rawText: "raw", finalText: text, manifest: manifest,
+                logEvents: [.started, .completed], sessionFolder: completion.folderURL)
+            f.publication.complete(with: completion)
+            await f.settleInitialLibraryLoad()
+            if rewrite {
+                let file = try FileHandle(forWritingTo: completion.recordingURL)
+                try file.write(contentsOf: Data("replaced!".utf8))
+                try file.close()
+            } else {
+                model.setAutoDotEnabled(false)
+                model.setAutoDotEnabled(true)
+            }
+            let session = RecordingSessionStore.session(for: completion.folderURL, recordingURL: completion.recordingURL)
+            let revision = try TeamsPostMeetingTranscriptSource.reviewDocument(in: completion.folderURL).revision
+            model.manualAstraCommitted(session: session, revision: revision)
+            await f.settleInitialLibraryLoad()
+            XCTAssertTrue(try model.dotSharingFeature.store.receipts().isEmpty)
+        }
+    }
+
+    func testPostMeetingFailureNoticeIsPrivate() {
+        let content = RecordingAlerts.postMeetingFailureContent()
+        XCTAssertEqual(content.categoryIdentifier, RecordingAlerts.category)
+        XCTAssertTrue(content.userInfo.isEmpty)
+        XCTAssertEqual(content.body, "Open Recorder to check recording recovery, transcription or Dot delivery.")
+    }
+
+    func testEditedFinalLiveCanBeReviewedButDoesNotAuthorizeAutomaticWork() async throws {
+        let f = try AppModelPublicationFixture()
+        defer { f.model.shutdown() }
+        f.model.setTeamsPostMeetingEnabled(true)
+        let job = try await f.publishCompletedTranscript()
+        let edited = "Manually edited"
+        try Data(edited.utf8).write(to: XCTUnwrap(TranscriptDocumentStore.liveFinalURL(in: job.folderURL)))
+        XCTAssertEqual(TeamsPostMeetingTranscriptSource.resolve(in: job.folderURL), .missing)
+        XCTAssertEqual(try f.model.postMeetingTranscript(job.id), edited)
+    }
+
+    func testTurningOffCodexBeforePublicationNeverRedirectsAudio() async throws {
+        let f = try AppModelPublicationFixture()
+        defer { f.model.shutdown() }
+        f.model.setTeamsPostMeetingEnabled(true)
+        f.model.setCodexPostCallEnabled(true)
+        var health = RecordingHealthReport()
+        health.startedAt = Date()
+        let request = RecordingPublicationRequest(id: UUID(), sessionDirectoryName: "meeting-20261214-100000-teams",
+            destinationIdentity: f.destinationStore.identity, workspaceFence: .initial,
+            source: .teamsAutomatic, health: health, metadataWarning: nil)
+        let completion = try f.makeDestinationCompletion(for: request)
+        f.model.setCodexPostCallEnabled(false)
+        f.publication.complete(with: completion)
+        await f.settleInitialLibraryLoad()
+        XCTAssertTrue(f.model.postMeetingJobs.isEmpty)
+    }
+
+    func testAstraIsForNewMeetingsOnlyAndDoesNotReuseCompleteCaptions() async throws {
+        let fixture = try AppModelPublicationFixture()
+        let model = fixture.model
+        defer { model.shutdown() }
+        model.setTeamsPostMeetingEnabled(true)
+        let old = Date()
+        try await Task.sleep(for: .milliseconds(10))
+        model.setCodexPostCallEnabled(true)
+        model.setPrivacyModeEnabled(true)
+        for (name, start) in [("previous", old), ("new", Date())] {
+            var health = RecordingHealthReport()
+            health.startedAt = start
+            let request = RecordingPublicationRequest(id: UUID(), sessionDirectoryName: name,
+                destinationIdentity: fixture.destinationStore.identity, workspaceFence: .initial,
+                source: .teamsAutomatic, health: health, metadataWarning: nil)
+            let completion = try fixture.makeDestinationCompletion(for: request)
+            let session = try RecordingPendingStore(root: fixture.destination).openSession(for: name)
+            try RecordingPendingStore(root: fixture.destination).saveLiveCaptionDraft("Live", in: session, finalizeLiveTranscript: true)
+            try TeamsPostMeetingTranscriptSource.markCompletedLive(editableText: "Live", in: session)
+            fixture.publication.complete(with: completion)
+            await fixture.settleInitialLibraryLoad()
+        }
+        XCTAssertEqual(model.postMeetingJobs.count, 2)
+        let prior = try XCTUnwrap(model.postMeetingJobs.first { $0.folderURL.lastPathComponent == "previous" })
+        let current = try XCTUnwrap(model.postMeetingJobs.first { $0.folderURL.lastPathComponent == "new" })
+        XCTAssertNil(prior.codexAuthorization)
+        XCTAssertEqual(prior.stage, .ready)
+        XCTAssertNotNil(current.codexAuthorization)
+        XCTAssertEqual(current.stage, .pending)
+        XCTAssertNil(model.transcribingSessionID)
+        model.setCodexPostCallEnabled(false)
+        model.setCodexPostCallEnabled(true)
+        await fixture.settleInitialLibraryLoad()
+        XCTAssertEqual(model.postMeetingJobs.first { $0.id == current.id }?.stage, .needsAttention)
+    }
+
+    func testAstraBadAudioDoesNotSubstituteLiveOrSavedProvider() async throws {
+        let fixture = try AppModelPublicationFixture(service: PostMeetingFixtureASR())
+        let model = fixture.model
+        defer { model.shutdown() }
+        model.setTeamsPostMeetingEnabled(true)
+        model.setCodexPostCallEnabled(true)
+        var health = RecordingHealthReport()
+        health.startedAt = Date()
+        let request = RecordingPublicationRequest(id: UUID(), sessionDirectoryName: "test-bad-audio",
+            destinationIdentity: fixture.destinationStore.identity, workspaceFence: .initial,
+            source: .teamsAutomatic, health: health, metadataWarning: nil)
+        let completion = try fixture.makeDestinationCompletion(for: request)
+        let store = RecordingPendingStore(root: fixture.destination)
+        let session = try store.openSession(for: completion.folderURL.lastPathComponent)
+        try store.saveLiveCaptionDraft("Live", in: session, finalizeLiveTranscript: true)
+        try TeamsPostMeetingTranscriptSource.markCompletedLive(editableText: "Live", in: session)
+        fixture.publication.complete(with: completion)
+        for _ in 0..<300 where model.postMeetingJobs.first?.stage != .needsAttention {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(model.postMeetingJobs.first?.stage, .needsAttention, model.statusMessage)
+        XCTAssertEqual(TeamsPostMeetingTranscriptSource.resolve(in: completion.folderURL), .completedLive)
+        XCTAssertNil(TranscriptDocumentStore.resolvedURL(in: completion.folderURL))
+        XCTAssertFalse(model.lastTranscriptionStatus.contains("Configure"))
+    }
+
     func testCodexNotesOffByDefaultForCompletedLocalTranscript() async throws {
         let f = try AppModelPublicationFixture()
         defer { f.model.shutdown() }
@@ -747,7 +954,7 @@ private final class AppModelPublicationFixture {
         let store = RecordingPendingStore(root: destination)
         let session = try store.openSession(for: completion.folderURL.lastPathComponent)
         let text = "00:05 我：Switch.\n"
-        try store.saveLiveCaptionDraft(text, in: session, seedEditableTranscript: true)
+        try store.saveLiveCaptionDraft(text, in: session, finalizeLiveTranscript: true)
         try TeamsPostMeetingTranscriptSource.markCompletedLive(editableText: text, in: session)
         publication.complete(with: completion)
         await waitUntil { self.model.postMeetingJobs.first?.stage == .ready }

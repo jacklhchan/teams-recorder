@@ -103,6 +103,22 @@ final class RecordingLibraryQueryTests: XCTestCase {
         XCTAssertLessThanOrEqual(snippet?.count ?? .max, 220)
     }
 
+    func testLibrarySearchUsesFinalLiveOnlyUntilPostCallIsAvailable() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        func load() -> String {
+            RecordingLibrarySearchDocument.load(folderURL: folder, displayName: "Meeting",
+                                                createdAt: .now, metadata: .init()).transcriptText
+        }
+        try Data("Raw text".utf8).write(to: folder.appendingPathComponent("Live Transcript.txt"))
+        XCTAssertEqual(load(), "")
+        try Data("Live text".utf8).write(to: folder.appendingPathComponent("Live Transcript - Final.txt"))
+        XCTAssertEqual(load(), "Live text")
+        try TranscriptDocumentStore.save("Post-call text", in: folder)
+        XCTAssertEqual(load(), "Post-call text")
+    }
+
     func testSearchDocumentReadsAtMostFourMiBOfTranscript() throws {
         let folder = FileManager.default.temporaryDirectory
             .appendingPathComponent(

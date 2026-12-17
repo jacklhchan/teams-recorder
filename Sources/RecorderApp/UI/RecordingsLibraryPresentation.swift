@@ -140,13 +140,16 @@ extension RecordingsLibraryPresentation {
 struct RecordingRowArtifacts {
     let hasTranscript: Bool
     let hasLog: Bool
+    let hasLiveFinal: Bool
     let hasLiveDraft: Bool
+    var hasLiveTranscript: Bool { hasLiveFinal || hasLiveDraft }
     let hasEditedDraft: Bool
     let hasReviewedDraft: Bool
 
     init(in folder: URL) {
         hasTranscript = TranscriptDocumentStore.resolvedURL(in: folder) != nil
         hasLog = TranscriptDocumentStore.logURL(in: folder) != nil
+        hasLiveFinal = TranscriptDocumentStore.liveFinalURL(in: folder) != nil
         hasLiveDraft = TranscriptDocumentStore.liveDraftURL(in: folder) != nil
         hasEditedDraft = TranscriptDocumentStore.editedDraftURL(in: folder) != nil
         hasReviewedDraft = TranscriptDocumentStore.reviewedDraftURL(in: folder) != nil

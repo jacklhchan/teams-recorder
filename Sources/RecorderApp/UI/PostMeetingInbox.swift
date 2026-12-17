@@ -34,28 +34,30 @@ struct PostMeetingInbox: View {
                 HStack(spacing: 10) {
                     Image(systemName: "text.bubble").foregroundStyle(.secondary)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(label(job.stage)).font(.subheadline.weight(.semibold))
+                        Text(job.dotRequestID == nil ? label(job) : "Astra transcript queued for Your dot").font(.subheadline.weight(.semibold))
                         Text(job.errorMessage ?? title(job)).lineLimit(2).font(.caption).foregroundStyle(.secondary)
                     }
                     Spacer(minLength: 4)
                     if jobs.count > 1 {
                         Menu("\(jobs.count) meetings") {
                             ForEach(jobs, id: \.id) { entry in
-                                Button("\(title(entry)) · \(label(entry.stage))") { selectedID = entry.id }
+                                Button("\(title(entry)) · \(label(entry))") { selectedID = entry.id }
                             }
                         }.fixedSize()
                     }
                     if job.stage == .ready {
-                        Button(notesLabel(job.notes?.phase)) { openReview(job.id, notes: true) }
-                            .accessibilityIdentifier("recorder.teams.post-meeting.notes")
-                            .help("Proofread and prepare meeting minutes with Codex")
+                        if !job.isWebinar {
+                            Button(notesLabel(job.notes?.phase)) { openReview(job.id, notes: true) }
+                                .accessibilityIdentifier("recorder.teams.post-meeting.notes")
+                                .help("Proofread and prepare meeting minutes with Codex")
+                        }
                         Button("Review…") { openReview(job.id) }
                             .accessibilityIdentifier("recorder.teams.post-meeting.review")
                     } else if job.stage == .needsAttention {
                         Button("Retry") { model.retryPostMeeting(job.id) }
                     }
-                    Button("Skip") { model.skipPostMeeting(job.id) }
-                        .help("Skip this meeting without sharing its transcript")
+                    Button(job.dotRequestID == nil ? "Skip" : "Dismiss") { model.skipPostMeeting(job.id) }
+                        .help(job.dotRequestID == nil ? "Skip this meeting without sharing its transcript" : "Dismiss this reminder. The transcript has already been queued.")
                 }
                 .padding(.horizontal, 12).padding(.vertical, 7)
             }
@@ -119,8 +121,8 @@ struct PostMeetingInbox: View {
             throw DotSharingError.unavailable
         }
         _ = try model.postMeetingTranscript(id)
-        let session = RecordingSessionStore.session(for: job.folderURL, recordingURL: job.recordingURL)
-        model.openTranscript(for: session)
+        let document = try TeamsPostMeetingTranscriptSource.reviewDocument(in: job.folderURL)
+        NSWorkspace.shared.open(document.url)
     }
 
     private func notesLabel(_ phase: TeamsNotesPhase?) -> String {
@@ -161,12 +163,13 @@ struct PostMeetingInbox: View {
             ?? job.folderURL.lastPathComponent
     }
 
-    private func label(_ stage: TeamsPostMeetingStage) -> String {
-        switch stage {
-        case .pending: "Teams transcript waiting"
-        case .transcribing: "Preparing Teams transcript"
-        case .ready: "Teams transcript ready to review"
-        case .needsAttention: "Teams transcript needs attention"
+    private func label(_ job: TeamsPostMeetingJob) -> String {
+        let source = job.isWebinar ? "Webinar" : "Teams"
+        return switch job.stage {
+        case .pending: "\(source) transcript waiting"
+        case .transcribing: "Preparing \(source) transcript"
+        case .ready: "\(source) transcript ready to review"
+        case .needsAttention: "\(source) transcript needs attention"
         case .completed: "Completed"
         case .skipped: "Skipped"
         }
@@ -179,14 +182,30 @@ struct PostMeetingSettingsControls: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Toggle("Prepare a transcript after Teams meetings", isOn: Binding(
+            Toggle("Prepare transcripts after Teams meetings and webinars", isOn: Binding(
                 get: { model.teamsPostMeetingEnabled }, set: { model.setTeamsPostMeetingEnabled($0) }
             ))
             .accessibilityIdentifier("recorder.teams.post-meeting.enabled")
             .background(RecorderDestinationAccessibilityMarker(identifier: "recorder.teams.post-meeting.enabled.marker"))
-            Text("For automatically recorded Teams meetings, Recorder uses the completed transcript when available. If it is incomplete, enabling this setting allows Recorder to send meeting audio to your configured AI provider. You review each transcript before it goes to Your dot.")
+            Text("Teams can use completed live captions or your saved provider. Webinars require Codex and use Mandarin for post-call transcription.")
                 .font(.caption).foregroundStyle(.secondary)
             if model.teamsPostMeetingEnabled {
+                Toggle("Send new Teams and webinar audio to Codex · GPT-6.3 Astra High", isOn: Binding(
+                    get: { model.codexPostCallEnabled }, set: { model.setCodexPostCallEnabled($0) }
+                ))
+                .disabled(model.privacyModeEnabled && !model.codexPostCallEnabled)
+                .accessibilityIdentifier("recorder.teams.post-meeting.codex.audio")
+                if model.codexPostCallEnabled {
+                    Toggle("Astra 完稿後自動交畀 Your dot", isOn: Binding(
+                        get: { model.autoDotSince != nil }, set: { model.setAutoDotEnabled($0) }
+                    ))
+                    .disabled(model.privacyModeEnabled && model.autoDotSince == nil)
+                    .accessibilityIdentifier("recorder.teams.post-meeting.dot.auto")
+                    Text("只限啟用後開始嘅 Teams 自動錄音同Webinar 錄影。自動或手動完成 Astra 轉錄後，會議名、時間、指示同原版會後稿會自動排隊一次。關閉後停止新增，私隱模式會暫停讀取。")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Text("Uses your ChatGPT login and keeps a separate post-call transcript. Privacy Mode pauses uploads.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 PostMeetingLanguageNote(captions: model.captions)
                 Toggle("Automatically prepare meeting notes with Codex", isOn: Binding(
                     get: { model.autoTeamsNotesEnabled }, set: { model.setAutoTeamsNotesEnabled($0) }
@@ -194,7 +213,7 @@ struct PostMeetingSettingsControls: View {
                 .disabled(model.privacyModeEnabled && !model.autoTeamsNotesEnabled)
                 .accessibilityIdentifier("recorder.teams.post-meeting.codex.enabled")
                 .background(RecorderDestinationAccessibilityMarker(identifier: "recorder.teams.post-meeting.codex.enabled.marker"))
-                Text("For new Teams meetings, send the finished transcript to Codex using your ChatGPT login. Save a proofread copy, minutes, owners and deadlines beside the recording. Privacy Mode pauses processing. Your dot still requires confirmation.")
+                Text("For new Teams meetings, send the finished transcript to Codex using your ChatGPT login. Save a proofread copy, minutes, owners and deadlines beside the recording. Privacy Mode pauses processing.")
                     .font(.caption).foregroundStyle(.secondary)
                 Picker("Notes template", selection: $model.teamsNotesTemplate) {
                     ForEach(TeamsNotesTemplate.allCases, id: \.self) { Text($0.rawValue).tag($0) }
@@ -216,7 +235,7 @@ struct PostMeetingSettingsControls: View {
 private struct PostMeetingLanguageNote: View {
     @ObservedObject var captions: MeetingCaptions
     var body: some View {
-        Text("Spoken language uses your Live Transcript setting (\(captions.selectedLanguage.displayName)).")
+        Text("Teams uses your Live Transcript language (\(captions.selectedLanguage.displayName)).")
             .font(.caption).foregroundStyle(.secondary)
     }
 }

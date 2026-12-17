@@ -169,6 +169,7 @@ final class AppModelControlAdapter {
         case .none: nil
         case .manual: "manual"
         case .teamsAutomatic: "teamsAutomatic"
+        case .webinar: "webinar"
         }
     }
 

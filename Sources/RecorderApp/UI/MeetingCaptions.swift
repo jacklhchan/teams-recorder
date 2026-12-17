@@ -200,9 +200,11 @@ final class MeetingCaptions: ObservableObject {
     }
     private var aliases: CaptionAliases
     private var hasAliasChanges = false
-    var languageTitle: String { mixedLanguage ? "Auto · 粵 / 普 / EN" : activeLanguage.displayName }
+    @Published private(set) var webinarLanguage = false
+    private var usesMixedLanguage: Bool { mixedLanguage && !webinarLanguage }
+    var languageTitle: String { usesMixedLanguage ? "Auto · 粵 / 普 / EN" : activeLanguage.displayName }
     var liveLanguageCode: String {
-        get { mixedLanguage ? "auto" : selectedLanguage.rawValue }
+        get { webinarLanguage ? activeLanguage.rawValue : (mixedLanguage ? "auto" : selectedLanguage.rawValue) }
         set {
             if let language = MeetingLanguage(rawValue: newValue) { changeLanguage(language) }
             else if newValue == "auto" { enableMixedLanguage() }
@@ -348,7 +350,7 @@ final class MeetingCaptions: ObservableObject {
     }
 
     func enableReview() {
-        guard recorder != nil, cloudAllowed, !reviewSessionEnabled || reviewPaused, configureReview() else { return }
+        guard !webinarLanguage, recorder != nil, cloudAllowed, !reviewSessionEnabled || reviewPaused, configureReview() else { return }
         if reviewPaused {
             revision.resume()
         } else {
@@ -447,6 +449,16 @@ final class MeetingCaptions: ObservableObject {
         } catch { status = "書籤未能儲存，請重試。" }
     }
 
+    func configureSessionLanguage(webinar: Bool) {
+        webinarLanguage = webinar
+        activeLanguage = webinar ? .mandarin : selectedLanguage
+    }
+
+    func beginWebinar(on recorder: RecordingEngine) {
+        reviewRequested = false
+        begin(on: recorder, fromRecordingStart: true, webinar: true)
+    }
+
     func beginIfRequested(on recorder: RecordingEngine, automaticTeamsCaptions: Bool = false) {
         guard requested || automaticTeamsCaptions else { return }
         if !requested { reviewRequested = false }
@@ -463,7 +475,7 @@ final class MeetingCaptions: ObservableObject {
         begin(on: recorder, fromRecordingStart: false)
     }
 
-    private func begin(on recorder: RecordingEngine, fromRecordingStart: Bool) {
+    private func begin(on recorder: RecordingEngine, fromRecordingStart: Bool, webinar: Bool = false) {
         guard self.recorder == nil, recorder.finalizeSubtitles == nil else { return }
         // Capture callbacks are delivered on the main actor. Attach before worker startup
         // so blocks arriving during launch queue behind the synchronous opening replay.
@@ -485,7 +497,7 @@ final class MeetingCaptions: ObservableObject {
         hasAliasChanges = false
         lastEditedCheckpoint = nil
         activeEngine = selectedEngine
-        activeLanguage = selectedLanguage
+        configureSessionLanguage(webinar: webinar)
         reviewPaused = false
         reviewSetupIssue = nil
         reviewSessionEnabled = reviewRequested && cloudAllowed && configureReview()
@@ -571,7 +583,7 @@ final class MeetingCaptions: ObservableObject {
 
     private func finishAndSave() async {
         finishingCaptions = true
-        defer { finishingCaptions = false }
+        defer { finishingCaptions = false; webinarLanguage = false }
         endRecording()
         checkpoint?.cancel()
         await checkpoint?.value
@@ -626,7 +638,7 @@ final class MeetingCaptions: ObservableObject {
             do { try timeline.save(in: session) }
             catch { Self.log.error("Unable to save caption timeline") }
         }
-        let saved = await persist(draft + "\n", seedEditableTranscript: !timeline.cues.isEmpty || !text.isEmpty, reviewDraft: finalReview.isEmpty ? "" : withOpeningNote(finalReview), editableText: editableText) && editedCopySaved
+        let saved = await persist(draft + "\n", finalizeLiveTranscript: !timeline.cues.isEmpty || !text.isEmpty, reviewDraft: finalReview.isEmpty ? "" : withOpeningNote(finalReview), editableText: editableText) && editedCopySaved
         if saved, coveredRecordingStart, missedOpeningDuration == 0, repaired || (!interrupted && !text.isEmpty), let session = draftSession {
             try? TeamsPostMeetingTranscriptSource.markCompletedLive(editableText: editableText ?? (draft + "\n"), in: session)
         }
@@ -643,7 +655,7 @@ final class MeetingCaptions: ObservableObject {
               let python = runtime.captionPython(root: runtimeRoot) else { return nil }
         let model = runtime.captionModel(root: runtimeRoot, engine: activeEngine)
         // Do not reuse remote speaker numbers from an independent clustering session.
-        let arguments = ["-I", "-B", script.path, activeEngine.rawValue, model.path, "--language", "auto"]
+        let arguments = ["-I", "-B", script.path, activeEngine.rawValue, model.path, "--language", webinarLanguage ? "zh" : "auto"]
         let gaps = clock.gaps
         status = "正在用本機錄音補回中斷字幕…"
         let task = Task.detached(priority: .utility) {
@@ -664,19 +676,19 @@ final class MeetingCaptions: ObservableObject {
         }
     }
 
-    private func persist(_ snapshot: String, seedEditableTranscript: Bool = false, reviewDraft: String = "", editableText: String? = nil) async -> Bool {
+    private func persist(_ snapshot: String, finalizeLiveTranscript: Bool = false, reviewDraft: String = "", editableText: String? = nil) async -> Bool {
         guard let session = draftSession else { return false }
         let rawSaved = await Task.detached(priority: .utility) {
             do {
                 let store = RecordingPendingStore(root: session.displayURL.deletingLastPathComponent())
-                try store.saveLiveCaptionDraft(snapshot, in: session, seedEditableTranscript: seedEditableTranscript, editableText: editableText)
+                try store.saveLiveCaptionDraft(snapshot, in: session, finalizeLiveTranscript: finalizeLiveTranscript, editableText: editableText)
                 return true
             } catch { return false }
         }.value
         guard rawSaved else { return false }
         // A word may have been edited while the raw draft was being written.
         // Serialize review writes with resolveReviewWord and use the latest live value.
-        let currentReview = seedEditableTranscript ? reviewDraft : reviewBody(confirmed: revision.reviewedText)
+        let currentReview = finalizeLiveTranscript ? reviewDraft : reviewBody(confirmed: revision.reviewedText)
         guard !currentReview.isEmpty else { return true }
         reviewSequence += 1
         let sequence = reviewSequence
@@ -751,6 +763,7 @@ final class MeetingCaptions: ObservableObject {
     }
 
     func changeLanguage(_ language: MeetingLanguage) {
+        guard !webinarLanguage else { return }
         let wasMixed = mixedLanguage
         mixedLanguage = false
         preferences.set(false, forKey: "liveTranscriptMixedLanguage")
@@ -766,7 +779,7 @@ final class MeetingCaptions: ObservableObject {
 
     private func restartWorkerPreservingTranscript() {
         guard let recorder, canControl else { return }
-        activeLanguage = selectedLanguage
+        if !webinarLanguage { activeLanguage = selectedLanguage }
         if transport == .running {
             clock.interrupted()
             missedSpeech = true
@@ -787,7 +800,7 @@ final class MeetingCaptions: ObservableObject {
     }
 
     func workerArguments(script: URL, model: URL) -> [String] {
-        var arguments = ["-I", "-B", script.path, activeEngine.rawValue, model.path, "--language", mixedLanguage ? "auto" : activeLanguage.rawValue]
+        var arguments = ["-I", "-B", script.path, activeEngine.rawValue, model.path, "--language", usesMixedLanguage ? "auto" : activeLanguage.rawValue]
         let speakerModel = runtimeRoot.appendingPathComponent("model/remote-speaker-campplus.onnx")
         var isDirectory: ObjCBool = false
         if groupSpeakers, FileManager.default.fileExists(atPath: speakerModel.path, isDirectory: &isDirectory), !isDirectory.boolValue {
@@ -1176,26 +1189,28 @@ struct CaptionTransportControls: View {
                 .help("標記目前錄音位置")
                 .captionActionIdentifier("caption.bookmark")
             }
+            // Debug window tests invoke the same button action without synthesizing
+            // a mouse click while SwiftUI may still be transitioning between cards.
             switch state {
             case .running:
                 Button("暫停字幕", systemImage: "pause.fill", action: pause)
-                    .captionActionIdentifier("caption.pause")
+                    .captionActionIdentifier("caption.pause", onPress: pause)
                 Button("重新啟動", systemImage: "arrow.clockwise", action: restart)
                     .help("字幕卡住時重新啟動辨識，保留已有文字")
-                    .captionActionIdentifier("caption.restart")
+                    .captionActionIdentifier("caption.restart", onPress: restart)
             case .paused, .stopped:
                 Button(state == .paused ? "繼續字幕" : "開啟字幕", systemImage: "play.fill", action: resume)
-                    .captionActionIdentifier("caption.resume")
+                    .captionActionIdentifier("caption.resume", onPress: resume)
             case .failed, .recovering:
                 Button("重試", systemImage: "arrow.clockwise", action: retry)
-                    .captionActionIdentifier("caption.retry")
+                    .captionActionIdentifier("caption.retry", onPress: retry)
             case .inactive:
                 EmptyView()
             }
             if state != .stopped && state != .inactive {
                 Button("停止字幕", systemImage: "stop.fill", action: stop)
                     .help("保留逐字稿並繼續錄音")
-                    .captionActionIdentifier("caption.stop")
+                    .captionActionIdentifier("caption.stop", onPress: stop)
             }
         }
         .buttonStyle(.borderless)
@@ -1240,9 +1255,9 @@ struct MeetingCaptionControls: View {
                 }
                 .frame(maxWidth: 400, alignment: .leading)
                 .accessibilityIdentifier("recorder.record.caption-language")
-                .disabled(busy)
+                .disabled(busy || captions.webinarLanguage)
             }
-            if (captions.requested || recorder.isRecording) && !recorder.isStopping && !captions.reviewSelectionLocked {
+            if (captions.requested || recorder.isRecording) && !recorder.isStopping && !captions.reviewSelectionLocked && !captions.webinarLanguage {
                 CaptionReviewSourcePicker(captions: captions)
                     .frame(maxWidth: 400, alignment: .leading)
             }
@@ -1277,7 +1292,7 @@ struct MeetingCaptionControls: View {
                     CaptionTransportControls(captions).frame(maxWidth: 410)
                 }
                 HStack {
-                    if recorder.isRecording && captions.isEnabled(on: recorder) && (!captions.reviewSessionEnabled || captions.reviewPaused) && captions.cloudAllowed {
+                    if recorder.isRecording && captions.isEnabled(on: recorder) && (!captions.reviewSessionEnabled || captions.reviewPaused) && captions.cloudAllowed && !captions.webinarLanguage {
                         Button(captions.selectedReviewSource == .codex ? "使用 Codex 校訂" : "開啟 AI 文字校訂") { captions.enableReview() }
                             .help("每 30 秒將已確認嘅字幕文字送去\(captions.selectedReviewSource.destination) 校訂")
                     }

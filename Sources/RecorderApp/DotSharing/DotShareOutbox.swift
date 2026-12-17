@@ -43,6 +43,30 @@ struct DotShareOutbox: Sendable {
             .sorted { $0.meetingStartedAt > $1.meetingStartedAt }
     }
 
+    // Task instructions and the display title can change between a manual
+    // handoff and recovery. Compare both the actual start and the exact bytes.
+    func existingAstraRequest(start: Date, folderStart: Date?, text: String) throws -> String? {
+        let formatter = ISO8601DateFormatter()
+        let starts = [start, folderStart].compactMap { $0 }.map { floor($0.timeIntervalSince1970) }
+        for receipt in try receipts() {
+            guard let date = formatter.date(from: receipt.meetingStartedAt),
+                  starts.contains(floor(date.timeIntervalSince1970)) else { continue }
+            let request = try readRequest(id: receipt.id)
+            if request.meetingStartedAt == receipt.meetingStartedAt,
+               request.transcript.utf8.elementsEqual(text.utf8) { return request.id }
+        }
+        return nil
+    }
+
+    // Poll receipt metadata only. A pull-based Dot can read a request while
+    // the optional webhook still says waitingForConnection.
+    func failedRequests(ids: [String]) throws -> [String] {
+        try ids.filter { id in
+            try validateID(id)
+            return try readReceipt(id: id).state == .failed
+        }
+    }
+
     func requestRetry(id: String) throws {
         _ = try readRequest(id: id)
         try write(Data("{}".utf8), to: url("retry", id))

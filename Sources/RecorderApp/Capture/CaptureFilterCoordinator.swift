@@ -47,6 +47,10 @@ struct ScreenCaptureRoutingPlan: Equatable, Sendable {
     static let teamsBundleIdentifier = "com.microsoft.teams2"
 
     init(application: CaptureApplication?) {
+        if application?.webinarWindow != nil {
+            outputs = [.audio, .screen]
+            return
+        }
         outputs = application?.bundleIdentifier == Self.teamsBundleIdentifier
             ? [.audio, .microphone, .screen]
             : [.audio, .microphone]

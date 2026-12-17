@@ -2,6 +2,21 @@ import XCTest
 @testable import RecorderApp
 
 final class PlaybackTimelineTests: XCTestCase {
+    func testPlaybackPrefersPostCallThenFinalLiveThenRawLiveText() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let session = RecordingSession(id: folder, folderURL: folder,
+            recordingURL: folder.appendingPathComponent("recording.mp4"), createdAt: Date(),
+            duration: 100, fileSize: 0, metadata: .init())
+        for (name, text) in [("Live Transcript.txt", "raw"), ("Live Transcript - Final.txt", "final"),
+                             ("transcript.txt", "post-call")] {
+            try Data(text.utf8).write(to: folder.appendingPathComponent(name))
+            let playback = await PlaybackTimeline.load(session: session, duration: 100)
+            XCTAssertEqual(playback.plainText, text)
+        }
+    }
+
     func testSavedTimelineLoadsOnlyFromTheCurrentRecordingFolder() async throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)

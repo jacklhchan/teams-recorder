@@ -40,6 +40,7 @@ struct TranscriptPublished: Sendable {
     let normalizedSessionFolder: URL
     let identity: TranscriptPublicationIdentity
     let workspaceFence: WorkspacePublicationFence
+    let engine: PostCallEngine
 
     init(
         session: RecordingSession,
@@ -47,7 +48,8 @@ struct TranscriptPublished: Sendable {
         revision: TranscriptDocumentRevision,
         normalizedSessionFolder: URL,
         identity: TranscriptPublicationIdentity,
-        workspaceFence: WorkspacePublicationFence = .initial
+        workspaceFence: WorkspacePublicationFence = .initial,
+        engine: PostCallEngine = .provider
     ) {
         self.session = session
         self.canonicalURL = canonicalURL
@@ -55,6 +57,7 @@ struct TranscriptPublished: Sendable {
         self.normalizedSessionFolder = normalizedSessionFolder
         self.identity = identity
         self.workspaceFence = workspaceFence
+        self.engine = engine
     }
 }
 

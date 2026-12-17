@@ -119,7 +119,8 @@ final class RecordingSessionPublisherTests: XCTestCase {
         item.publishedRecordingName = published.recordingURL.lastPathComponent
         try Data("edited metadata".utf8).write(to: published.folderURL.appendingPathComponent("recording-info.json"))
         try Data("new transcript".utf8).write(to: published.folderURL.appendingPathComponent("transcript.txt"))
-        _ = try await fixture.publisher.validatePublished(item: item, destination: fixture.destination)
+        let verified = try await fixture.publisher.validatePublished(item: item, destination: fixture.destination)
+        XCTAssertEqual(verified.verifiedMediaSHA, DotShareRequest.digest(try Data(contentsOf: published.recordingURL)))
         let repeated = try await fixture.publisher.publish(item: fixture.item, destination: fixture.destination)
         XCTAssertEqual(repeated.folderURL, published.folderURL)
         let original = try Data(contentsOf: published.recordingURL)
@@ -426,15 +427,22 @@ final class RecordingSessionPublisherTests: XCTestCase {
         XCTAssertEqual(validations, 1, "The URL/symlink destination must never reach the validator")
     }
 
-    func testCompletedLiveDraftSeedsEditableMinutesTranscriptButCheckpointDoesNot() throws {
+    func testCompletedLiveDraftHasIndependentFinalFileAndNeverSeedsPostCallTranscript() throws {
         let fixture = try PublisherFixture()
         let session = try fixture.store.openSession(for: "meeting")
         let editable = TranscriptDocumentStore.editableURL(in: fixture.sourceFolder)
         try fixture.store.saveLiveCaptionDraft("舊草稿", in: session)
         XCTAssertFalse(FileManager.default.fileExists(atPath: editable.path))
-        try fixture.store.saveLiveCaptionDraft("會議重點", in: session, seedEditableTranscript: true)
-        let snapshot = try SecureTranscriptDocumentReader().readCanonical(in: fixture.sourceFolder, allowLegacy: false)
-        XCTAssertEqual(snapshot.data, Data("會議重點".utf8))
+        let final = fixture.sourceFolder.appendingPathComponent("Live Transcript - Final.txt")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: final.path))
+        try fixture.store.saveLiveCaptionDraft("會議重點", in: session, finalizeLiveTranscript: true,
+                                               editableText: "即時校訂稿")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: editable.path))
+        XCTAssertNil(TranscriptDocumentStore.resolvedURL(in: fixture.sourceFolder))
+        XCTAssertEqual(try String(contentsOf: final, encoding: .utf8), "即時校訂稿")
+        try TranscriptDocumentStore.save("會後轉錄", in: fixture.sourceFolder)
+        XCTAssertEqual(try String(contentsOf: final, encoding: .utf8), "即時校訂稿")
+        XCTAssertEqual(try TranscriptDocumentStore.read(in: fixture.sourceFolder), "會後轉錄")
     }
 
     func testLiveCaptionDraftPublishesLatestTextAlongsideAudioWithoutReplacingFinalTranscript() async throws {
@@ -444,11 +452,12 @@ final class RecordingSessionPublisherTests: XCTestCase {
         try Data("reviewed minutes".utf8).write(to: edited)
         try fixture.store.saveReviewedCaptionDraft("我：早晨。", in: session)
         try fixture.store.saveLiveCaptionDraft("草稿", in: session)
-        try fixture.store.saveLiveCaptionDraft("大家早晨，開始開會。", in: session, seedEditableTranscript: true)
+        try fixture.store.saveLiveCaptionDraft("大家早晨，開始開會。", in: session, finalizeLiveTranscript: true)
         let published = try await fixture.publisher.publish(item: fixture.item, destination: fixture.destination)
         XCTAssertEqual(try String(contentsOf: XCTUnwrap(TranscriptDocumentStore.reviewedDraftURL(in: published.folderURL)), encoding: .utf8), "我：早晨。")
-        XCTAssertEqual(try String(contentsOf: published.folderURL.appendingPathComponent("Live Transcript.txt")), "大家早晨，開始開會。")
-        XCTAssertEqual(try String(contentsOf: published.folderURL.appendingPathComponent("transcript.txt")), "reviewed minutes")
+        XCTAssertEqual(try String(contentsOf: published.folderURL.appendingPathComponent("Live Transcript.txt"), encoding: .utf8), "大家早晨，開始開會。")
+        XCTAssertEqual(try String(contentsOf: published.folderURL.appendingPathComponent("Live Transcript - Final.txt"), encoding: .utf8), "大家早晨，開始開會。")
+        XCTAssertEqual(try String(contentsOf: published.folderURL.appendingPathComponent("transcript.txt"), encoding: .utf8), "reviewed minutes")
     }
 
     func testVerifiedPublicationReturnsCanonicalDestinationAndKeepsSource() async throws {

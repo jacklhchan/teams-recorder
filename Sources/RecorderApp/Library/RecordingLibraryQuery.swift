@@ -35,18 +35,13 @@ struct RecordingLibrarySearchDocument: Equatable, Hashable, Sendable {
             metadata.participants.joined(separator: " ")
         ].joined(separator: "\n")
 
-        guard let transcriptURL = TranscriptDocumentStore.resolvedURL(
-            in: folderURL
-        ) else {
-            return .init(
-                metadataText: metadataText,
-                transcriptText: ""
-            )
+        if let url = TranscriptDocumentStore.resolvedURL(in: folderURL) {
+            return .init(metadataText: metadataText, transcriptText: boundedText(at: url))
         }
-        return .init(
-            metadataText: metadataText,
-            transcriptText: boundedText(at: transcriptURL)
-        )
+        let live = TranscriptDocumentStore.liveFinalURL(in: folderURL).flatMap {
+            try? OwnerOnlyArtifactWriter.readRegularFile(at: $0, maximumBytes: maximumTranscriptBytes)
+        }
+        return .init(metadataText: metadataText, transcriptText: live.map { String(decoding: $0, as: UTF8.self) } ?? "")
     }
 
     private static func boundedText(at url: URL) -> String {
@@ -207,6 +202,8 @@ private extension RecordingSource {
             "Manual"
         case .teamsAutomatic:
             "Teams Automatic"
+        case .webinar:
+            "Webinar"
         case .imported:
             "Imported"
         }

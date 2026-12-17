@@ -104,6 +104,7 @@ struct DotShareRequest: Codable, Equatable, Sendable, Identifiable {
 struct DotShareDraft: Identifiable {
     let id = UUID()
     let sessionID: RecordingSession.ID
+    let webinar: Bool
     let title: String
     let transcript: String
     let meetingStart: Date?
@@ -111,6 +112,7 @@ struct DotShareDraft: Identifiable {
 
     init(session: RecordingSession, transcript: String, timeZoneID: String = TimeZone.current.identifier) {
         sessionID = session.id
+        webinar = session.metadata.source == .webinar
         title = session.displayName
         self.transcript = transcript
         self.timeZoneID = timeZoneID
@@ -118,10 +120,14 @@ struct DotShareDraft: Identifiable {
     }
 
     static func recordingStart(for session: RecordingSession, timeZoneID: String) -> Date? {
-        guard session.metadata.source != .imported,
-              session.folderURL.lastPathComponent.hasPrefix("meeting-"),
+        guard session.metadata.source != .imported else { return nil }
+        return recordingStart(folder: session.folderURL, timeZoneID: timeZoneID)
+    }
+
+    static func recordingStart(folder: URL, timeZoneID: String) -> Date? {
+        guard folder.lastPathComponent.hasPrefix("meeting-"),
               let zone = TimeZone(identifier: timeZoneID) else { return nil }
-        let name = session.folderURL.lastPathComponent
+        let name = folder.lastPathComponent
         let stamp = String(name.dropFirst("meeting-".count).prefix(17))
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")

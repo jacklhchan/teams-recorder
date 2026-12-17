@@ -187,6 +187,21 @@ enum RecordingAlerts {
         return content
     }
 
+    static func postMeetingFailureContent() -> UNNotificationContent {
+        let content = UNMutableNotificationContent()
+        content.categoryIdentifier = category
+        content.title = "Recorder · Meeting processing needs attention"
+        content.body = "Open Recorder to check recording recovery, transcription or Dot delivery."
+        return content
+    }
+
+    static func notifyPostMeetingFailure(id: UUID, defaults: UserDefaults) {
+        guard PostMeetingNotifications.hasNotificationHost, defaults.bool(forKey: key) else { return }
+        let request = UNNotificationRequest(identifier: "recorder.processing." + id.uuidString,
+            content: postMeetingFailureContent(), trigger: nil)
+        UNUserNotificationCenter.current().add(request, withCompletionHandler: nil)
+    }
+
     static func notify(stopped: Bool = false) {
         guard PostMeetingNotifications.hasNotificationHost,
               UserDefaults.standard.bool(forKey: key) else { return }

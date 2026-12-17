@@ -34,7 +34,9 @@ struct PlaybackTimeline: Sendable {
             at: folder.appendingPathComponent("caption-timeline.json"),
             maximumBytes: 8 * 1024 * 1024
         )
-        let url = TranscriptDocumentStore.resolvedURL(in: folder) ?? TranscriptDocumentStore.liveDraftURL(in: folder)
+        let url = TranscriptDocumentStore.resolvedURL(in: folder)
+            ?? TranscriptDocumentStore.liveFinalURL(in: folder)
+            ?? TranscriptDocumentStore.liveDraftURL(in: folder)
         let text = url.flatMap {
             try? OwnerOnlyArtifactWriter.readRegularFile(at: $0, maximumBytes: RecordingLibrarySearchDocument.maximumTranscriptBytes)
         }.flatMap { String(data: $0, encoding: .utf8) } ?? ""

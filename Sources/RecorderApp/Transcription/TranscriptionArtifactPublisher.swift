@@ -9,6 +9,7 @@ struct TranscriptionPublicationManifest: Codable, Equatable, Sendable {
     let chunkCount: Int
     let responseFormats: [String]
     let quality: TranscriptQualityReport?
+    let reasoningEffort: String?
 
     init(
         schemaVersion: Int = 1,
@@ -17,7 +18,8 @@ struct TranscriptionPublicationManifest: Codable, Equatable, Sendable {
         language: String,
         chunkCount: Int,
         responseFormats: [String],
-        quality: TranscriptQualityReport? = nil
+        quality: TranscriptQualityReport? = nil,
+        reasoningEffort: String? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.createdAt = createdAt
@@ -26,6 +28,7 @@ struct TranscriptionPublicationManifest: Codable, Equatable, Sendable {
         self.chunkCount = chunkCount
         self.responseFormats = responseFormats
         self.quality = quality
+        self.reasoningEffort = reasoningEffort
     }
 }
 
@@ -193,7 +196,8 @@ struct TranscriptionArtifactPublisher: @unchecked Sendable {
         manifest: TranscriptionPublicationManifest,
         logEvents: [TranscriptionLogEvent],
         sessionFolder: URL,
-        now: Date = Date()
+        now: Date = Date(),
+        beforeCommit: () throws -> Void = {}
     ) throws -> PublishedTranscriptionArtifacts {
         try mutationGate.withMutation(for: sessionFolder) {
         let lifecyclePolicy = lifecyclePolicyProvider()
@@ -247,6 +251,8 @@ struct TranscriptionArtifactPublisher: @unchecked Sendable {
                 )
             }
         }
+        try beforeCommit()
+        try TeamsPostMeetingTranscriptSource.preserveLegacyLive(in: sessionFolder)
         for (name, _) in contents {
             let staged = staging.appendingPathComponent(name)
             let destination = sessionFolder.appendingPathComponent(name)

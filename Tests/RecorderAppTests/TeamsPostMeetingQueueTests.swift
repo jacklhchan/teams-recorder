@@ -5,6 +5,131 @@ import XCTest
 
 @MainActor
 final class TeamsPostMeetingQueueTests: XCTestCase {
+    func testWebinarRequiresCodexOptInAndRecoversMandarinAstraJob() throws {
+        let f = try PostMeetingFixture()
+        let source = try XCTUnwrap(RecordingSource(rawValue: "webinar"))
+        let started = Date(timeIntervalSince1970: 100)
+        let completion = f.completion(source: source, start: started)
+        func admit(enabled: Bool = true, codex: Double?) throws -> Bool {
+            try f.queue.enqueue(completion: completion, workspace: f.workspace, enabled: enabled,
+                                language: .english, enabledSince: started, codexSince: codex)
+        }
+        XCTAssertFalse(try admit(enabled: false, codex: 99))
+        XCTAssertFalse(try admit(codex: nil))
+        XCTAssertFalse(try admit(codex: 101))
+        XCTAssertTrue(try admit(codex: 99))
+        try f.queue.setStage(.transcribing, for: completion.itemID, in: f.workspace)
+        let reopened = TeamsPostMeetingQueue(storeURL: f.store)
+        let job = try XCTUnwrap(reopened.next(in: f.workspace))
+        XCTAssertEqual(job.id, completion.itemID)
+        XCTAssertTrue(job.isWebinar)
+        XCTAssertEqual(job.language, .mandarin)
+        XCTAssertEqual(job.codexAuthorization, 99)
+    }
+
+    func testWebinarOnlySendsOriginalAstraEvenWithManualSharingEnabled() async throws {
+        let f = try PostMeetingFixture()
+        let live = "Live captions"
+        let store = RecordingPendingStore(root: f.workspace)
+        let session = try store.openSession(for: f.folder.lastPathComponent)
+        try store.saveLiveCaptionDraft(live, in: session, finalizeLiveTranscript: true)
+        try TeamsPostMeetingTranscriptSource.markCompletedLive(editableText: live, in: session)
+        try Data(#"{"source":"webinar"}"#.utf8).write(
+            to: f.folder.appendingPathComponent(RecordingSessionMetadataStore.fileName))
+        let since = Date().timeIntervalSince1970 - 5
+        try f.queue.enqueue(completion: f.completion(source: .webinar), workspace: f.workspace,
+                            enabled: true, language: .cantonese, codexSince: since)
+        let job = try XCTUnwrap(f.queue.next(in: f.workspace))
+        XCTAssertEqual(TeamsPostMeetingTranscriptSource.resolve(in: f.folder), .completedLive)
+        XCTAssertThrowsError(try job.reviewTranscript())
+        let outbox = DotShareOutbox(root: f.root.appendingPathComponent("dot"))
+        let sharing = DotSharingFeatureModel(store: outbox,
+            privacyPolicy: PrivacyModePolicy(defaults: UserDefaults(suiteName: UUID().uuidString)!),
+            manualSharingClient: .init(copyText: { _ in XCTFail("clipboard"); return false },
+                                       openURL: { _ in XCTFail("browser"); return false }),
+            pluginHandoffAvailable: true)
+        let request = try DotShareRequest.make(title: "Webinar", meetingStart: Date(),
+            timeZoneID: "Asia/Hong_Kong", instructions: "Summarise", transcript: live)
+        let result = await sharing.handoffConfirmed(request, sourceFolder: f.folder)
+        XCTAssertFalse(result.accepted)
+        XCTAssertFalse(sharing.prepareManualSend(request, sourceFolder: f.folder).accepted)
+        XCTAssertTrue(try outbox.receipts().isEmpty)
+
+        let metadata = f.folder.appendingPathComponent(RecordingSessionMetadataStore.fileName)
+        try Data("corrupt".utf8).write(to: metadata)
+        let stale = await sharing.handoffConfirmed(request, sourceFolder: f.folder, webinar: true)
+        XCTAssertFalse(stale.accepted)
+        XCTAssertFalse(sharing.prepareManualSend(request, sourceFolder: f.folder, webinar: true).accepted)
+        try Data(#"{"source":"webinar"}"#.utf8).write(to: metadata)
+        let text = "會後逐字稿"
+        let manifest = TranscriptionPublicationManifest(model: "gpt-6.3-astra", language: "zh", chunkCount: 1,
+            responseFormats: ["json"], quality: TranscriptQualityReport(chunks: [], finalText: text),
+            reasoningEffort: "high")
+        _ = try TranscriptionArtifactPublisher().publish(rawText: "raw", finalText: text,
+            manifest: manifest, logEvents: [.started, .completed], sessionFolder: f.folder)
+        XCTAssertEqual(try job.reviewTranscript(), text)
+        let sha = try TeamsPostMeetingTranscriptSource.reviewDocument(in: f.folder).revision.sha256
+        try f.queue.setStage(.ready, for: job.id, in: f.workspace, pendingDotSHA: sha)
+        try outbox.setSharingAllowed(true)
+        let restarted = TeamsPostMeetingQueue(storeURL: f.store)
+        let ready = try XCTUnwrap(restarted.jobs(in: f.workspace).first)
+        let id = try XCTUnwrap(restarted.enqueueAstraForDot(ready, workspace: f.workspace, committedSHA: sha,
+            dotSince: since, codexSince: since, instructions: "Summarise", store: outbox))
+        XCTAssertEqual(try outbox.readRequest(id: id).transcript, text)
+        try Data(live.utf8).write(to: TranscriptDocumentStore.editableURL(in: f.folder))
+        XCTAssertThrowsError(try ready.reviewTranscript())
+    }
+
+    func testAutoDotRequiresAstraCommitAndCurrentConsent() throws {
+        let f = try PostMeetingFixture()
+        let since = Date().timeIntervalSince1970 - 1
+        try f.queue.enqueue(completion: f.completion(), workspace: f.workspace, enabled: true,
+                            language: .english, codexSince: since)
+        var job = try XCTUnwrap(f.queue.next(in: f.workspace))
+        let store = DotShareOutbox(root: f.root.appendingPathComponent("dot"))
+        try store.setSharingAllowed(true)
+        let transcript = "Synthetic Astra meeting, final page."
+        let quality = TranscriptQualityReport(chunks: [], finalText: transcript)
+        func publish(_ model: String) throws -> String {
+            let manifest = TranscriptionPublicationManifest(model: model, language: "en", chunkCount: 1,
+                responseFormats: ["json"], quality: quality, reasoningEffort: "high")
+            _ = try TranscriptionArtifactPublisher().publish(rawText: "raw", finalText: transcript, manifest: manifest,
+                logEvents: [.started, .completed], sessionFolder: f.folder)
+            return try TeamsPostMeetingTranscriptSource.reviewDocument(in: f.folder).revision.sha256
+        }
+        func send(_ digest: String, dot: Double? = nil, codex: Double? = nil) throws -> String? {
+            try f.queue.enqueueAstraForDot(job, workspace: f.workspace, committedSHA: digest,
+                dotSince: dot ?? since, codexSince: codex ?? since, instructions: "Summarise", store: store)
+        }
+        let initialDigest = try publish("gpt-6.3-astra")
+        XCTAssertNil(try send(initialDigest))
+        try f.queue.setStage(.ready, for: job.id, in: f.workspace, pendingDotSHA: initialDigest)
+        job = try XCTUnwrap(f.queue.jobs(in: f.workspace).first)
+        XCTAssertNil(try send(publish("other")))
+        let digest = try publish("gpt-6.3-astra")
+        XCTAssertNil(try send(digest, dot: since + 5))
+        XCTAssertNil(try send(digest, codex: since - 5))
+        XCTAssertNil(try send("different"))
+        try store.setSharingAllowed(false)
+        XCTAssertNil(try send(digest))
+        try store.setSharingAllowed(true)
+        XCTAssertTrue(try store.receipts().isEmpty)
+        try Data("edited".utf8).write(to: f.folder.appendingPathComponent("transcript.txt"))
+        XCTAssertNil(try send(digest))
+        _ = try publish("gpt-6.3-astra")
+        let id = try XCTUnwrap(send(digest))
+        let reopened = TeamsPostMeetingQueue(storeURL: f.store)
+        let recovered = try XCTUnwrap(reopened.jobs(in: f.workspace).first)
+        XCTAssertEqual(try reopened.enqueueAstraForDot(recovered, workspace: f.workspace, committedSHA: digest,
+            dotSince: since, codexSince: since, instructions: "Edited after restart", store: store), id)
+        try reopened.recordDotRequest(id, for: recovered, in: f.workspace)
+        XCTAssertNil(try send(digest))
+        XCTAssertEqual(try store.receipts().count, 1)
+        XCTAssertEqual(try store.readRequest(id: id).transcript, transcript)
+        try Data("edited".utf8).write(to: f.folder.appendingPathComponent("transcript.txt"))
+        XCTAssertNil(try send(digest))
+    }
+
     func testInterruptedCodexWorkRequiresManualRetryAndKeepsOriginalReady() throws {
         let f = try PostMeetingFixture()
         let completion = f.completion()
@@ -28,6 +153,7 @@ final class TeamsPostMeetingQueueTests: XCTestCase {
         let start = Date(timeIntervalSince1970: 100)
         for (source, enabled, since, started) in [
             (RecordingSource.manual, true, start, start),
+            (.imported, true, start, start),
             (.teamsAutomatic, false, start, start),
             (.teamsAutomatic, true, start.addingTimeInterval(1), start),
             (.teamsAutomatic, true, start, nil as Date?)
@@ -107,6 +233,50 @@ final class TeamsPostMeetingQueueTests: XCTestCase {
         XCTAssertFalse(f.queue.jobIsCurrent(job, in: f.workspace))
     }
 
+    func testMetadataDriftRequiresPublisherDigestForStagingAndManualHandoff() async throws {
+        let f = try PostMeetingFixture()
+        let since = Date().timeIntervalSince1970 - 1
+        var completion = f.completion()
+        completion.verifiedMediaSHA = DotShareRequest.digest(try Data(contentsOf: f.recording))
+        try f.queue.enqueue(completion: completion, workspace: f.workspace, enabled: true,
+                            language: .english, codexSince: since)
+        let job = try XCTUnwrap(f.queue.next(in: f.workspace))
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: f.recording.path)
+        let staged = try TeamsPostMeetingQueue.stageAudio(for: job, in: f.workspace)
+        defer { staged.cleanup() }
+        XCTAssertEqual(try Data(contentsOf: staged.url), Data([1]))
+        let accepted = job.manualAstraDigest(folder: f.folder, recording: f.recording, since: since, codex: since)
+        XCTAssertEqual(accepted, completion.verifiedMediaSHA)
+        XCTAssertNil(job.manualAstraDigest(folder: f.folder, recording: f.recording, since: since + 30, codex: since))
+        XCTAssertNil(job.manualAstraDigest(folder: f.folder, recording: staged.url, since: since, codex: since))
+        // The ASR worker now has a private immutable copy. Metadata changes in
+        // the cloud folder must not invalidate the already-verified input.
+        try FileManager.default.setAttributes([.posixPermissions: 0o640], ofItemAtPath: f.recording.path)
+        try RecordingSessionMetadataStore.save(.init(source: .teamsAutomatic), in: f.folder)
+        let session = RecordingSessionStore.session(for: f.folder, recordingURL: f.recording)
+        let text = "Synthetic Astra after cloud sync"
+        let manifest = TranscriptionPublicationManifest(model: "gpt-6.3-astra", language: "en", chunkCount: 1,
+            responseFormats: ["json"], quality: TranscriptQualityReport(chunks: [], finalText: text), reasoningEffort: "high")
+        _ = try TranscriptionArtifactPublisher().publish(rawText: "raw", finalText: text, manifest: manifest,
+            logEvents: [.started, .completed], sessionFolder: f.folder)
+        let revision = try TeamsPostMeetingTranscriptSource.reviewDocument(in: f.folder).revision
+        let input = try XCTUnwrap(ManualAstraInput(session: session))
+        XCTAssertNotEqual(input.revision, job.recordingRevision)
+        let hash = try input.digest(at: f.recording)
+        try f.queue.rememberManualAstra(session: session, revision: revision, dotSince: since, codexSince: since,
+                                        mediaSHA: hash)
+        let outbox = DotShareOutbox(root: f.root.appendingPathComponent("outbox"))
+        try outbox.setSharingAllowed(true)
+        XCTAssertTrue(try f.queue.reconcileAstra(in: f.workspace, dotSince: since, codexSince: since, store: outbox))
+        let ready = try XCTUnwrap(f.queue.jobs(in: f.workspace).first)
+        XCTAssertEqual(ready.pendingDotSHA, revision.sha256)
+        XCTAssertNotNil(try f.queue.enqueueAstraForDot(ready, workspace: f.workspace, committedSHA: revision.sha256,
+            dotSince: since, codexSince: since, instructions: "Summarise", store: outbox))
+        try Data([2]).write(to: f.recording)
+        XCTAssertThrowsError(try TeamsPostMeetingQueue.stageAudio(for: job, in: f.workspace))
+        XCTAssertThrowsError(try input.digest(at: f.recording))
+    }
+
     func testStagedAudioOwnsPrivateSnapshotAndCleansUp() throws {
         let f = try PostMeetingFixture()
         let payload = Data((0..<(300 * 1024)).map { UInt8(truncatingIfNeeded: $0) })
@@ -172,7 +342,7 @@ final class TeamsPostMeetingQueueTests: XCTestCase {
         let store = RecordingPendingStore(root: f.workspace)
         let session = try store.openSession(for: f.folder.lastPathComponent)
         let body = "Speaker one: Good morning.\n"
-        try store.saveLiveCaptionDraft(body, in: session, seedEditableTranscript: true)
+        try store.saveLiveCaptionDraft(body, in: session, finalizeLiveTranscript: true)
         XCTAssertEqual(TeamsPostMeetingTranscriptSource.resolve(in: f.folder), .missing)
         try TeamsPostMeetingTranscriptSource.markCompletedLive(editableText: body, in: session)
         XCTAssertEqual(TeamsPostMeetingTranscriptSource.resolve(in: f.folder), .completedLive)
@@ -187,7 +357,7 @@ final class TeamsPostMeetingQueueTests: XCTestCase {
         let store = RecordingPendingStore(root: f.workspace)
         let session = try store.openSession(for: f.folder.lastPathComponent)
         let text = "A synthetic meeting transcript.\n"
-        try store.saveLiveCaptionDraft(text, in: session, seedEditableTranscript: true)
+        try store.saveLiveCaptionDraft(text, in: session, finalizeLiveTranscript: true)
         try TeamsPostMeetingTranscriptSource.markCompletedLive(editableText: text, in: session)
         let item = RecordingPublicationItem(id: UUID(), sessionDirectoryName: session.directoryName,
                                             destinationIdentity: .init(id: UUID()), workspaceFenceRevision: 1,

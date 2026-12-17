@@ -55,7 +55,7 @@ struct RecordingsLibraryView: View {
             sort: librarySort,
             now: Date(),
             calendar: .current,
-            hasTranscript: { artifacts($0).hasTranscript },
+            hasTranscript: { artifacts($0).hasTranscript || artifacts($0).hasLiveTranscript },
             transcriptionPhase: {
                 transcription.transcriptionStatesBySessionID[$0.id]?.phase
             }
@@ -74,10 +74,8 @@ struct RecordingsLibraryView: View {
             lastTranscriptionSessionID: transcription.lastTranscriptionSessionID,
             lastTranscriptionStatus: transcription.lastTranscriptionStatus,
             lastTranscriptionDidFail: transcription.lastTranscriptionDidFail,
-            hasSavedProviderProfile: model.aiProviderSettingsModel.hasSavedProfile,
-            currentHasSavedProviderProfile: {
-                model.aiProviderSettingsModel.hasSavedProfile
-            },
+            allowsTranscription: !model.privacyModeEnabled,
+            currentlyAllowsTranscription: { !model.privacyModeEnabled },
             currentTranscribingSessionID: {
                 transcriptionFeature.presentation.transcribingSessionID
             },
@@ -232,6 +230,7 @@ struct RecordingsLibraryView: View {
 }
 
 private struct SessionListView: View {
+    @State private var liveSession: RecordingSession?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.recorderReduceMotionOverride) private var reduceMotionOverride
 
@@ -247,8 +246,8 @@ private struct SessionListView: View {
     let lastTranscriptionSessionID: RecordingSession.ID?
     let lastTranscriptionStatus: String
     let lastTranscriptionDidFail: Bool
-    let hasSavedProviderProfile: Bool
-    let currentHasSavedProviderProfile: () -> Bool
+    let allowsTranscription: Bool
+    let currentlyAllowsTranscription: () -> Bool
     let currentTranscribingSessionID: () -> RecordingSession.ID?
     let transcriptionStatesBySessionID: [RecordingSession.ID: TranscriptionState]
     let play: (RecordingSession) -> Void
@@ -600,14 +599,23 @@ private struct SessionListView: View {
             if selected {
                 HStack(spacing: 8) {
                     Spacer()
+                    if artifacts(session).hasLiveTranscript {
+                        actionButton(
+                            "Live Transcript", symbol: "captions.bubble",
+                            marker: "live-final", accessibilityLabel: "Open Live Transcript for \(session.displayName)",
+                            help: "Read the live captions saved with the recording", session: session, compact: false
+                        ) {
+                            openLive(session.id)
+                        }
+                    }
                     if artifacts(session).hasTranscript {
                         actionButton(
-                            "Open Transcript",
+                            artifacts(session).hasLiveFinal ? "Post-call Transcript" : "Open Transcript",
                             symbol: "doc.text.fill",
                             marker: "transcript",
                             accessibilityLabel: "Open Transcript for \(session.displayName)",
                             actionIdentifier: RecorderActionID.openTranscript,
-                            help: "View and edit transcript",
+                            help: "View and edit the saved transcript without changing live captions",
                             session: session,
                             compact: false
                         ) {
@@ -673,6 +681,10 @@ private struct SessionListView: View {
             .background(palette.status, in: Capsule())
     }
 
+    private func openLive(_ id: RecordingSession.ID) {
+        _ = admission.perform(sessionID: id) { liveSession = $0 }
+    }
+
     private func recordingActionsMenu(session: RecordingSession) -> some View {
         let rowID = session.id.lastPathComponent
         var items: [RecordingSessionMenuButton.Item] = [
@@ -683,6 +695,11 @@ private struct SessionListView: View {
                 _ = admission.perform(sessionID: session.id) { metadataSession = $0 }
             }
         ]
+        if artifacts(session).hasLiveTranscript {
+            items.append(.init(title: "Open Live Transcript", identifier: "recorder.row.live-final.\(rowID).menu") {
+                openLive(session.id)
+            })
+        }
         if artifacts(session).hasLiveDraft {
             items.append(.init(title: "Show Live Draft in Finder", identifier: "recorder.row.live-draft.\(rowID)") {
                 _ = admission.perform(sessionID: session.id) { canonical in
@@ -729,10 +746,11 @@ private struct SessionListView: View {
                 .init(
                     title: "Transcribe",
                     identifier: "recorder.row.transcribe.\(rowID)",
-                    enabled: transcribingSessionID == nil && hasSavedProviderProfile
+                    enabled: transcribingSessionID == nil && allowsTranscription,
+                    help: allowsTranscription ? "Choose the engine and language for this recording" : PrivacyModePolicy.localOnlyMessage
                 ) {
                     _ = admission.perform(sessionID: session.id) { canonical in
-                        guard currentHasSavedProviderProfile(),
+                        guard currentlyAllowsTranscription(),
                               currentTranscribingSessionID() == nil else {
                             return
                         }
@@ -743,7 +761,7 @@ private struct SessionListView: View {
         }
         items.append(contentsOf: [
             .init(
-                title: "Open Transcript",
+                title: artifacts(session).hasLiveFinal ? "Open Post-call Transcript" : "Open Transcript",
                 identifier: "recorder.row.transcript.\(rowID).menu",
                 enabled: artifacts(session).hasTranscript
             ) {
@@ -834,6 +852,7 @@ private struct SessionListView: View {
     private func sourceTitle(for session: RecordingSession) -> String {
         switch session.metadata.source {
         case .teamsAutomatic: "Teams"
+        case .webinar: "Webinar"
         case .manual: "Manual"
         case .imported: "Imported"
         }
@@ -905,6 +924,9 @@ private struct SessionListView: View {
             if let selectedSessionID, !allSessions.contains(where: { $0.id == selectedSessionID }) {
                 self.selectedSessionID = nil
             }
+            if let liveSession, !allSessions.contains(where: { $0.id == liveSession.id }) {
+                self.liveSession = nil
+            }
             if let metadataSession, !allSessions.contains(where: { $0.id == metadataSession.id }) {
                 self.metadataSession = nil
             }
@@ -915,6 +937,9 @@ private struct SessionListView: View {
                !allSessions.contains(where: { $0.id == transcriptionDraft.sessionID }) {
                 cancelTranscriptionRequest(transcriptionDraft.id)
             }
+        }
+        .sheet(item: $liveSession) { session in
+            LiveTranscriptPreview(session: session)
         }
         .sheet(item: $metadataSession) { session in
             RecordingMetadataEditorView(session: session) { title, tags, favorite in
@@ -1078,23 +1103,82 @@ private struct RecordingSessionSelectionButton: NSViewRepresentable {
     }
 }
 
+private struct LiveTranscriptPreview: View {
+    let session: RecordingSession
+    @Environment(\.dismiss) private var dismiss
+    @State private var text: String?
+    @State private var failed = false
+    @State private var url: URL?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Label("Live Transcript", systemImage: "captions.bubble").font(.title2.bold())
+            Text(session.displayName).lineLimit(1).foregroundStyle(.secondary)
+            Group {
+                if let text {
+                    ScrollView {
+                        Text(verbatim: text)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding()
+                    }
+                    .background(RecorderDestinationAccessibilityMarker(identifier: "recorder.live-final.body"))
+                } else if failed {
+                    Text("Could not open the saved live transcript.")
+                } else {
+                    ProgressView()
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(.background, in: RoundedRectangle(cornerRadius: 8))
+            HStack {
+                if let url, text != nil {
+                    Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+                }
+                Spacer()
+                Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(20)
+        .frame(width: 620, height: 460)
+        .task(id: session.id) {
+            let folder = session.folderURL
+            let result = await Task.detached(priority: .userInitiated) { () -> (URL, String)? in
+                guard let url = TranscriptDocumentStore.liveFinalURL(in: folder)
+                        ?? TranscriptDocumentStore.liveDraftURL(in: folder),
+                      let data = try? OwnerOnlyArtifactWriter.readRegularFile(
+                          at: url, maximumBytes: SecureTranscriptDocumentReader.maximumBytes
+                      ), let text = String(data: data, encoding: .utf8) else { return nil }
+                return (url, text)
+            }.value
+            guard !Task.isCancelled else { return }
+            url = result?.0
+            text = result?.1
+            failed = result == nil
+        }
+    }
+}
+
 private struct RecordingSessionMenuButton: NSViewRepresentable {
     struct Item {
         let title: String
         let identifier: String
         let enabled: Bool
         let isSeparator: Bool
+        let help: String?
         let action: () -> Void
 
         init(
             title: String,
             identifier: String,
             enabled: Bool = true,
+            help: String? = nil,
             action: @escaping () -> Void
         ) {
             self.title = title
             self.identifier = identifier
             self.enabled = enabled
+            self.help = help
             isSeparator = false
             self.action = action
         }
@@ -1103,6 +1187,7 @@ private struct RecordingSessionMenuButton: NSViewRepresentable {
             title = ""
             identifier = ""
             enabled = false
+            help = nil
             self.isSeparator = isSeparator
             action = {}
         }
@@ -1147,6 +1232,7 @@ private struct RecordingSessionMenuButton: NSViewRepresentable {
             menuItem.target = context.coordinator
             menuItem.representedObject = ActionToken(action: item.action)
             menuItem.isEnabled = item.enabled
+            menuItem.toolTip = item.help
             menuItem.setAccessibilityIdentifier(item.identifier)
             menu.addItem(menuItem)
         }

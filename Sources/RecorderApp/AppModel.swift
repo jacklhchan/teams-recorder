@@ -7,6 +7,15 @@ import UniformTypeIdentifiers
 enum RecordingOwnership: Equatable {
     case manual
     case teamsAutomatic
+    case webinar
+
+    var source: RecordingSource {
+        switch self {
+        case .manual: .manual
+        case .teamsAutomatic: .teamsAutomatic
+        case .webinar: .webinar
+        }
+    }
 }
 
 enum RecorderControlActionOutcome: Equatable {
@@ -59,6 +68,13 @@ final class AppModel: ObservableObject {
     @Published private(set) var microphoneSwitchMessage: String?
     private var microphoneSwitchGeneration: UInt64 = 0
     @Published var availableCaptureApplications: [CaptureApplication] = []
+    @Published private(set) var lastWebinarPreview: URL?
+    @Published private(set) var webinarSchedule: WebinarSchedule?
+    @Published private(set) var webinarWindow: WebinarWindow?
+    @Published private(set) var webinarIssue: String?
+    private(set) var webinarPreview = false
+    private var webinarTimer: Task<Void, Never>?
+    private var webinarActivity: WebinarActivity?
     @Published var captureSelection = CaptureSelection()
     @Published var resolvedCaptureSelection: ResolvedCaptureSelection = .allSystemAudio
     @Published var systemAudioPermission: CapturePermissionState = .notDetermined
@@ -136,6 +152,9 @@ final class AppModel: ObservableObject {
     @Published private(set) var teamsScreenCaptureCandidates: [TeamsWindowDescriptor] = []
 
     @Published private(set) var teamsPostMeetingEnabled: Bool
+    @Published private(set) var codexPostCallSince: Double?
+    @Published private(set) var autoDotSince: Double?
+    var codexPostCallEnabled: Bool { codexPostCallSince != nil }
     @Published private(set) var postMeetingJobs: [TeamsPostMeetingJob] = []
     @Published var housekeepingInstructions: String {
         didSet { defaults.set(housekeepingInstructions, forKey: "teamsHousekeepingInstructions") }
@@ -153,8 +172,10 @@ final class AppModel: ObservableObject {
     }
     private let postMeetingQueue: TeamsPostMeetingQueue
     private var postMeetingRunning: TeamsPostMeetingJob?
+    private var reportedProcessingFailures = Set<UUID>()
     private var postMeetingCommittedRevision: TranscriptDocumentRevision?
     private var postMeetingTask: Task<Void, Never>?
+    private var receiptMonitor: Task<Void, Never>?
     private var confirmingPostMeeting: Set<UUID> = []
 
     let captions: MeetingCaptions
@@ -432,7 +453,9 @@ final class AppModel: ObservableObject {
         dotSharingFeature = DotSharingFeatureModel(
             store: .init(root: appPaths.appSupportDirectory.appendingPathComponent("Your dot", isDirectory: true)),
             privacyPolicy: activePrivacyModePolicy,
-            manualSharingClient: dotManualSharingClient
+            manualSharingClient: dotManualSharingClient,
+            pluginHandoffAvailable: defaults.bool(forKey: "dotRetrievalConfigured"),
+            astraOnly: defaults.bool(forKey: "dotAstraOnly")
         )
         privacyModeEnabled = activePrivacyModePolicy.isEnabled
         let activeLifecyclePolicyStore = RecordingDataLifecyclePolicyStore(defaults: defaults)
@@ -532,6 +555,10 @@ final class AppModel: ObservableObject {
         silenceReminderMinutes = defaults.integer(forKey: "silenceReminderMinutes") == 10 ? 10 : 5
         silenceAutoStopEnabled = defaults.bool(forKey: "silenceAutoStopEnabled")
         teamsPostMeetingEnabled = defaults.bool(forKey: "teamsPostMeetingEnabled")
+        let codexSince = defaults.double(forKey: "teamsCodexPostCallSince")
+        codexPostCallSince = defaults.bool(forKey: "teamsPostMeetingEnabled") && codexSince > 0 ? codexSince : nil
+        let dotSince = defaults.double(forKey: "teamsAstraDotSince")
+        autoDotSince = defaults.bool(forKey: "teamsPostMeetingEnabled") && codexSince > 0 && dotSince >= codexSince ? dotSince : nil
         autoTeamsNotesEnabled = defaults.bool(forKey: "teamsPostMeetingEnabled") && defaults.bool(forKey: "teamsAutoNotesEnabled")
         teamsNotesTemplate = defaults.string(forKey: "teamsNotesTemplate").flatMap(TeamsNotesTemplate.init(rawValue:)) ?? .internalMeeting
         housekeepingInstructions = defaults.string(forKey: "teamsHousekeepingInstructions")
@@ -753,8 +780,21 @@ final class AppModel: ObservableObject {
                 self?.objectWillChange.send()
             }
             .store(in: &cancellables)
+        self.transcriptionFeature.onManualAstraCommit = { [weak self] session, revision, sha in
+            guard let self, self.autoDotSince != nil else { return }
+            guard let sha else {
+                self.statusMessage = "Audio verification failed. Automatic Dot sharing was stopped."
+                self.reportProcessingFailure(self.postMeetingJobs.first { $0.folderURL.path == session.folderURL.path }?.id ?? UUID())
+                return
+            }
+            self.manualAstraCommitted(session: session, revision: revision, mediaSHA: sha)
+        }
         self.transcriptionFeature.onStatusMessage = { [weak self] message in
             self?.statusMessage = message
+            if let self, self.lastTranscriptionDidFail, let failed = self.lastTranscriptionSessionID,
+               let job = self.postMeetingJobs.first(where: { $0.folderURL == failed && $0.dotRequestID == nil }) {
+                self.reportProcessingFailure(job.id)
+            }
             self?.schedulePostMeetingWork()
         }
         let retainedFeatureBoundaries = PRBFeatureBoundaries(
@@ -804,7 +844,11 @@ final class AppModel: ObservableObject {
             self?.projectRecordingPublicationStatus(presentation)
         }
         self.recordingPublicationCoordinator.onRecoveryCenterSnapshotChange = { [weak self] snapshot in
-            self?.recoveryCenterSnapshot = snapshot
+            guard let self else { return }
+            self.recoveryCenterSnapshot = snapshot
+            for item in snapshot.items where item.source.isPostMeetingSource && item.state == .needsAttention {
+                self.reportProcessingFailure(item.id)
+            }
         }
         self.recordingPublicationCoordinator.onCompleted = { [weak self] completion in
             try self?.acceptRecordingPublicationCompletion(completion)
@@ -849,6 +893,7 @@ final class AppModel: ObservableObject {
         refreshPostMeetingJobs()
         schedulePostMeetingWork()
         dotSharingFeature.start()
+        monitorDotFailures()
         installTeamsApplicationLifecycleMonitoring()
         do {
             try LegacyTeamsIntegrationCleaner(
@@ -1103,10 +1148,12 @@ final class AppModel: ObservableObject {
     }
 
     func shutdown() {
+        cancelWebinarSchedule()
         clearTeamsOpeningAudio()
         guard !isShutDown else { return }
         isShutDown = true
         postMeetingTask?.cancel()
+        receiptMonitor?.cancel()
         if let id = notesRunningID { cancelTeamsNotes(id) }
         if !recorder.isRecording && !recorder.isStopping { captureLifecycleTask?.cancel() }
         testRecordingStopTask?.cancel()
@@ -1290,6 +1337,7 @@ final class AppModel: ObservableObject {
     }
 
     var microphoneSelectionEnabled: Bool {
+        guard webinarWindow == nil else { return false }
         if recorder.isRecording {
             return recorder.supportsLiveMicrophoneSwitch && !isMicrophoneSwitchPending && !isCaptureLifecycleWorking && !recorder.isStopping
         }
@@ -1306,7 +1354,7 @@ final class AppModel: ObservableObject {
     }
 
     var canReconnect: Bool {
-        CaptureConnectionProjection.canReconnect(
+        webinarWindow == nil && CaptureConnectionProjection.canReconnect(
             systemPermission: systemAudioPermission,
             selection: captureSelection,
             connectionState: captureConnectionState,
@@ -1316,7 +1364,7 @@ final class AppModel: ObservableObject {
     }
 
     var showsReconnect: Bool {
-        CaptureConnectionProjection.canReconnect(
+        webinarWindow == nil && CaptureConnectionProjection.canReconnect(
             systemPermission: systemAudioPermission,
             selection: captureSelection,
             connectionState: captureConnectionState,
@@ -1326,7 +1374,8 @@ final class AppModel: ObservableObject {
     }
 
     var systemAudioSubtitle: String {
-        switch resolvedCaptureSelection {
+        if let webinarWindow { return webinarWindow.name }
+        return switch resolvedCaptureSelection {
         case .allSystemAudio: "All System Audio"
         case .application(let app): app.name
         case .disconnected(let bundleID): bundleID.isEmpty ? "Selected App" : bundleID
@@ -1499,12 +1548,14 @@ final class AppModel: ObservableObject {
     }
 
     private var selectedTeamsApplication: CaptureApplication? {
+        guard webinarWindow == nil else { return nil }
         guard case let .application(application) = resolvedCaptureSelection,
               application.bundleIdentifier == "com.microsoft.teams2" else { return nil }
         return application
     }
 
     private var allowsTeamsAutomaticCapture: Bool {
+        guard webinarWindow == nil else { return false }
         switch resolvedCaptureSelection {
         case .allSystemAudio: return captureSelection.mode == .allSystemAudio
         case .application(let app): return app.bundleIdentifier == "com.microsoft.teams2"
@@ -1515,6 +1566,7 @@ final class AppModel: ObservableObject {
     private static let teamsSourceUnavailableMessage = "Select Microsoft Teams or All System Audio to record a Teams meeting."
 
     private var teamsDetectionApplication: CaptureApplication? {
+        guard webinarWindow == nil else { return nil }
         switch resolvedCaptureSelection {
         case .application: return selectedTeamsApplication
         case .allSystemAudio:
@@ -1955,7 +2007,7 @@ final class AppModel: ObservableObject {
     }
 
     private func currentSilenceEpisode(at now: TimeInterval) -> RecordingSilenceEpisode? {
-        guard silenceReminderEnabled, !localMicMuted, !nativeInputMicMuted, !isRunningTestRecording else { return nil }
+        guard webinarWindow == nil, silenceReminderEnabled, !localMicMuted, !nativeInputMicMuted, !isRunningTestRecording else { return nil }
         return recorder.silenceEpisode(at: now)
     }
 
@@ -2093,7 +2145,15 @@ final class AppModel: ObservableObject {
             }
         }
 
-        switch captureReadiness {
+        let browser = attempt.ownership == .webinar ? webinarWindow : nil
+        let readiness: CaptureReadiness
+        if attempt.ownership == .webinar {
+            readiness = browser != nil && systemAudioPermission == .granted
+                ? .ready : .blocked("Webinar requires a browser window and Screen & System Audio access.")
+        } else {
+            readiness = captureReadiness
+        }
+        switch readiness {
         case .ready:
             break
         case .blocked(let message):
@@ -2126,7 +2186,17 @@ final class AppModel: ObservableObject {
             await completeRecordingStartAttempt(attempt)
             return
         }
-        let recordingFolder = pendingRecordingStore.root
+        let recordingFolder = webinarPreview
+            ? FileManager.default.temporaryDirectory.appendingPathComponent("Recorder-Webinar-" + UUID().uuidString, isDirectory: true)
+            : pendingRecordingStore.root
+        if webinarPreview {
+            do { try RecordingPendingStore(root: recordingFolder).prepareRoot() }
+            catch {
+                statusMessage = error.localizedDescription
+                await completeRecordingStartAttempt(attempt)
+                return
+            }
+        }
         guard await prepareStorageForNewRecording(in: recordingFolder) else {
             if acceptedRecordingAttempt(matching: attempt)?.ownership
                 == .teamsAutomatic {
@@ -2156,17 +2226,26 @@ final class AppModel: ObservableObject {
         do {
             let publicationID = UUID()
             let fence = workspacePublicationFence
+            if browser != nil && !isScreenCaptureAllowedByStorage {
+                statusMessage = "Not enough space for webinar video."
+                await completeRecordingStartAttempt(attempt)
+                return
+            }
+            let admit = captureAdmission(id: publicationID, destination: destinationIdentity,
+                                         fence: fence, source: attempt.ownership.source)
             try await recorder.start(
-                selection: resolvedCaptureSelection,
-                microphoneUID: selectedMicDevice?.uid,
+                selection: browser.map { .application($0.application) } ?? resolvedCaptureSelection,
+                microphoneUID: browser == nil ? selectedMicDevice?.uid : nil,
                 baseFolder: recordingFolder,
                 includeOpeningAudio: { [weak self] in
                     guard let self else { return false }
                     return self.teamsPreRollEnabled && self.teamsAutoMeetingState == .starting
                         && self.acceptedRecordingAttempt(matching: attempt)?.ownership == .teamsAutomatic
                 },
-                onAdmission: captureAdmission(id: publicationID, destination: destinationIdentity, fence: fence,
-                                              source: attempt.ownership == .teamsAutomatic ? .teamsAutomatic : .manual)
+                onAdmission: { [self] session in
+                    if browser != nil && !acceptsRecordingAttempt(attempt) { throw CancellationError() }
+                    if !webinarPreview { try admit(session) }
+                }
             )
             guard acceptsRecordingAttempt(attempt) else {
                 await finalizeLateRecordingStart(attempt)
@@ -2174,7 +2253,7 @@ final class AppModel: ObservableObject {
             }
             invalidateTeamsScreenCaptureIntent()
             isTeamsScreenCaptureRequested = false
-            await refreshTeamsScreenCaptureNow()
+            if browser == nil { await refreshTeamsScreenCaptureNow() }
             guard acceptsRecordingAttempt(attempt), recorder.isRecording else {
                 await finalizeLateRecordingStart(attempt)
                 return
@@ -2199,6 +2278,17 @@ final class AppModel: ObservableObject {
             lastHealthReport = nil
             startStorageMonitoring(folder: recordingFolder)
             startRecordingHealthMonitoring()
+            if browser != nil { statusMessage = "Webinar recording" }
+            if webinarPreview {
+                statusMessage = "Webinar test · 20 seconds"
+                let epoch = recorder.currentRecordingEpoch
+                testRecordingStopTask = Task { @MainActor [weak self] in
+                    do { try await Task.sleep(for: .seconds(20)) } catch { return }
+                    guard let self, self.webinarPreview, self.recorder.isRecording,
+                          self.recorder.currentRecordingEpoch == epoch else { return }
+                    self.stopCaptureLifecycle(playAfterStop: false)
+                }
+            }
             if currentAttempt.ownership == .teamsAutomatic {
                 teamsAutoMeetingCoordinator.automaticStartSucceeded()
             }
@@ -2258,9 +2348,7 @@ final class AppModel: ObservableObject {
             await finishRecording(
                 playAfterStop: false,
                 automaticStopToken: nil,
-                recordingSource: attempt.ownership == .teamsAutomatic
-                    ? .teamsAutomatic
-                    : .manual
+                recordingSource: attempt.ownership.source
             )
         } else {
             clearActiveRecordingPublicationContextIfNotRecording()
@@ -2277,6 +2365,9 @@ final class AppModel: ObservableObject {
     private func completeRecordingStartAttempt(
         _ attempt: RecordingStartAttempt
     ) async {
+        if attempt.ownership == .webinar, !recorder.isRecording, pendingRecordingAttempt?.id == attempt.id {
+            finishWebinar(issue: statusMessage)
+        }
         independentlyFinalizedRecordingAttempts.remove(attempt.id)
         if pendingRecordingAttempt?.id == attempt.id {
             pendingRecordingAttempt = nil
@@ -2284,6 +2375,10 @@ final class AppModel: ObservableObject {
         if let stopToken = cancelledRecordingAttemptStops.removeValue(
             forKey: attempt.id
         ) {
+            if attempt.ownership == .webinar {
+                finishWebinar(issue: nil)
+                statusMessage = "Webinar cancelled"
+            }
             finishCaptureLifecycle(stopToken)
         } else {
             finishCaptureLifecycle(attempt.lifecycleToken)
@@ -2586,6 +2681,18 @@ final class AppModel: ObservableObject {
             statusMessage = "The recording is no longer available."
             return
         }
+        // Use a verified private snapshot for an eligible manual Teams run,
+        // just as for automatic transcription. Preserve the chosen language.
+        if options.engine == .codex, let since = autoDotSince, let codex = codexPostCallSince,
+           let job = postMeetingJobs.first(where: { $0.folderURL.path == session.folderURL.path }),
+           let digest = job.manualAstraDigest(folder: session.folderURL, recording: session.recordingURL,
+                                              since: since, codex: codex) {
+            transcriptionFeature.startPostMeeting(session: session, job: job, workspace: outputFolder,
+                                                   manualOptions: options) { [weak self] revision in
+                self?.manualAstraCommitted(session: session, revision: revision, mediaSHA: digest)
+            }
+            return
+        }
         transcriptionFeature.start(
             session: session,
             providerIsConfigured: aiProviderSettingsModel.hasSavedProfile,
@@ -2629,7 +2736,8 @@ final class AppModel: ObservableObject {
         }
         transcriptionRequestDraft = .init(
             sessionID: session.id,
-            sessionName: session.displayName
+            sessionName: session.displayName,
+            engine: codexPostCallEnabled || !aiProviderSettingsModel.hasSavedProfile ? .codex : .provider
         )
     }
 
@@ -2970,6 +3078,20 @@ final class AppModel: ObservableObject {
             lastHealthReport = result.health
             lastRecordingSavedAsAudioFallback =
                 ["recording.m4a", "recording.caf"].contains(result.recordingURL.lastPathComponent)
+            if recordingSource == .webinar {
+                if result.mediaKind != .video || result.screenIntervals.isEmpty {
+                    webinarIssue = "Webinar saved without video. Check the browser window and recording access."
+                } else if !result.health.systemSignalSeen {
+                    webinarIssue = "Webinar saved without audible sound. Check browser playback."
+                }
+            }
+            if webinarPreview, recordingSource == .webinar, publicationContext == nil {
+                statusMessage = result.health.systemSignalSeen
+                    ? "Local webinar test saved. Audio detected."
+                    : "Local webinar test saved. No browser audio detected."
+                lastWebinarPreview = result.recordingURL
+                return
+            }
             guard let publicationContext,
                   validatesRetainedPendingSession(publicationContext, result: result) else {
                 statusMessage = "Recording saved locally, but publication needs attention"
@@ -3087,24 +3209,30 @@ final class AppModel: ObservableObject {
     ) throws {
         // The publisher validated this destination before calling us. Keep the durable
         // handoff there even if the user switched workspaces during a publication retry.
-        if teamsPostMeetingEnabled, completion.source == .teamsAutomatic,
+        if teamsPostMeetingEnabled, completion.source.isPostMeetingSource,
            let enabledSince = defaults.object(forKey: "teamsPostMeetingEnabledSince") as? Date {
             do {
                 _ = try postMeetingQueue.enqueue(completion: completion,
                     workspace: completion.folderURL.deletingLastPathComponent(), enabled: true,
-                    language: captions.selectedLanguage, enabledSince: enabledSince)
+                    language: captions.selectedLanguage, enabledSince: enabledSince,
+                    codexSince: codexPostCallSince)
             } catch {
                 statusMessage = error.localizedDescription
+                reportProcessingFailure(completion.itemID)
                 throw error
             }
         }
         let autoplayIntent = testRecordingAutoplayIntents.removeValue(forKey: completion.itemID)
-        guard completion.destinationIdentity == recordingDestinationIdentity,
-              completion.workspaceFence == workspacePublicationFence else { return }
-        if teamsPostMeetingEnabled, completion.source == .teamsAutomatic {
+        guard completion.destinationIdentity == recordingDestinationIdentity else { return }
+        // A recovered job can have an older UI fence. Process only the current
+        // workspace's validated queue, still fencing the UI and autoplay below.
+        if teamsPostMeetingEnabled, completion.source.isPostMeetingSource,
+           completion.folderURL.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL.path ==
+               outputFolder.resolvingSymlinksInPath().standardizedFileURL.path {
             refreshPostMeetingJobs()
             schedulePostMeetingWork()
         }
+        guard completion.workspaceFence == workspacePublicationFence else { return }
         prbFeatureBridge?.recordingDidFinalize(.init(
             finalizationID: completion.itemID,
             folder: RecordingLibraryURLIdentity.normalized(completion.folderURL),
@@ -3259,6 +3387,14 @@ final class AppModel: ObservableObject {
         reason: RecordingStopReason = .requested
     ) {
         invalidateRecordingPreflight()
+        if let pendingAttempt = pendingRecordingAttempt, pendingAttempt.ownership == .webinar, !recorder.isRecording {
+            // Keep the stop token and preview isolation until the in-flight capture
+            // has either rejected admission or finished draining its late start.
+            guard let token = recordingSessionCoordinator.cancelAndBeginStop() else { return }
+            cancelledRecordingAttemptStops[pendingAttempt.id] = token
+            pendingRecordingAttempt = nil
+            return
+        }
         if let pendingAttempt = pendingRecordingAttempt,
            pendingAttempt.ownership == .teamsAutomatic,
            !recorder.isRecording {
@@ -3307,10 +3443,11 @@ final class AppModel: ObservableObject {
             await self.finishRecording(
                 playAfterStop: playAfterStop,
                 automaticStopToken: automaticStopToken,
-                recordingSource: endingOwnership == .teamsAutomatic
-                    ? .teamsAutomatic
-                    : .manual
+                recordingSource: endingOwnership?.source ?? .manual
             )
+            if endingOwnership == .webinar {
+                self.finishWebinar(issue: reason == .captureEnded ? "Webinar capture ended unexpectedly. Check the saved recording." : nil)
+            }
             self.finishCaptureLifecycle(token)
         }
         captureLifecycleTask = task
@@ -3373,6 +3510,10 @@ final class AppModel: ObservableObject {
             .sink { [weak self] isRecording in
                 guard let self else { return }
                 if isRecording {
+                    if self.pendingRecordingAttempt?.ownership == .webinar {
+                        self.captions.beginWebinar(on: self.recorder)
+                        return
+                    }
                     self.captions.beginIfRequested(on: self.recorder, automaticTeamsCaptions:
                         self.teamsAutoLiveTranscriptEnabled && self.pendingRecordingAttempt?.ownership == .teamsAutomatic)
                     return
@@ -3455,6 +3596,11 @@ final class AppModel: ObservableObject {
             isScreenCaptureAllowedByStorage = false
             screenCaptureStorageRestrictionReason = reason
             storageWarningMessage = reason
+            if webinarWindow != nil {
+                statusMessage = "Low storage. Saving webinar now."
+                stopCaptureLifecycle(playAfterStop: false, reason: .captureEnded)
+                return
+            }
             invalidateTeamsScreenCaptureIntent()
             isTeamsScreenCaptureRequested = false
             await recorder.setScreenCaptureRequested(false)
@@ -3503,12 +3649,44 @@ private enum StorageCapacityCheck: Sendable {
 }
 
 extension AppModel {
+    func setAutoDotEnabled(_ enabled: Bool) {
+        guard enabled != (autoDotSince != nil) else { return }
+        if enabled {
+            guard codexPostCallEnabled, teamsPostMeetingEnabled, !privacyModeEnabled else { return }
+            let since = Date().timeIntervalSince1970
+            defaults.set(since, forKey: "teamsAstraDotSince")
+            autoDotSince = since
+        } else {
+            defaults.removeObject(forKey: "teamsAstraDotSince")
+            autoDotSince = nil
+        }
+    }
+
+    func setCodexPostCallEnabled(_ enabled: Bool) {
+        guard enabled != codexPostCallEnabled else { return }
+        if enabled {
+            guard teamsPostMeetingEnabled, !privacyModeEnabled else { return }
+            let since = Date().timeIntervalSince1970
+            defaults.set(since, forKey: "teamsCodexPostCallSince")
+            codexPostCallSince = since
+        } else {
+            setAutoDotEnabled(false)
+            if postMeetingRunning?.codexAuthorization != nil { pauseRunningPostMeeting() }
+            // A delayed publication from the previous mode cannot switch destinations.
+            defaults.set(Date(), forKey: "teamsPostMeetingEnabledSince")
+            defaults.removeObject(forKey: "teamsCodexPostCallSince")
+            codexPostCallSince = nil
+        }
+        schedulePostMeetingWork()
+    }
+
     func setTeamsPostMeetingEnabled(_ enabled: Bool) {
         guard enabled != teamsPostMeetingEnabled else { return }
         if enabled {
             defaults.set(Date(), forKey: "teamsPostMeetingEnabledSince")
         } else {
             pauseRunningPostMeeting()
+            setCodexPostCallEnabled(false)
             setAutoTeamsNotesEnabled(false)
             if let id = notesRunningID { cancelTeamsNotes(id) }
         }
@@ -3527,8 +3705,12 @@ extension AppModel {
 
     private func changePostMeetingStage(_ stage: TeamsPostMeetingStage, _ job: TeamsPostMeetingJob,
                                         message: String? = nil, committed: TranscriptDocumentRevision? = nil) throws {
+        let autoDot = stage == .ready && job.codexAuthorization != nil &&
+            autoDotSince.map { job.meetingStart.timeIntervalSince1970 >= $0 } == true
         try postMeetingQueue.setStage(stage, for: job.id, in: outputFolder, errorMessage: message,
-                                      queuedNotes: stage == .ready ? queuedNotes(for: job, committed: committed) : nil)
+                                      queuedNotes: stage == .ready ? queuedNotes(for: job, committed: committed) : nil,
+                                      pendingDotSHA: autoDot ? committed?.sha256 : nil)
+        if stage == .needsAttention { reportProcessingFailure(job.id) }
         refreshPostMeetingJobs()
     }
 
@@ -3540,6 +3722,47 @@ extension AppModel {
         catch { statusMessage = error.localizedDescription }
     }
 
+    private func monitorDotFailures() {
+        guard dotSharingFeature.pluginHandoffAvailable else { return }
+        receiptMonitor = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                guard self != nil else { return }
+                await self?.checkDotFailures()
+                do { try await Task.sleep(for: .seconds(60)) } catch { return }
+            }
+        }
+    }
+
+    private func checkDotFailures() async {
+        guard defaults.bool(forKey: RecordingAlerts.key), !privacyModeEnabled else { return }
+        let ids = postMeetingJobs.compactMap { $0.dotRequestID }
+        guard !ids.isEmpty else { return }
+        let store = dotSharingFeature.store
+        let failed = await Task.detached(priority: .utility) { try? store.failedRequests(ids: ids) }.value
+        guard !isShutDown, !privacyModeEnabled, let failed, !failed.isEmpty else { return }
+        for job in postMeetingJobs {
+            if let id = job.dotRequestID, failed.contains(id) { reportProcessingFailure(job.id) }
+        }
+    }
+
+    private func reportProcessingFailure(_ id: UUID) {
+        guard reportedProcessingFailures.insert(id).inserted else { return }
+        RecordingAlerts.notifyPostMeetingFailure(id: id, defaults: defaults)
+    }
+
+    func manualAstraCommitted(session: RecordingSession, revision: TranscriptDocumentRevision, mediaSHA: String? = nil) {
+        guard !isShutDown, teamsPostMeetingEnabled, let since = autoDotSince, let codex = codexPostCallSince,
+              privacyModePolicy.admitThirdPartyProcessing() == .allowed else { return }
+        do {
+            try postMeetingQueue.rememberManualAstra(session: session, revision: revision,
+                dotSince: since, codexSince: codex, mediaSHA: mediaSHA)
+            schedulePostMeetingWork()
+        } catch {
+            statusMessage = "Could not save the Astra handoff. Check the Dot queue."
+            reportProcessingFailure(UUID())
+        }
+    }
+
     private func schedulePostMeetingWork() {
         guard !isShutDown, postMeetingTask == nil,
               postMeetingRunning != nil || (teamsPostMeetingEnabled && !postMeetingJobs.isEmpty) else { return }
@@ -3547,7 +3770,10 @@ extension AppModel {
             guard let self, !Task.isCancelled else { return }
             self.postMeetingTask = nil
             do { try self.advancePostMeetingWork() }
-            catch { self.statusMessage = error.localizedDescription }
+            catch {
+                self.statusMessage = error.localizedDescription
+                if let id = self.postMeetingJobs.first?.id { self.reportProcessingFailure(id) }
+            }
         }
     }
 
@@ -3558,7 +3784,8 @@ extension AppModel {
             guard transcribingSessionID != running.folderURL else { return }
             postMeetingRunning = nil
             if postMeetingQueue.jobIsCurrent(running, in: outputFolder),
-               TeamsPostMeetingTranscriptSource.resolve(in: running.folderURL) != .missing {
+               TeamsPostMeetingTranscriptSource.resolve(in: running.folderURL) == .canonical,
+               running.codexAuthorization == nil || postMeetingCommittedRevision != nil {
                 try changePostMeetingStage(.ready, running, committed: postMeetingCommittedRevision)
             } else if privacyModePolicy.isEnabled {
                 try changePostMeetingStage(.pending, running)
@@ -3566,13 +3793,56 @@ extension AppModel {
                 try changePostMeetingStage(.needsAttention, running, message: lastTranscriptionStatus)
             }
         }
+        if let since = autoDotSince, let codex = codexPostCallSince,
+           privacyModePolicy.admitThirdPartyProcessing() == .allowed {
+            do {
+                if try postMeetingQueue.reconcileAstra(in: outputFolder, dotSince: since,
+                        codexSince: codex, store: dotSharingFeature.store) {
+                    let previous = Set(postMeetingJobs.filter { $0.stage == .needsAttention }.map(\.id))
+                    refreshPostMeetingJobs()
+                    for job in postMeetingJobs where job.stage == .needsAttention && !previous.contains(job.id) {
+                        reportProcessingFailure(job.id)
+                    }
+                }
+            } catch {
+                statusMessage = "Could not verify the Astra handoff. Check the Dot queue."
+                if let id = postMeetingJobs.first?.id { reportProcessingFailure(id) }
+            }
+            for job in postMeetingJobs where job.stage == .ready && job.pendingDotSHA != nil {
+                do {
+                    guard let digest = job.pendingDotSHA, let id = try postMeetingQueue.enqueueAstraForDot(
+                        job, workspace: outputFolder, committedSHA: digest, dotSince: autoDotSince,
+                        codexSince: codexPostCallSince, instructions: housekeepingInstructions, store: dotSharingFeature.store)
+                    else {
+                        if job.codexAuthorization == codex && job.meetingStart.timeIntervalSince1970 >= since {
+                            reportProcessingFailure(job.id)
+                        }
+                        continue
+                    }
+                    try postMeetingQueue.recordDotRequest(id, for: job, in: outputFolder)
+                    refreshPostMeetingJobs()
+                    statusMessage = "Astra transcript queued for Your dot."
+                } catch {
+                    refreshPostMeetingJobs()
+                    reportProcessingFailure(job.id)
+                    statusMessage = "Could not verify Your dot queue status. Check the outbox before resending."
+                }
+            }
+        }
         for job in postMeetingJobs where job.stage == .pending {
             guard postMeetingQueue.jobIsCurrent(job, in: outputFolder) else {
                 try changePostMeetingStage(.needsAttention, job, message: "The original recording is no longer available.")
                 continue
             }
-            if TeamsPostMeetingTranscriptSource.resolve(in: job.folderURL) != .missing {
+            let source = TeamsPostMeetingTranscriptSource.resolve(in: job.folderURL)
+            if !job.isWebinar && (source == .canonical || (job.codexAuthorization == nil && source == .completedLive)) {
                 try changePostMeetingStage(.ready, job)
+                continue
+            }
+            if let authorization = job.codexAuthorization,
+               authorization != codexPostCallSince || job.meetingStart.timeIntervalSince1970 < authorization ||
+               job.createdAt.timeIntervalSince1970 < authorization {
+                try changePostMeetingStage(.needsAttention, job, message: "Codex permission changed. Use Transcribe in Recordings for this meeting.")
                 continue
             }
             guard !privacyModePolicy.isEnabled, transcribingSessionID == nil,
@@ -3607,9 +3877,8 @@ extension AppModel {
     func postMeetingTranscript(_ id: UUID) throws -> String {
         guard let job = postMeetingJobs.first(where: { $0.id == id && $0.stage == .ready }),
               postMeetingQueue.jobIsCurrent(job, in: outputFolder) else { throw DotSharingError.unavailable }
-        let snapshot = try SecureTranscriptDocumentReader().readCanonical(in: job.folderURL, allowLegacy: false)
-        guard postMeetingQueue.jobIsCurrent(job, in: outputFolder),
-              let text = String(data: snapshot.data, encoding: .utf8) else { throw DotSharingError.unavailable }
+        let text = try job.reviewTranscript()
+        guard postMeetingQueue.jobIsCurrent(job, in: outputFolder) else { throw DotSharingError.unavailable }
         return text
     }
 
@@ -3630,7 +3899,7 @@ extension AppModel {
     }
 
     private func allowsAutoNotes(_ job: TeamsPostMeetingJob) -> Bool {
-        guard teamsPostMeetingEnabled, autoTeamsNotesEnabled,
+        guard !job.isWebinar, teamsPostMeetingEnabled, autoTeamsNotesEnabled,
               let since = defaults.object(forKey: "teamsAutoNotesSince") as? Date else { return false }
         return job.meetingStart >= since && job.createdAt >= since
     }
@@ -3639,7 +3908,7 @@ extension AppModel {
     // only the current ASR attempt or matching live marker can authorize automation.
     private func queuedNotes(for job: TeamsPostMeetingJob, committed: TranscriptDocumentRevision?) -> TeamsNotesState? {
         guard allowsAutoNotes(job), postMeetingQueue.jobIsCurrent(job, in: outputFolder),
-              let snapshot = try? SecureTranscriptDocumentReader().readCanonical(in: job.folderURL, allowLegacy: false),
+              let snapshot = try? TeamsPostMeetingTranscriptSource.reviewDocument(in: job.folderURL),
               snapshot.revision == committed ||
                 TeamsPostMeetingTranscriptSource.matchesCompletedLive(snapshot.revision, in: job.folderURL),
               postMeetingQueue.jobIsCurrent(job, in: outputFolder) else { return nil }
@@ -3742,6 +4011,7 @@ extension AppModel {
             return false
         }
         guard let job = postMeetingJobs.first(where: { $0.id == id && $0.stage == .ready }),
+              !usingNotes || !job.isWebinar,
               confirmingPostMeeting.insert(id).inserted else { return false }
         defer { confirmingPostMeeting.remove(id); schedulePostMeetingWork() }
         let workspace = outputFolder
@@ -3755,7 +4025,8 @@ extension AppModel {
             let request = try DotShareRequest.make(title: session.displayName, meetingStart: job.meetingStart,
                 timeZoneID: job.timezoneID, instructions: housekeepingInstructions, transcript: text)
             if notesRunningID == id { cancelTeamsNotes(id) }
-            let result = await dotSharingFeature.handoffConfirmed(request)
+            let result = await dotSharingFeature.handoffConfirmed(request, sourceFolder: usingNotes ? nil : job.folderURL,
+                                                                  webinar: job.isWebinar)
             statusMessage = result.message
             guard result.accepted else { return false }
             try postMeetingQueue.setStage(.completed, for: id, in: workspace)
@@ -3765,5 +4036,81 @@ extension AppModel {
             statusMessage = error.localizedDescription
             return false
         }
+    }
+}
+
+extension AppModel {
+    var webinarRoute: WebinarRoute {
+        WebinarRoute(codex: teamsPostMeetingEnabled && codexPostCallEnabled,
+                     dot: autoDotSince != nil, privacy: privacyModeEnabled)
+    }
+
+    @discardableResult
+    func scheduleWebinar(_ window: WebinarWindow, start: Date? = nil, preview: Bool = false) -> Bool {
+        guard !isShutDown, webinarSchedule == nil, webinarWindow == nil,
+              !recorder.isRecording, !isCaptureLifecycleWorking,
+              WebinarWindow.supports(window.bundleIdentifier) else { return false }
+        let now = Date()
+        if let start, start <= now || preview { return false }
+        let plan = WebinarSchedule(window: window, deadline: .init(start: start ?? now))
+        webinarIssue = nil
+        webinarActivity = WebinarActivity()
+        webinarSchedule = plan
+        if start == nil {
+            runWebinar(plan, preview: preview)
+        } else {
+            webinarTimer = Task { @MainActor [weak self] in
+                while !Task.isCancelled, self?.webinarSchedule?.id == plan.id {
+                    let remaining = plan.deadline.start.timeIntervalSinceNow
+                    if remaining <= 0 {
+                        self?.runWebinar(plan, preview: false)
+                        return
+                    }
+                    do { try await Task.sleep(for: .seconds(min(remaining, 5))) }
+                    catch { return }
+                }
+            }
+        }
+        return true
+    }
+
+    func cancelWebinarSchedule() {
+        webinarTimer?.cancel()
+        webinarTimer = nil
+        webinarSchedule = nil
+        if webinarWindow == nil { webinarActivity = nil }
+        webinarIssue = nil
+    }
+
+    private func runWebinar(_ plan: WebinarSchedule, preview: Bool) {
+        guard !isShutDown, webinarSchedule?.id == plan.id else { return }
+        let decision = plan.deadline.evaluate(at: Date(), busy: recorder.isRecording || isCaptureLifecycleWorking)
+        webinarSchedule = nil
+        webinarTimer = nil
+        guard decision == .start else {
+            webinarActivity = nil
+            webinarIssue = decision == .busy ? "Webinar did not start. Another recording or operation is active."
+                : "Webinar start time was missed. Choose the window again."
+            RecordingAlerts.notify()
+            return
+        }
+        invalidateRecordingPreflight()
+        activeRecordingReadinessWarnings = []
+        teamsAutoMeetingCoordinator.manualRecordingStarted()
+        clearTeamsOpeningAudio()
+        invalidateTeamsScreenRefresh()
+        webinarWindow = plan.window
+        webinarPreview = preview
+        beginRecording(ownership: .webinar, requestPermissions: false)
+    }
+
+    private func finishWebinar(issue: String?) {
+        webinarWindow = nil
+        webinarActivity = nil
+        webinarPreview = false
+        webinarIssue = webinarIssue ?? issue
+        if webinarIssue != nil { RecordingAlerts.notify(stopped: true) }
+        guard !isShutDown else { return }
+        restartTeamsScreenRefreshIfNeeded()
     }
 }

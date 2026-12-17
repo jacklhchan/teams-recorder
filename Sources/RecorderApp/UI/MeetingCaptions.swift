@@ -1189,26 +1189,28 @@ struct CaptionTransportControls: View {
                 .help("標記目前錄音位置")
                 .captionActionIdentifier("caption.bookmark")
             }
+            // Debug window tests invoke the same button action without synthesizing
+            // a mouse click while SwiftUI may still be transitioning between cards.
             switch state {
             case .running:
                 Button("暫停字幕", systemImage: "pause.fill", action: pause)
-                    .captionActionIdentifier("caption.pause")
+                    .captionActionIdentifier("caption.pause", onPress: pause)
                 Button("重新啟動", systemImage: "arrow.clockwise", action: restart)
                     .help("字幕卡住時重新啟動辨識，保留已有文字")
-                    .captionActionIdentifier("caption.restart")
+                    .captionActionIdentifier("caption.restart", onPress: restart)
             case .paused, .stopped:
                 Button(state == .paused ? "繼續字幕" : "開啟字幕", systemImage: "play.fill", action: resume)
-                    .captionActionIdentifier("caption.resume")
+                    .captionActionIdentifier("caption.resume", onPress: resume)
             case .failed, .recovering:
                 Button("重試", systemImage: "arrow.clockwise", action: retry)
-                    .captionActionIdentifier("caption.retry")
+                    .captionActionIdentifier("caption.retry", onPress: retry)
             case .inactive:
                 EmptyView()
             }
             if state != .stopped && state != .inactive {
                 Button("停止字幕", systemImage: "stop.fill", action: stop)
                     .help("保留逐字稿並繼續錄音")
-                    .captionActionIdentifier("caption.stop")
+                    .captionActionIdentifier("caption.stop", onPress: stop)
             }
         }
         .buttonStyle(.borderless)

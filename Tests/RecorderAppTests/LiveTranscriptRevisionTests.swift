@@ -48,13 +48,22 @@ final class LiveTranscriptRevisionTests: XCTestCase {
         XCTAssertTrue(sut.reviewedText.isEmpty)
     }
 
-    func testRejectsReorderedResultsAndKeepsPreviouslyAcceptedRows() async {
+    func testRejectsReorderedResultsAndKeepsPreviouslyAcceptedRows() async throws {
         let sut = LiveTranscriptRevision(interval: .milliseconds(15)) { batch in
             batch.targets.reversed().map { .init(id: $0.id, text: $0.text + "。") }
         }
         sut.begin(enabled: true)
         sut.offer("我：之前")
-        try? await Task.sleep(for: .milliseconds(80))
+        // Let the first edit publish before adding the rows that the stub will reorder.
+        let deadline = ContinuousClock.now + .seconds(10)
+        while sut.reviewedText != "我：之前。", ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        guard sut.reviewedText == "我：之前。" else {
+            XCTFail("First review was not published: \(sut.status)")
+            sut.cancel()
+            return
+        }
         await sut.finish("我：之前\n對方：一\n我：二")
         XCTAssertEqual(sut.reviewedText, "我：之前。\n對方：一\n我：二")
         XCTAssertTrue(sut.status.contains("原稿"))

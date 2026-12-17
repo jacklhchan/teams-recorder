@@ -276,7 +276,7 @@ final class RecordingEngineStateTests: XCTestCase {
     #if DEBUG
     func testCaptionControlsKeepRecordingAndDraftAcrossInterruptions() async throws {
         let root = temporaryFolder()
-        defer { try? FileManager.default.removeItem(at: root) }
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
         let runtime = try createCaptionRuntime(in: root)
         let worker = runtime.appendingPathComponent("python/bin/python3.12")
         try """
@@ -293,9 +293,12 @@ final class RecordingEngineStateTests: XCTestCase {
         let captions = MeetingCaptions(runtimeRoot: runtime, helperScript: worker,
                                        preferences: UserDefaults(suiteName: UUID().uuidString)!,
                                        revision: LiveTranscriptRevision { _ in [] })
-        defer { captions.shutdown() }
+        addTeardownBlock { @MainActor in captions.shutdown() }
         let (engine, media, source) = coordinatorEngine()
         let folder = try await engine.start(selection: .allSystemAudio, microphoneUID: "A", baseFolder: root)
+        addTeardownBlock { @MainActor in
+            if engine.isRecording { _ = await engine.stop() }
+        }
         let epoch = engine.currentRecordingEpoch
         captions.setPrivacyMode(false)
         captions.requested = true
@@ -303,20 +306,22 @@ final class RecordingEngineStateTests: XCTestCase {
         captions.beginIfRequested(on: engine)
         XCTAssertTrue(captions.reviewSessionEnabled)
         func expect(_ predicate: () -> Bool, line: UInt = #line) async throws {
-            let deadline = ContinuousClock.now + .seconds(5)
+            let deadline = ContinuousClock.now + .seconds(10)
             while !predicate() && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
-            XCTAssertTrue(predicate(), captions.status, line: line)
+            _ = try XCTUnwrap(predicate() ? true : nil, captions.status, line: line)
         }
         try await expect { captions.canRetry && captions.text.hasSuffix("part2") }
         try await pressCaptionButton("caption.retry")
         try await expect { captions.text.hasSuffix("part3") }
         try await pressCaptionButton("caption.pause")
         XCTAssertNil(engine.subtitleAudio)
+        XCTAssertEqual(captions.transport, .paused)
         captions.changeLanguage(.english)
         XCTAssertEqual(captions.transport, .paused)
         captions.setWindowExpanded(true, animated: false)
+        XCTAssertTrue(captions.windowExpanded)
         try await pressCaptionButton("caption.resume")
-        try await expect { captions.text.hasSuffix("part4") }
+        try await expect { captions.transport == .running && captions.text.hasSuffix("part4") }
         try await pressCaptionButton("caption.restart")
         try await expect { captions.text.hasSuffix("part5") }
         try await pressCaptionButton("caption.stop")

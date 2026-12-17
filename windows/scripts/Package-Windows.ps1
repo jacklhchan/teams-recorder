@@ -70,6 +70,7 @@ $signingMode = "unsigned developer-only"
 $pfxPasswordPlain = $null
 $previousPfxPasswordEnvironmentValue = $null
 $hadPfxPasswordEnvironmentValue = $false
+$enteredWindowsRoot = $false
 try {
     if ($CertificateThumbprint) {
         $normalizedThumbprint = ($CertificateThumbprint -replace "[[:space:]]", "").ToUpperInvariant()
@@ -96,6 +97,13 @@ try {
         $signingArguments = @("--property:AppxPackageSigningEnabled=true", "--property:PackageCertificateKeyFile=$resolvedPfxPath")
         $signingMode = "signed with supplied PFX"
     }
+
+    # Resolve relative certificate paths first, then use windows/global.json
+    # for both the MSIX restore and build, just like Verify-Windows.ps1.
+    Push-Location -LiteralPath $windowsRoot -ErrorAction Stop
+    $enteredWindowsRoot = $true
+    & $dotnet restore $project --property:Configuration=Release --property:Platform=x64 --property:RuntimeIdentifier=win-x64 --property:WindowsPackageType=MSIX --tl:off
+    if ($LASTEXITCODE -ne 0) { throw "MSIX restore failed with exit code $LASTEXITCODE." }
 
     if ($null -ne $pfxPasswordPlain) {
         $previousPfxPasswordEnvironmentValue = [Environment]::GetEnvironmentVariable("PackageCertificatePassword", "Process")
@@ -142,4 +150,5 @@ try {
 }
 finally {
     $pfxPasswordPlain = $null
+    if ($enteredWindowsRoot) { Pop-Location }
 }

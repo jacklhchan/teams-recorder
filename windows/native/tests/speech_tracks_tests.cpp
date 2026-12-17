@@ -3,6 +3,7 @@
 #include <fstream>
 #include <limits>
 #include <memory>
+#include <string>
 
 int main() {
     const auto path = std::filesystem::temp_directory_path() /

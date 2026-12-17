@@ -4,7 +4,9 @@ import XCTest
 
 final class CodexAudioSessionTests: XCTestCase {
     // The test double speaks only the four JSON-RPC requests we need. No account or provider is used.
-    private func client(_ mode: String = "success", timeout: Duration = .seconds(5)) throws -> CodexAudioSession {
+    // CI can take longer to start the subprocess or drain the 20 MB flood fixture.
+    // Protocol tests must exercise rejection, not accidentally race a short timeout.
+    private func client(_ mode: String = "success", timeout: Duration = .seconds(30)) throws -> CodexAudioSession {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
         addTeardownBlock { try? FileManager.default.removeItem(at: root) }
@@ -69,13 +71,14 @@ final class CodexAudioSessionTests: XCTestCase {
     }
 
     func testInvalidOrUncommittedRepliesCannotPublish() async throws {
-        for mode in ["broken", "failed", "stale","flood"] {
+        let cases: [(String, CodexAudioSession.Failure)] = [
+            ("broken", .invalidResponse), ("failed", .unavailable),
+            ("stale", .invalidResponse), ("flood", .invalidResponse),
+        ]
+        for (mode, expected) in cases {
             let session = try client(mode)
             do { _ = try await session.transcribe(wav: wav, guidance: "synthetic"); XCTFail(mode) }
-            catch {
-                XCTAssertTrue(error is CodexAudioSession.Failure)
-                XCTAssertNotEqual(error as? CodexAudioSession.Failure, .timedOut)
-            }
+            catch { XCTAssertEqual(error as? CodexAudioSession.Failure, expected, mode) }
         }
     }
 
@@ -85,7 +88,7 @@ final class CodexAudioSessionTests: XCTestCase {
         let start = ContinuousClock.now
         do { _ = try await session.transcribe(wav: data, guidance: "synthetic"); XCTFail() }
         catch { XCTAssertEqual(error as? CodexAudioSession.Failure, .timedOut) }
-        let blocked = try client("blocked")
+        let blocked = try client("blocked", timeout: .seconds(5))
         let task = Task { try await blocked.transcribe(wav: data, guidance: "synthetic") }
         try await Task.sleep(for: .milliseconds(400))
         task.cancel()

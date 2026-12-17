@@ -41,6 +41,22 @@
                         TextWrapping="Wrap" />
                 </StackPanel>
 
+                <Expander Header="錄音保護、畫質及 Windows" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
+                    <StackPanel Spacing="10" IsEnabled="{Binding IsDeviceSelectionEnabled}">
+                        <CheckBox x:Name="SplitTracks" Content="保留分軌（電腦聲音及麥克風，約 691 MB／小時）" />
+                        <StackPanel Orientation="Horizontal" Spacing="12">
+                            <ComboBox Header="錄影畫質" x:Name="VideoSize"><x:String>1080p</x:String><x:String>720p</x:String><x:String>視窗大小（最高 1080p）</x:String></ComboBox>
+                            <ComboBox Header="每秒畫格" x:Name="FrameRate"><x:String>30</x:String><x:String>15</x:String><x:String>5</x:String></ComboBox>
+                            <ComboBox Header="靜音提醒" x:Name="QuietTime"><x:String>關閉</x:String><x:String>5 分鐘</x:String><x:String>10 分鐘</x:String></ComboBox>
+                        </StackPanel>
+                        <ComboBox Header="外觀" x:Name="ThemeChoice"><x:String>跟隨系統</x:String><x:String>淺色</x:String><x:String>深色</x:String></ComboBox>
+                        <CheckBox x:Name="LaunchAtLogin" Content="登入 Windows 時啟動" />
+                        <CheckBox x:Name="UpdateCheck" Content="啟動時向 GitHub 查詢 Windows 發行版" />
+                        <HyperlinkButton NavigateUri="https://github.com/jacklhchan/teams-recorder/releases" Content="查看 GitHub 發行版" />
+                        <Button Content="儲存設定" Click="SaveDesktopOptions" />
+                        <TextBlock x:Name="ProfileStatus" TextWrapping="Wrap" />
+                    </StackPanel>
+                </Expander>
                 <Border Padding="20" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="12">
                     <StackPanel Spacing="14">
                         <StackPanel Spacing="2">

@@ -1,5 +1,7 @@
 # Teams Recorder for Windows
 
+[Windows 錄音更新、FFmpeg 設定及驗收步驟](docs/windows-recording-update.md)
+
 This directory contains the Windows-native re-platform of Local Meeting
 Recorder. The macOS application remains the behavioural baseline; Windows is
 being delivered in small, testable slices.

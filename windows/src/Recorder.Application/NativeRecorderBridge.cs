@@ -261,6 +261,25 @@ public sealed partial class NativeRecorderBridge : INativeRecorderBridge, INativ
         }
     }
 
+    public NativeOperationResult SetSplitTracks(bool enabled) =>
+        SetCaptureOption(NativeMethods.SetSplitTracks, enabled);
+
+    public NativeOperationResult SetRecordingPaused(bool paused) =>
+        SetCaptureOption(NativeMethods.SetRecordingPaused, paused);
+
+    private NativeOperationResult SetCaptureOption(Func<NativeBridgeHandle, uint, NativeRecorderResult> set, bool enabled)
+    {
+        lock (gate)
+        {
+            ThrowIfDisposed();
+            try { return ToOperationResult(set(handle, enabled ? 1U : 0U)); }
+            catch (EntryPointNotFoundException)
+            {
+                return NativeOperationResult.Failure(NativeRecorderResult.CaptureError, "請更新錄音元件。");
+            }
+        }
+    }
+
     public NativeOperationResult SetMicrophoneMuted(bool muted)
     {
         lock (gate)
@@ -853,6 +872,14 @@ public sealed partial class NativeRecorderBridge : INativeRecorderBridge, INativ
         [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
         internal static partial NativeRecorderResult DisableVideoTarget(
             NativeBridgeHandle bridge);
+
+        [LibraryImport(LibraryName, EntryPoint = "recorder_native_set_split_tracks")]
+        [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+        internal static partial NativeRecorderResult SetSplitTracks(NativeBridgeHandle bridge, uint enabled);
+
+        [LibraryImport(LibraryName, EntryPoint = "recorder_native_set_recording_paused")]
+        [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+        internal static partial NativeRecorderResult SetRecordingPaused(NativeBridgeHandle bridge, uint paused);
 
         [LibraryImport(LibraryName, EntryPoint = "recorder_native_set_microphone_muted")]
         [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]

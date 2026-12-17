@@ -191,6 +191,12 @@ if(RECORDER_NATIVE_BUILD_TESTS)
     recorder_enable_strict_warnings(Recorder.Wav.Tests)
     add_test(NAME Recorder.Wav.Tests COMMAND Recorder.Wav.Tests)
 
+    add_executable(Recorder.SpeechTracks.Tests tests/speech_tracks_tests.cpp)
+    target_include_directories(Recorder.SpeechTracks.Tests PRIVATE src)
+    target_compile_features(Recorder.SpeechTracks.Tests PRIVATE cxx_std_17)
+    recorder_enable_strict_warnings(Recorder.SpeechTracks.Tests)
+    add_test(NAME Recorder.SpeechTracks.Tests COMMAND Recorder.SpeechTracks.Tests)
+
     # Keep the Media Foundation sink lifecycle independently exercised; the
     # ABI-only contract tests cannot cover repeated AAC sink finalization.
     add_executable(Recorder.M4aWriter.Tests

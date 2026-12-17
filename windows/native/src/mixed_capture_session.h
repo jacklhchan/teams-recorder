@@ -13,6 +13,7 @@ struct MixedCaptureSessionConfig {
     // recording.audio-safety.partial.mp4 work path. Legacy M4A callers leave
     // this false and retain the established sibling-partial + rename flow.
     bool audio_output_is_work_file = false;
+    bool split_tracks = false;
     std::wstring render_endpoint_id;
     std::wstring microphone_endpoint_id;
     std::uint32_t aac_bitrate_bps = 128000;
@@ -43,6 +44,7 @@ public:
     MixedCaptureSession& operator=(const MixedCaptureSession&) = delete;
     RecorderNativeResult Start(MixedCaptureSessionConfig config);
     RecorderNativeResult Stop();
+    RecorderNativeResult SetRecordingPaused(bool paused);
     RecorderNativeResult SetMicrophoneMuted(bool muted);
     RecorderNativeResult SetMicrophonePcmCallback(
         RecorderNativeMicrophonePcmCallback callback,

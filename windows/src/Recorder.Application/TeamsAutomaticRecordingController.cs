@@ -64,6 +64,8 @@ public sealed class TeamsAutomaticRecordingController : IAsyncDisposable
     /// Cancels only the pending automatic start for the current meeting. The opt-in setting
     /// remains enabled; automation becomes eligible again after Teams reports meeting end.
     /// </summary>
+    public Task KeepRecordingAsync() => DispatchAsync(new TeamsAutoMeetingEvent.KeepRecording(), CancellationToken.None);
+
     public Task CancelStartCountdownAsync(CancellationToken cancellationToken = default) =>
         DispatchAsync(new TeamsAutoMeetingEvent.StartCountdownCancelled(), cancellationToken);
 

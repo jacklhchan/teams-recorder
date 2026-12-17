@@ -12,6 +12,7 @@ namespace TeamsRecorder.Windows.Application;
 /// </summary>
 public sealed class RecordingLifecycleService : IDisposable, INativeTeamsRenderEndpointProbe
 {
+    public RecordingProfile Profile { get; set; } = new();
     private readonly INativeRecorderBridge nativeBridge;
     private readonly RecordingCoordinator coordinator;
     private readonly SemaphoreSlim operationGate = new(1, 1);
@@ -577,7 +578,7 @@ public sealed class RecordingLifecycleService : IDisposable, INativeTeamsRenderE
         RecordingStartRequest originalRequest) =>
         originalRequest.Kind == RecordingSessionKind.Test
             ? coordinator.StartSelectedWindowAvTestAsync(request, originalRequest.TestDuration!.Value)
-            : coordinator.StartSelectedWindowAvAsync(request);
+            : coordinator.StartSelectedWindowAvAsync(Profile.Apply(request));
 
     private void OnSnapshotChanged(object? sender, RecordingCoordinatorSnapshot snapshot)
     {

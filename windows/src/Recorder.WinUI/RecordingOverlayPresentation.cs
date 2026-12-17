@@ -184,9 +184,10 @@ public sealed class RecordingOverlayPresenter : IRecordingOverlayPresenter, IRec
     private readonly RecordingOverlayWindow window;
     private bool disposed;
 
-    public RecordingOverlayPresenter()
+    public RecordingOverlayPresenter(RecordingViewModel? owner = null)
     {
         window = new RecordingOverlayWindow();
+        if (owner != null) window.AttachControls(owner);
         window.CancelRequested += (_, _) => CancelRequested?.Invoke(this, EventArgs.Empty);
         window.StopRequested += (_, _) => StopRequested?.Invoke(this, EventArgs.Empty);
         window.TeamsWindowCaptureToggleRequested += (_, args) =>

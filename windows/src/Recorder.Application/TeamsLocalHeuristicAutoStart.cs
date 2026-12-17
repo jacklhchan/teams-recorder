@@ -37,7 +37,7 @@ public sealed record TeamsLocalMuteCapability(bool CanReadTeamsMute, bool CanWri
     public static TeamsLocalMuteCapability RecorderOnly { get; } = new(false, false, true);
 }
 
-public sealed record TeamsLocalHeuristicPolicy(bool EnableLocalHeuristicAutoStart = false)
+public sealed record TeamsLocalHeuristicPolicy(bool EnableLocalHeuristicAutoStart = false, bool FilterShortSounds = false)
 {
     public static TeamsLocalHeuristicPolicy Disabled { get; } = new();
 }
@@ -139,8 +139,9 @@ public sealed class TeamsLocalMeetingHeuristic
         if (!latched)
         {
             active = checked(active + 1);
-            if (active < RequiredActiveObservations)
-                return Snapshot(TeamsLocalMeetingHealth.Candidate, false, false, $"已連續觀察到 {active}/3 次 Teams 播放訊號；正在排除通知音效。");
+            var required = policy.FilterShortSounds && !meetingSurfaceObserved ? 6 : RequiredActiveObservations;
+            if (active < required)
+                return Snapshot(TeamsLocalMeetingHealth.Candidate, false, false, $"已連續觀察到 {active}/{required} 次 Teams 播放訊號；正在排除通知音效。");
             latched = true;
         }
 

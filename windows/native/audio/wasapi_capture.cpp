@@ -283,7 +283,7 @@ void WasapiCapture::Stop() {
     running_ = false;
 }
 
-bool WasapiCapture::is_running() const { std::lock_guard<std::mutex> lock(mutex_); return running_; }
+bool WasapiCapture::is_running() const { std::lock_guard<std::mutex> lock(mutex_); return running_ || reconnecting_; }
 CaptureError WasapiCapture::last_error() const { std::lock_guard<std::mutex> lock(mutex_); return last_error_; }
 
 void WasapiCapture::CaptureWithMediaFoundationFallback(
@@ -395,6 +395,7 @@ void WasapiCapture::CaptureWithMediaFoundationFallback(
     {
         std::lock_guard<std::mutex> lock(mutex_);
         running_ = true;
+        reconnecting_ = false;
     }
     SetEvent(started_event);
 
@@ -477,6 +478,34 @@ void WasapiCapture::CaptureWithMediaFoundationFallback(
 }
 
 void WasapiCapture::CaptureThread(CaptureRequest request, AudioBlockCallback callback, HANDLE started_event) {
+    CaptureAttempt(request, callback, started_event);
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!reconnecting_) return;
+        // Pin even a default-device request to the endpoint originally opened.
+        if (request.endpoint_id.empty()) request.endpoint_id = last_error_.endpoint_id;
+    }
+    // Never signal the caller's event again after Start has returned.
+    // Only retry a previously running, explicitly selected endpoint.
+    ScopedHandle retry(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    for (int attempt = 0; attempt < 10 && retry.Get(); ++attempt) {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (!reconnecting_) return;
+        }
+        if (WaitForSingleObject(stop_event_, 1000) != WAIT_TIMEOUT) break;
+        CaptureAttempt(request, [&callback, first = true](AudioBlock&& packet) mutable {
+            packet.reconnected = first;
+            packet.discontinuity = packet.discontinuity || first;
+            first = false;
+            callback(std::move(packet));
+        }, retry.Get());
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    reconnecting_ = false;
+}
+
+void WasapiCapture::CaptureAttempt(CaptureRequest request, AudioBlockCallback callback, HANDLE started_event) {
     ScopedCoInitialize com;
     ComPtr<IMMDeviceEnumerator> enumerator;
     ComPtr<IMMDevice> device;
@@ -850,7 +879,14 @@ void WasapiCapture::CaptureThread(CaptureRequest request, AudioBlockCallback cal
     if (FAILED(result)) { fail(result, L"Getting IAudioCaptureClient failed"); return; }
     result = client->Start();
     if (FAILED(result)) { fail(result, L"Starting WASAPI capture failed"); return; }
-    { std::lock_guard<std::mutex> lock(mutex_); running_ = true; }
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        running_ = true;
+        reconnecting_ = false;
+        last_error_.hresult = S_OK;
+        last_error_.device_invalidated = false;
+        last_error_.message.clear();
+    }
     SetStage(event_driven ? L"reading event-driven WASAPI packets"
                           : L"reading polling WASAPI packets");
     SetEvent(started_event);
@@ -899,6 +935,8 @@ void WasapiCapture::CaptureThread(CaptureRequest request, AudioBlockCallback cal
     }
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        reconnecting_ = !last_error_.endpoint_id.empty() && last_error_.device_invalidated &&
+            WaitForSingleObject(stop_event_, 0) == WAIT_TIMEOUT;
         running_ = false;
         if (last_error_.hresult == S_OK && WaitForSingleObject(stop_event_, 0) != WAIT_OBJECT_0) {
             last_error_.stage = L"WASAPI capture worker stopped without an HRESULT";

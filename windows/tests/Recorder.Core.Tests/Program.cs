@@ -1,8 +1,19 @@
 using Recorder.Core;
 using TeamsRecorder.Windows.Application;
 
+if (args is ["--check-exports", var ffmpeg, var source])
+{
+    var temp = Directory.CreateTempSubdirectory("recorder-export-");
+    try { RecordingProtectionTests.Exports(ffmpeg, source, temp.FullName).GetAwaiter().GetResult(); }
+    finally { temp.Delete(true); }
+    Console.WriteLine("PASS local export formats, trim, waveform and channel isolation");
+    return 0;
+}
+
 var tests = new (string Name, Action Run)[]
 {
+    ("recording profile and capacity", RecordingProtectionTests.Profile),
+    ("manual takeover and short sound filtering", RecordingProtectionTests.Meeting),
     ("storage policy uses exact thresholds", StoragePolicyUsesExactThresholds),
     ("meeting starts after countdown", MeetingStartsAfterCountdown),
     ("manual recording suppresses Teams until end", ManualRecordingSuppressesTeamsUntilEnd),

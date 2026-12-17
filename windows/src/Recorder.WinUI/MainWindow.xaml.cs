@@ -24,6 +24,7 @@ public sealed partial class MainWindow : Window
         InitializeComponent();
 
         AppWindow.SetIcon(Path.Combine(AppContext.BaseDirectory, "Assets", "AppIcon.ico"));
+        RootFrame.RequestedTheme = (ElementTheme)RecorderPreferences.Current.Theme;
         RootFrame.Navigate(typeof(MainPage));
         Activated += OnFirstActivated;
         AppWindow.Closing += OnAppWindowClosing;

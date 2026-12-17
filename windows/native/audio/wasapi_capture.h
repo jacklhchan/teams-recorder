@@ -57,6 +57,7 @@ struct AudioBlock {
     // False means the endpoint rejected event-callback initialization and the
     // capture worker used bounded polling for this packet.
     bool event_driven = true;
+    bool reconnected = false;
 };
 
 // Invoked on the capture thread; Stop must be called from a different thread.
@@ -86,6 +87,7 @@ public:
     static HRESULT EnumerateEndpoints(std::vector<EndpointInfo>* endpoints, CaptureError* error);
 
 private:
+    void CaptureAttempt(CaptureRequest request, AudioBlockCallback callback, HANDLE started_event);
     void CaptureThread(CaptureRequest request, AudioBlockCallback callback, HANDLE started_event);
     void CaptureWithMediaFoundationFallback(
         const CaptureRequest& request,
@@ -102,6 +104,7 @@ private:
     mutable std::mutex mutex_;
     std::thread worker_;
     HANDLE stop_event_ = nullptr;
+    bool reconnecting_ = false;
     bool running_ = false;
     CaptureError last_error_;
 };

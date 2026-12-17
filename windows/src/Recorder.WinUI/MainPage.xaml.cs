@@ -24,7 +24,7 @@ public sealed partial class MainPage : Page
         viewModel.InitializePlayer();
         DataContext = viewModel;
 
-        recordingOverlayPresenter = new RecordingOverlayPresenter();
+        recordingOverlayPresenter = new RecordingOverlayPresenter(viewModel);
         viewModel.RecordingOverlayStateChanged += OnRecordingOverlayStateChanged;
         recordingOverlayPresenter.CancelRequested += OnRecordingOverlayCancelRequested;
         recordingOverlayPresenter.StopRequested += OnRecordingOverlayStopRequested;

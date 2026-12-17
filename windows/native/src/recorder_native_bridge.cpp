@@ -174,6 +174,7 @@ struct RecorderNativeBridge {
     RecorderNativeMicrophonePcmCallback microphone_pcm_callback = nullptr;
     void* microphone_pcm_context = nullptr;
 #if defined(_WIN32)
+    bool split_tracks = false;
     MediaFoundationRuntime media_foundation;
     std::unique_ptr<recorder::bridge::CaptureSession> session;
     std::unique_ptr<recorder::bridge::MixedCaptureSession> mixed_session;
@@ -510,6 +511,7 @@ extern "C" RecorderNativeResult recorder_native_start_mixed(
             SetErrorLocked(bridge, "Recorder cannot start from its current state.");
             return RECORDER_NATIVE_INVALID_STATE;
         }
+        config.split_tracks = bridge->split_tracks;
         previous = bridge->state;
         bridge->state = RECORDER_NATIVE_STATE_STARTING;
         bridge->last_error.clear();
@@ -634,6 +636,7 @@ extern "C" RecorderNativeResult recorder_native_start_selected_audio(
             SetErrorLocked(bridge, "Recorder cannot start from its current state.");
             return RECORDER_NATIVE_INVALID_STATE;
         }
+        config.split_tracks = bridge->split_tracks;
         previous = bridge->state;
         bridge->state = RECORDER_NATIVE_STATE_STARTING;
         bridge->last_error.clear();
@@ -751,6 +754,7 @@ extern "C" RecorderNativeResult recorder_native_start_selected_window_av(
             SetErrorLocked(bridge, "Recorder cannot start from its current state.");
             return RECORDER_NATIVE_INVALID_STATE;
         }
+        config.split_tracks = bridge->split_tracks;
         previous = bridge->state;
         bridge->state = RECORDER_NATIVE_STATE_STARTING;
         bridge->last_error.clear();
@@ -894,6 +898,31 @@ extern "C" RecorderNativeResult recorder_native_validate_aac_m4a(
 #endif
 }
 
+extern "C" RecorderNativeResult recorder_native_set_split_tracks(
+    RecorderNativeBridge* bridge, std::uint32_t enabled) {
+    if (!bridge || enabled > 1) return RECORDER_NATIVE_INVALID_ARGUMENT;
+#if defined(_WIN32)
+    std::lock_guard<std::mutex> lock(bridge->mutex);
+    bridge->split_tracks = enabled != 0;
+    return RECORDER_NATIVE_OK;
+#else
+    return RECORDER_NATIVE_NOT_IMPLEMENTED;
+#endif
+}
+
+extern "C" RecorderNativeResult recorder_native_set_recording_paused(
+    RecorderNativeBridge* bridge, std::uint32_t paused) {
+    if (!bridge || paused > 1) return RECORDER_NATIVE_INVALID_ARGUMENT;
+#if defined(_WIN32)
+    std::lock_guard<std::mutex> lock(bridge->mutex);
+    if (bridge->state != RECORDER_NATIVE_STATE_RECORDING || !bridge->mixed_session)
+        return RECORDER_NATIVE_INVALID_STATE;
+    return bridge->mixed_session->SetRecordingPaused(paused != 0);
+#else
+    return RECORDER_NATIVE_NOT_IMPLEMENTED;
+#endif
+}
+
 extern "C" RecorderNativeResult recorder_native_set_microphone_muted(
     RecorderNativeBridge* bridge,
     std::uint32_t muted) {
@@ -944,9 +973,11 @@ extern "C" RecorderNativeResult recorder_native_set_microphone_pcm_callback(
     std::lock_guard<std::mutex> lock(bridge->mutex);
     bridge->microphone_pcm_callback = callback;
     bridge->microphone_pcm_context = context;
+#if defined(_WIN32)
     if (bridge->mixed_session) {
         return bridge->mixed_session->SetMicrophonePcmCallback(callback, context);
     }
+#endif
     return RECORDER_NATIVE_OK;
 }
 

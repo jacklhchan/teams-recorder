@@ -46,6 +46,10 @@
             <StackPanel Spacing="4">
                 <TextBlock Style="{StaticResource TitleTextBlockStyle}" Text="錄音庫" />
                 <TextBlock Foreground="{ThemeResource TextFillColorSecondaryBrush}" Text="{Binding LibrarySummaryText}" />
+                <StackPanel Orientation="Horizontal" Spacing="8">
+                    <CheckBox Content="只顯示有備份或復原紀錄的項目" IsChecked="{Binding RecoveryOnly, Mode=TwoWay}" />
+                    <Button Content="復原中心" Click="OpenRecovery" IsEnabled="{Binding IsDeviceSelectionEnabled}" />
+                </StackPanel>
                 <TextBlock
                     AutomationProperties.AutomationId="LibraryLoadingText"
                     Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}"
@@ -144,6 +148,7 @@
                     BorderThickness="1"
                     CornerRadius="12">
                     <StackPanel Spacing="16">
+                        <Button Content="波形、錄音狀況及匯出" Click="OpenMediaTools" />
                         <StackPanel x:Name="DetailsHeader" Spacing="8">
                             <StackPanel Spacing="3">
                                 <TextBlock Style="{StaticResource SubtitleTextBlockStyle}" Text="{Binding SelectedLibraryItem.DisplayName}" TextTrimming="CharacterEllipsis" />

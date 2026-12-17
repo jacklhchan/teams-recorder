@@ -397,6 +397,8 @@ HRESULT FragmentedMp4Sink::Open(
         hr = attributes->SetUnknown(MF_SINK_WRITER_ASYNC_CALLBACK, callback_.Get());
     }
     if (SUCCEEDED(hr)) {
+        // Allow Media Foundation to use a hardware encoder where available.
+        (void)attributes->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE);
         hr = MFCreateSinkWriterFromMediaSink(media_sink_.Get(), attributes.Get(), &sink_writer_);
     }
     if (FAILED(hr)) {

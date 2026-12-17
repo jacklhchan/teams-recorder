@@ -348,6 +348,14 @@ RECORDER_NATIVE_API RecorderNativeResult recorder_native_validate_h264_aac_mp4(
 RECORDER_NATIVE_API RecorderNativeResult recorder_native_validate_aac_m4a(
     const char* path_utf8);
 
+/* Optional split channels for future mixed sessions, off by default. */
+RECORDER_NATIVE_API RecorderNativeResult recorder_native_set_split_tracks(
+    RecorderNativeBridge* bridge, uint32_t enabled);
+
+/* Holds exact media time with silence and privacy-black video until resumed. */
+RECORDER_NATIVE_API RecorderNativeResult recorder_native_set_recording_paused(
+    RecorderNativeBridge* bridge, uint32_t paused);
+
 /*
  * Sets the microphone contribution to a mixed M4A capture to an absolute
  * state. `muted` must be 0 or 1; this is intentionally not a toggle. The

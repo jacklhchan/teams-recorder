@@ -28,6 +28,7 @@ public abstract record TeamsAutoMeetingEvent
     public sealed record AutomaticStopCompleted : TeamsAutoMeetingEvent;
     public sealed record ManualRecordingStarted : TeamsAutoMeetingEvent;
     public sealed record ManualRecordingStopped : TeamsAutoMeetingEvent;
+    public sealed record KeepRecording : TeamsAutoMeetingEvent;
     public sealed record StartCountdownCancelled : TeamsAutoMeetingEvent;
     public sealed record SuppressUntilMeetingEnd : TeamsAutoMeetingEvent;
 }
@@ -79,6 +80,10 @@ public sealed class TeamsAutoMeetingMachine
         TeamsAutoMeetingEvent.AutoMeetingEnabled enabled => SetEnabled(snapshot, enabled.Enabled),
         TeamsAutoMeetingEvent.MeetingPresenceChanged presence => MeetingChanged(snapshot, presence.IsInMeeting),
         TeamsAutoMeetingEvent.StartCountdownTicked => StartTick(snapshot),
+        TeamsAutoMeetingEvent.KeepRecording when snapshot.State is TeamsAutoMeetingState.StopCountdown
+            && snapshot.RecordingOwner == RecordingOwner.TeamsAutomatic && !snapshot.SuppressesStopUntilEndDebounce =>
+            new(snapshot with { RecordingOwner = RecordingOwner.Manual, State = new TeamsAutoMeetingState.SuppressedUntilMeetingEnd() },
+                new TeamsAutoMeetingCommand[] { new TeamsAutoMeetingCommand.TransferAutomaticRecordingToManual() }),
         TeamsAutoMeetingEvent.StopDebounceTicked => StopTick(snapshot),
         TeamsAutoMeetingEvent.AutomaticStartSucceeded => snapshot.State is TeamsAutoMeetingState.Starting
             ? TeamsAutoMeetingTransition.NoCommand(snapshot with { RecordingOwner = RecordingOwner.TeamsAutomatic, State = new TeamsAutoMeetingState.AutomaticRecording() }) : TeamsAutoMeetingTransition.NoCommand(snapshot),
@@ -89,6 +94,9 @@ public sealed class TeamsAutoMeetingMachine
         TeamsAutoMeetingEvent.AutomaticStopCompleted => snapshot.State is TeamsAutoMeetingState.Stopping
             ? TeamsAutoMeetingTransition.NoCommand(WaitingOrCountdown(snapshot with { RecordingOwner = RecordingOwner.None })) : TeamsAutoMeetingTransition.NoCommand(snapshot),
         TeamsAutoMeetingEvent.ManualRecordingStarted => ManualStarted(snapshot),
+        TeamsAutoMeetingEvent.ManualRecordingStopped when !snapshot.IsInMeeting &&
+            snapshot.RecordingOwner == RecordingOwner.Manual && snapshot.State is TeamsAutoMeetingState.SuppressedUntilMeetingEnd =>
+            TeamsAutoMeetingTransition.NoCommand(snapshot with { RecordingOwner = RecordingOwner.None, State = new TeamsAutoMeetingState.WaitingForMeeting() }),
         TeamsAutoMeetingEvent.ManualRecordingStopped => TeamsAutoMeetingTransition.NoCommand(snapshot with { RecordingOwner = snapshot.RecordingOwner == RecordingOwner.Manual ? RecordingOwner.None : snapshot.RecordingOwner }),
         TeamsAutoMeetingEvent.StartCountdownCancelled => snapshot.State is TeamsAutoMeetingState.StartCountdown
             ? TeamsAutoMeetingTransition.NoCommand(snapshot with { State = new TeamsAutoMeetingState.SuppressedUntilMeetingEnd() }) : TeamsAutoMeetingTransition.NoCommand(snapshot),

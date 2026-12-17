@@ -1,4 +1,5 @@
 #include "mixed_capture_session.h"
+#include "speech_tracks.h"
 
 #include "linear_resampler.h"
 #include "m4a_writer.h"
@@ -115,6 +116,8 @@ struct Source {
     bool disconnect_accounted = false;
     float level_peak = 0.0F;
     float level_rms = 0.0F;
+    std::chrono::steady_clock::time_point last_level{};
+    std::vector<float> decoded;
     std::uint64_t generation = 0;
     recorder::audio::ShortImpulseRepair impulse_repair;
     bool has_last_frame = false;
@@ -134,12 +137,13 @@ struct RawAudioBlock {
     bool discontinuity = false;
     bool timestamp_error = false;
     bool event_driven = true;
+    bool reconnected = false;
 };
 
 RawAudioBlock ToRaw(recorder::audio::AudioBlock&& block) {
     return {std::move(block.bytes), std::move(block.mix_format_bytes), block.frame_count,
             block.device_position_frames, block.qpc_position, block.silent,
-            block.discontinuity, block.timestamp_error, block.event_driven};
+            block.discontinuity, block.timestamp_error, block.event_driven, block.reconnected};
 }
 
 std::string HresultText(HRESULT value) {
@@ -245,6 +249,7 @@ public:
             black_video_frame_.clear();
             // Mute is a per-session routing choice.  A previous recording
             // must never leave the next session's selected microphone muted.
+            paused_ = false;
             microphone_muted_ = false;
         }
 
@@ -375,7 +380,7 @@ public:
         std::uint64_t target_generation = 0;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            if (!started_ || stop_requested_ || config_.video_output_path.empty() ||
+            if (!started_ || paused_ || stop_requested_ || config_.video_output_path.empty() ||
                 video_failed_) {
                 return SetVideoTargetErrorLocked(
                     RECORDER_NATIVE_INVALID_STATE,
@@ -398,7 +403,7 @@ public:
         config.target.process_creation_time_100ns = process_creation_time_100ns;
         config.canvas_width = config_.video_width;
         config.canvas_height = config_.video_height;
-        config.max_queued_frames = 3;
+        config.max_queued_frames = config_.video_frame_rate < 30 ? 1 : 3;
         auto capture = std::make_shared<recorder::video::WgcWindowCaptureSession>();
         const auto start = capture->Start(config);
 
@@ -455,6 +460,28 @@ public:
         return RECORDER_NATIVE_OK;
     }
 
+    RecorderNativeResult SetRecordingPaused(bool paused) {
+        bool detach = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (!started_ || stop_requested_) return RECORDER_NATIVE_INVALID_STATE;
+            paused_ = paused;
+            if (paused) {
+                for (auto* source : { &render_, &microphone_ }) {
+                    source->queue.clear();
+                    source->queued_frames = 0;
+                    source->has_last_frame = false;
+                    source->format.reset();
+                    source->resampler.reset();
+                    source->level_peak = source->level_rms = 0.0F;
+                }
+                detach = !config_.video_output_path.empty();
+            }
+        }
+        // A resume must go through fresh window identity validation.
+        return detach ? DisableVideoTarget() : RECORDER_NATIVE_OK;
+    }
+
     RecorderNativeResult SetMicrophoneMuted(bool muted) {
         std::lock_guard<std::mutex> lock(mutex_);
         if (!started_ || !microphone_.capture) {
@@ -469,6 +496,9 @@ public:
             // callback so the bounded queue cannot grow while muted.
             microphone_.queue.clear();
             microphone_.queued_frames = 0;
+            microphone_.has_last_frame = false;
+            microphone_.format.reset();
+            microphone_.resampler.reset();
         }
         cv_.notify_one();
         return RECORDER_NATIVE_OK;
@@ -514,10 +544,12 @@ public:
         result.microphone_queue_overflows = microphone_counters.queue_overflows;
         result.microphone_source_disconnects = microphone_counters.source_disconnects;
         result.microphone_discontinuities = microphone_counters.discontinuities;
-        result.primary_level_peak = render_.level_peak;
-        result.primary_level_rms = render_.level_rms;
-        result.microphone_level_peak = microphone_.level_peak;
-        result.microphone_level_rms = microphone_.level_rms;
+        // A silent loopback can stop delivering packets altogether.
+        const auto cutoff = std::chrono::steady_clock::now() - std::chrono::seconds(1);
+        result.primary_level_peak = render_.last_level >= cutoff ? render_.level_peak : 0.0F;
+        result.primary_level_rms = render_.last_level >= cutoff ? render_.level_rms : 0.0F;
+        result.microphone_level_peak = microphone_.last_level >= cutoff ? microphone_.level_peak : 0.0F;
+        result.microphone_level_rms = microphone_.last_level >= cutoff ? microphone_.level_rms : 0.0F;
         return result;
     }
 
@@ -641,9 +673,15 @@ private:
                 return;
             }
 
+            if (block.reconnected) {
+                timeline_.MarkDisconnected(source.timeline_source);
+                source.format.reset();
+                source.resampler.reset();
+                source.has_last_frame = false;
+            }
             const bool discard_muted_microphone =
                 &source == &microphone_ && microphone_muted_;
-            if (discard_muted_microphone) {
+            if (paused_ || discard_muted_microphone) {
                 // Receiving this callback has drained the packet from WASAPI.
                 // Do not normalize or enqueue it while the microphone is muted.
                 if (stats_.packets == 0) {
@@ -700,7 +738,8 @@ private:
             packet.frame_count = block.frame_count;
             packet.silent = block.silent;
 
-            std::vector<float> decoded;
+            auto& decoded = source.decoded;
+            decoded.clear();
             std::vector<float> normalized;
             recorder::format::DecodeError decode_error;
             if (!recorder::format::ConvertPacketToInterleavedFloat(
@@ -724,9 +763,10 @@ private:
                 if (is_system_output) {
                     recorder::audio::ApplySystemRenderHeadroom(
                         normalized.data(), normalized.size());
-                    source.impulse_repair.Process(
-                        normalized.data(), normalized.size() / 2U, block.discontinuity);
                 }
+                source.impulse_repair.Process(
+                    normalized.data(), normalized.size() / 2U, block.discontinuity);
+                source.last_level = std::chrono::steady_clock::now();
                 double sum_of_squares = 0.0;
                 source.level_peak = 0.0F;
                 for (const float sample : normalized) {
@@ -905,12 +945,14 @@ private:
 
     void VideoThread() noexcept {
         try {
-            const std::uint64_t frame_duration = config_.video_frame_rate == 0
-                ? 333'333U : 10'000'000U / config_.video_frame_rate;
+            const auto fps = config_.video_frame_rate == 0 ? 30U : config_.video_frame_rate;
+            std::uint64_t frame_number = 0;
             std::uint64_t next_timestamp = 0;
             recorder::video::WgcNv12Frame held_frame;
             recorder::video::TrustedVideoFrameHold frame_hold;
             for (;;) {
+                const auto frame_duration =
+                    ((frame_number + 1) * 10'000'000ULL / fps) - next_timestamp;
                 std::shared_ptr<recorder::video::WgcWindowCaptureSession> capture;
                 recorder::video::ExactWindowIdentity target;
                 std::uint64_t target_generation = 0;
@@ -941,6 +983,7 @@ private:
                 }
 
                 bool use_target_frame = false;
+                bool fresh_frame = false;
                 recorder::video::WgcNv12Frame frame;
                 const recorder::video::WgcNv12Frame* frame_to_write = nullptr;
                 if (capture) {
@@ -958,6 +1001,7 @@ private:
                             frame.frame_pool_epoch == frame_pool_epoch &&
                             video_route_.AllowsFrame(target_generation, target);
                         if (use_target_frame) {
+                            fresh_frame = true;
                             held_frame = std::move(frame);
                             frame_hold.Remember(
                                 reinterpret_cast<std::uintptr_t>(capture.get()),
@@ -1013,12 +1057,13 @@ private:
                 // frame has reached the muxer. A committed WGC target alone,
                 // or any privacy-black continuity frame, is not evidence that
                 // the completed MP4 contains captured Teams pixels.
-                if (use_target_frame) {
+                if (fresh_frame) {
                     std::lock_guard<std::mutex> lock(mutex_);
                     ++stats_.captured_window_frames;
                 }
                 video_sample_written_.store(true, std::memory_order_release);
                 next_timestamp += frame_duration;
+                ++frame_number;
             }
         } catch (...) {
             MarkVideoFailure("The privacy-safe video worker failed.");
@@ -1093,6 +1138,13 @@ private:
         std::uint64_t next_checkpoint_100ns = kFirstDurableCheckpoint100ns;
         bool wrote_block = false;
         std::vector<float> block(kFramesPerBlock * 2U, 0.0F);
+        std::unique_ptr<SpeechTracks> tracks;
+        if (config_.audio_output_is_work_file && config_.split_tracks) {
+            try {
+                tracks = std::make_unique<SpeechTracks>(
+                    config_.output_path.parent_path() / L"speech-tracks.s16le");
+            } catch (...) { /* Optional backup cannot prevent primary recording. */ }
+        }
         std::vector<float> microphone_block(kFramesPerBlock * 2U, 0.0F);
         for (;;) {
             std::fill(block.begin(), block.end(), 0.0F);
@@ -1120,9 +1172,6 @@ private:
                 recorder::timeline::MixFrames(
                     &microphone_.queue, &microphone_.queued_frames,
                     next_output_frame_, microphone_block.data(), kFramesPerBlock);
-                for (std::size_t index = 0; index < block.size(); ++index) {
-                    block[index] += microphone_block[index];
-                }
                 microphone_callback = microphone_pcm_callback_;
                 microphone_context = microphone_pcm_context_;
                 publish_microphone = microphone_.capture != nullptr;
@@ -1139,7 +1188,11 @@ private:
                     microphone_context);
             }
 
-            for (float& sample : block) sample = std::tanh(sample);
+            static_assert(kFramesPerBlock == 960);
+            if (tracks) tracks->Push(block.data(), microphone_block.data());
+            for (std::size_t index = 0; index < block.size(); ++index) {
+                block[index] = std::tanh(block[index] + microphone_block[index]);
+            }
             if (audio_safety_healthy &&
                 writer->WriteFrames(block.data(), kFramesPerBlock,
                                     output_time_100ns, &detail) !=
@@ -1340,6 +1393,7 @@ private:
     bool started_ = false;
     bool stop_requested_ = false;
     bool writer_ready_ = false;
+    bool paused_ = false;
     bool microphone_muted_ = false;
     RecorderNativeMicrophonePcmCallback microphone_pcm_callback_ = nullptr;
     void* microphone_pcm_context_ = nullptr;
@@ -1356,6 +1410,10 @@ RecorderNativeResult MixedCaptureSession::Start(MixedCaptureSessionConfig config
 
 RecorderNativeResult MixedCaptureSession::Stop() {
     return impl_->Stop();
+}
+
+RecorderNativeResult MixedCaptureSession::SetRecordingPaused(bool paused) {
+    return impl_->SetRecordingPaused(paused);
 }
 
 RecorderNativeResult MixedCaptureSession::SetMicrophoneMuted(bool muted) {

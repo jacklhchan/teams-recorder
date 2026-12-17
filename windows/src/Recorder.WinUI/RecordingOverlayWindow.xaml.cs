@@ -46,10 +46,21 @@ public sealed partial class RecordingOverlayWindow : Window
     public RecordingOverlayWindow()
     {
         InitializeComponent();
+        isCompact = RecorderPreferences.Current.Compact;
+        OverlayRoot.RequestedTheme = (ElementTheme)RecorderPreferences.Current.Theme;
+        OverlayRoot.PointerEntered += (_, _) => { hovering = true; OverlayRoot.Opacity = 1; };
+        OverlayRoot.PointerExited += (_, _) => hovering = false;
+        _ = SetWindowDisplayAffinity(WindowNative.GetWindowHandle(this), 0x11);
 
         ResizeForCurrentDpi(resetToDefault: true);
         AppWindow.IsShownInSwitchers = false;
-        MoveToWorkingAreaCorner();
+        var saved = RecorderPreferences.Load<int[]>("overlay");
+        if (saved is { Length: 2 })
+        {
+            AppWindow.Move(new PointInt32(saved[0], saved[1]));
+            SnapToWorkArea();
+        }
+        else MoveToWorkingAreaCorner();
         if (AppWindow.Presenter is OverlappedPresenter presenter)
         {
             presenter.IsAlwaysOnTop = true;
@@ -82,10 +93,12 @@ public sealed partial class RecordingOverlayWindow : Window
         isApplyingPresentation = true;
         try
         {
-            StatusText.Text = isFinalizing ? "正在完成錄音" : isRecording ? "錄音中" : "自動錄音即將開始";
+            PauseRecording.Content = controls?.RecordingPaused == true ? "繼續" : "暫停";
+            PauseRecording.IsEnabled = isRecording;
+            StatusText.Text = isRecording && controls?.RecordingPaused == true ? "已暫停" : isFinalizing ? "正在完成錄音" : isRecording ? "錄音中" : "自動錄音即將開始";
             StatusDetailText.Text = isFinalizing
                 ? presentation.FinalizingStatus ?? "正在安全寫入檔案；完成後會自動關閉。"
-                : isRecording ? "正在擷取 Teams／系統輸出與麥克風。" : "錄音控制器不會取得 Teams 焦點";
+                : isRecording ? controls?.ProtectionText ?? "正在擷取 Teams／系統輸出與麥克風。" : "錄音控制器不會取得 Teams 焦點";
             CountdownCard.Visibility = isRecording || isFinalizing ? Visibility.Collapsed : Visibility.Visible;
             CountdownText.Text = $"倒數 {presentation.RemainingSeconds} 秒";
             ElapsedText.Visibility = isRecording && presentation.Elapsed is not null ? Visibility.Visible : Visibility.Collapsed;
@@ -154,6 +167,37 @@ public sealed partial class RecordingOverlayWindow : Window
             SwpNoSize | SwpNoMove | SwpNoActivate | SwpShowWindow);
     }
 
+    private bool positionDirty, hovering;
+
+    private RecordingViewModel? controls;
+    private async void OnPauseRecording(object sender, RoutedEventArgs args)
+    {
+        if (controls != null) await controls.TogglePauseAsync();
+    }
+
+    internal void AttachControls(RecordingViewModel owner)
+    {
+        controls = owner;
+        MuteRecorder.Command = owner.ToggleLocalMicrophoneMuteCommand;
+    }
+
+    [DllImport("user32.dll")]
+    private static extern short GetAsyncKeyState(int key);
+
+    [DllImport("user32.dll")]
+    private static extern bool SetWindowDisplayAffinity(nint hwnd, uint affinity);
+
+    private void SnapToWorkArea()
+    {
+        var work = DisplayArea.GetFromWindowId(AppWindow.Id, DisplayAreaFallback.Nearest).WorkArea;
+        var pos = AppWindow.Position;
+        static int Snap(int n, int low, int high) => n < low + 16 ? low :
+            n > high - 16 ? Math.Max(low, high) : n;
+        int x = Snap(pos.X, work.X, work.X + work.Width - AppWindow.Size.Width);
+        int y = Snap(pos.Y, work.Y, work.Y + work.Height - AppWindow.Size.Height);
+        if (pos.X != x || pos.Y != y) AppWindow.Move(new PointInt32(x, y));
+    }
+
     private void MoveToWorkingAreaCorner()
     {
         var displayArea = DisplayArea.GetFromWindowId(AppWindow.Id, DisplayAreaFallback.Nearest);
@@ -166,6 +210,7 @@ public sealed partial class RecordingOverlayWindow : Window
 
     private void OnAppWindowChanged(AppWindow sender, AppWindowChangedEventArgs args)
     {
+        if (args.DidPositionChange || args.DidSizeChange) positionDirty = true;
         if (isApplyingWindowSize || (!args.DidSizeChange && !args.DidPositionChange))
         {
             return;
@@ -277,6 +322,7 @@ public sealed partial class RecordingOverlayWindow : Window
     private void OnCompactButtonClick(object sender, RoutedEventArgs e)
     {
         isCompact = !isCompact;
+        RecorderPreferences.Save("profile", RecorderPreferences.Current with { Compact = isCompact });
         ApplyCompactVisibility(
             currentMode == RecordingOverlayMode.Recording,
             currentMode == RecordingOverlayMode.Finalizing);
@@ -339,6 +385,13 @@ public sealed partial class RecordingOverlayWindow : Window
 
     private void OnIndicatorTimerTick(Microsoft.UI.Dispatching.DispatcherQueueTimer sender, object args)
     {
+        if (!hovering) OverlayRoot.Opacity = 0.80;
+        if (positionDirty && (GetAsyncKeyState(1) & 0x8000) == 0)
+        {
+            SnapToWorkArea();
+            RecorderPreferences.Save("overlay", new[] { AppWindow.Position.X, AppWindow.Position.Y });
+            positionDirty = false;
+        }
         indicatorVisible = !indicatorVisible;
         RecordingIndicator.Opacity = indicatorVisible ? 1 : 0.25;
     }

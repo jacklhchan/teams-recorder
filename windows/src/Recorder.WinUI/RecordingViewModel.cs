@@ -28,7 +28,7 @@ namespace TeamsRecorder.Windows.WinUI;
 /// local playback at the WinUI edge. The coordinator remains the single owner
 /// of native start/stop serialization.
 /// </summary>
-public sealed class RecordingViewModel : INotifyPropertyChanged, IRecordingOverlayStateSource, IRecorderControlViewModelLifecycle
+public sealed partial class RecordingViewModel : INotifyPropertyChanged, IRecordingOverlayStateSource, IRecorderControlViewModelLifecycle
 {
     private const int WaveformBarCount = 48;
     private static readonly TimeSpan TeamsPlaybackEndpointProbeTimeout = TimeSpan.FromSeconds(2);
@@ -117,6 +117,7 @@ public sealed class RecordingViewModel : INotifyPropertyChanged, IRecordingOverl
     private bool isLowStorageStopInProgress;
     private bool isLowStorageVideoDowngradeInProgress;
     private DateTimeOffset nextStorageCapacityCheckUtc;
+    private DateTimeOffset nextEndpointCheckUtc;
     private DateTimeOffset nextTeamsWindowAutoRefreshUtc;
     private bool isFaultFinalizationInProgress;
     private bool isUpdatingPlaybackPosition;
@@ -499,14 +500,14 @@ public sealed class RecordingViewModel : INotifyPropertyChanged, IRecordingOverl
         IsVirtualMicrophoneReady: virtualMicPublisher?.State == VirtualMicPublisherRuntimeState.Ready,
         VirtualMicrophoneStatus: VirtualMicrophoneStatusText);
 
-    public bool CanToggleTeamsWindowCapture =>
+    public bool CanToggleTeamsWindowCapture => !RecordingPaused &&
         snapshot.State == RecordingCoordinatorState.Recording &&
         !isTeamsWindowCaptureToggleInProgress &&
         (isTeamsWindowCaptureEnabled ||
             storageCapacity?.Decision is not RecordingStorageDecision.AudioOnly and
                 not RecordingStorageDecision.Stop);
 
-    public async Task SetTeamsWindowCaptureDuringRecordingAsync(bool enabled)
+    public async Task SetTeamsWindowCaptureDuringRecordingAsync(bool enabled, VideoCaptureTarget? resumeTarget = null)
     {
         if (!await videoToggleRequestGate.WaitAsync(0))
         {
@@ -519,7 +520,7 @@ public sealed class RecordingViewModel : INotifyPropertyChanged, IRecordingOverl
         await recordingLifecycleActionGate.WaitAsync();
         try
         {
-            if (snapshot.State != RecordingCoordinatorState.Recording)
+            if (snapshot.State != RecordingCoordinatorState.Recording || RecordingPaused)
             {
                 return;
             }
@@ -538,7 +539,10 @@ public sealed class RecordingViewModel : INotifyPropertyChanged, IRecordingOverl
                 // starts. Refresh at the last UI boundary so we do not pass a
                 // stale HWND from the initial page load to native WGC.
                 await RefreshTeamsWindowsCoreAsync();
-                var selected = SelectedVideoCaptureWindow?.Target;
+                var selected = resumeTarget is null ? SelectedVideoCaptureWindow?.Target :
+                    VideoCaptureTargetSelection.Resolve(resumeTarget, TeamsCaptureWindows.Select(choice => choice.Target));
+                if (resumeTarget is not null && selected is not null)
+                    SelectedVideoCaptureWindow = TeamsCaptureWindows.First(choice => choice.Target == selected);
                 if (selected is null)
                 {
                     result = NativeOperationResult.Failure(
@@ -796,6 +800,8 @@ public sealed class RecordingViewModel : INotifyPropertyChanged, IRecordingOverl
                 TeamsAutoMeetingState.AutomaticRecording => "自動錄音進行中；會議沉默不會令錄音停止。",
                 TeamsAutoMeetingState.StopCountdown(var seconds) => $"已持續確認 Teams 會議控制消失；{seconds} 秒後停止自動錄音。",
                 TeamsAutoMeetingState.Stopping => "正在停止並保存自動錄音。",
+                TeamsAutoMeetingState.SuppressedUntilMeetingEnd when teamsAutomaticSnapshot.RecordingOwner == RecordingOwner.Manual
+                    => "手動錄音進行中，請自行停止。",
                 TeamsAutoMeetingState.SuppressedUntilMeetingEnd => "本次會議已由使用者停止；重新偵測會議前不會再開始。",
                 TeamsAutoMeetingState.StartBlocked(var reason) => $"自動錄音未開始：{reason}",
                 TeamsAutoMeetingState.StartFailed(var reason) => $"自動錄音失敗：{reason}",
@@ -1551,6 +1557,10 @@ public sealed class RecordingViewModel : INotifyPropertyChanged, IRecordingOverl
 
             PlaybackText = "可播放。";
             PlaybackDurationSeconds = Math.Max(0d, mediaPlayer.PlaybackSession.NaturalDuration.TotalSeconds);
+            lastSavedPosition = -1;
+            int resume = RecorderPreferences.Load<int>(RecorderPreferences.Key(loadedPlaybackPath));
+            if (resume > 0 && resume < PlaybackDurationSeconds - 2 && mediaPlayer.PlaybackSession.CanSeek)
+                mediaPlayer.PlaybackSession.Position = TimeSpan.FromSeconds(resume);
             SetPlaybackPositionSeconds(mediaPlayer.PlaybackSession.Position.TotalSeconds);
             playbackTimer.Start();
             UpdateCommandStates();
@@ -2294,6 +2304,7 @@ public sealed class RecordingViewModel : INotifyPropertyChanged, IRecordingOverl
                 nativeRecorderBridge,
                 OutputFolder,
                 verifiedVideoCapturePipeline: true);
+            ApplyProfile(RecorderPreferences.Current);
             recordingLifecycle.SnapshotChanged += OnSnapshotChanged;
             InitializeGlobalMuteHotKey();
             SetRecorderAvailable(true);
@@ -2475,7 +2486,7 @@ public sealed class RecordingViewModel : INotifyPropertyChanged, IRecordingOverl
     {
         teamsAutomaticRecorder = new TeamsAutomaticRecordingController(
             StartTeamsAutomaticRecordingAsync,
-            StopTeamsAutomaticRecordingAsync);
+            StopTeamsAutomaticRecordingAsync, new TeamsAutoMeetingMachine(stopDebounceSeconds: 30));
         teamsAutomaticRecorder.SnapshotChanged += OnTeamsAutomaticRecordingSnapshotChanged;
         teamsAutomaticRecorder.OperationFailed += OnTeamsAutomaticRecordingOperationFailed;
         teamsLocalHeuristicHost = new TeamsLocalHeuristicAutoStartHost(
@@ -2511,7 +2522,7 @@ public sealed class RecordingViewModel : INotifyPropertyChanged, IRecordingOverl
             return;
         try
         {
-            var changed = await host.PollAsync(new TeamsLocalHeuristicPolicy(true));
+            var changed = await host.PollAsync(new TeamsLocalHeuristicPolicy(true, FilterShortSounds: true));
             if (!isShuttingDown && ReferenceEquals(host, teamsLocalHeuristicHost))
             {
                 teamsLocalHeuristicSnapshot = changed;
@@ -3763,6 +3774,9 @@ public sealed class RecordingViewModel : INotifyPropertyChanged, IRecordingOverl
         try
         {
             var recoveryResults = await Task.Run(() => GetLibraryService().RecoverEvidenceAtStartupAsync());
+            RecoverySummary = string.Join("\n", recoveryResults.Select(result =>
+                $"{Path.GetFileName(result.FolderPath)} · {(result.Recovered ? "已復原" : result.Reason ?? "保留復原檔案")}"));
+            OnPropertyChanged(nameof(RecoverySummary));
             var recoveredCount = recoveryResults.Count(result => result.Recovered);
             if (recoveredCount > 0)
             {
@@ -3833,11 +3847,38 @@ public sealed class RecordingViewModel : INotifyPropertyChanged, IRecordingOverl
         });
     }
 
+    public string RecoverySummary { get; private set; } = "";
+    public async Task RetryRecoveryAsync()
+    {
+        if (!IsSetupEditable || isShuttingDown || IsLibraryLoading) return;
+        IsLibraryLoading = true;
+        try
+        {
+            await RecoverAtStartupAsync();
+            await RefreshLibraryCoreAsync();
+            if (RecoverySummary.Length == 0)
+            {
+                RecoverySummary = "沒有待復原的錄音。";
+                OnPropertyChanged(nameof(RecoverySummary));
+            }
+        }
+        catch (Exception e) { ErrorText = e.Message; }
+        finally { IsLibraryLoading = false; }
+    }
+
+    private bool recoveryOnly;
+    public bool RecoveryOnly
+    {
+        get => recoveryOnly;
+        set { if (SetProperty(ref recoveryOnly, value)) ApplyLibraryQuery(); }
+    }
+
     private void ApplyLibraryQuery(RecordingLibrarySessionIdentity? preferredSelection = null)
     {
         var selectedIdentity = preferredSelection ?? SelectedLibraryItem?.Identity;
         var query = LibrarySearchText;
         var visible = allLibraryItems
+            .Where(item => !RecoveryOnly || item.HasRecoverableBackup || item.RecoveryState != RecordingRecoveryState.None)
             .Where(item => !LibraryFavoritesOnly || item.IsFavorite)
             .Where(item => item.SearchDocument.Matches(query))
             .Select(item => item with { TranscriptSnippet = item.SearchDocument.TranscriptSnippet(query) })
@@ -3940,7 +3981,9 @@ public sealed class RecordingViewModel : INotifyPropertyChanged, IRecordingOverl
         {
             NextOutputPath = result.Session.FinalVideoPath;
             lastResultText = $"已發佈：{result.Session.FinalVideoPath}";
-            StatusText = "錄音已儲存。";
+            SaveHealth(File.Exists(result.Session.FinalVideoPath)
+                ? result.Session.FinalVideoPath : result.Session.FinalAudioPath);
+            StatusText = heardAudio ? "錄音已儲存。" : "錄音已儲存，但未偵測到有效音量，請重播確認。";
         }
         else
         {
@@ -4226,6 +4269,12 @@ public sealed class RecordingViewModel : INotifyPropertyChanged, IRecordingOverl
                     return;
                 }
             }
+            if (now >= nextEndpointCheckUtc && SelectedCaptureSource?.Kind == CaptureSourceKind.SystemAudio)
+            {
+                nextEndpointCheckUtc = now.AddSeconds(8);
+                await RefreshTeamsPlaybackEndpointObservationAsync();
+                if (isShuttingDown || recordingLifecycle is null || snapshot.State != RecordingCoordinatorState.Recording) return;
+            }
             if (isTeamsWindowCaptureEnabled && now >= nextTeamsWindowAutoRefreshUtc)
             {
                 nextTeamsWindowAutoRefreshUtc = now.AddSeconds(2);
@@ -4268,6 +4317,7 @@ public sealed class RecordingViewModel : INotifyPropertyChanged, IRecordingOverl
         }
 
         snapshot = changed;
+        UpdateProtection();
         if (virtualMicPublisher is { State: VirtualMicPublisherRuntimeState.Unavailable } failedPublisher)
         {
             VirtualMicrophoneStatusText = string.IsNullOrWhiteSpace(failedPublisher.FailureReason)
@@ -4473,6 +4523,7 @@ public sealed class RecordingViewModel : INotifyPropertyChanged, IRecordingOverl
         var progress = duration > 0d ? position / duration : 0d;
         SetPlaybackProgress(progress);
         SetPlaybackPositionSeconds(position);
+        SaveResume(position);
     }
 
     private void SetPlaybackProgress(double value)
@@ -4608,6 +4659,7 @@ public sealed class RecordingViewModel : INotifyPropertyChanged, IRecordingOverl
         OnPropertyChanged(nameof(ActiveRecordingOverlayKind));
         OnPropertyChanged(nameof(IsTeamsAutomaticRecordingCountdownVisible));
         OnPropertyChanged(nameof(TeamsAutomaticRecordingCountdownSeconds));
+        OnPropertyChanged(nameof(KeepRecordingVisibility));
         OnPropertyChanged(nameof(CanCancelTeamsAutomaticRecordingStart));
         OnPropertyChanged(nameof(CanStopRecordingFromOverlay));
         RecordingOverlayStateChanged?.Invoke(this, RecordingOverlayState);

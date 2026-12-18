@@ -6,7 +6,31 @@ sealed class BrowserFlow(IPage page)
 {
     public const string Home = "https://gemini.google.com/app";
     private ILocator Editor => page.Locator("rich-textarea [contenteditable=true]:visible, [role=textbox][contenteditable=true]:visible, .ql-editor[contenteditable=true]:visible").First;
-    private ILocator Responses => page.Locator("model-response");
+    private ILocator Responses => page.Locator("model-response:visible")
+        .Or(page.GetByRole(AriaRole.Region, new() { Name = "Gemini", Exact = true }))
+        .Filter(new() { HasTextRegex = new Regex(@"\S") });
+
+    internal async Task<string?> ReadSummaryAsync(string marker)
+    {
+        if (new Uri(page.Url).GetLeftPart(UriPartial.Authority) != "https://gemini.google.com")
+            return null;
+        // Gemini may render several markdown fragments inside a single response.
+        // Read the whole reply, excluding the prompt and any actions after the marker.
+        var replies = Responses;
+        int count = await replies.CountAsync();
+        for (int i = 0; i < count; i++)
+        {
+            var reply = replies.Nth(i);
+            if (!await reply.IsVisibleAsync()) continue;
+            var text = await reply.InnerTextAsync(new() { Timeout = 3000 });
+            var end = Regex.Match(text, @"(?m)^[\t \u200B]*" + Regex.Escape(marker) + @"[\t \r\u200B]*$");
+            if (!end.Success) continue;
+            var summary = Regex.Replace(text[..end.Index],
+                @"(?m)^[ \t]*meeting-[a-f0-9]{10}\.mp3[ \t]*\r?\n?", "").Trim();
+            if (summary.Length > 0 && !summary.Contains(marker, StringComparison.Ordinal)) return summary;
+        }
+        return null;
+    }
     private ILocator Button(string pattern) => page.GetByRole(AriaRole.Button, new()
         { NameRegex = new Regex(pattern, RegexOptions.IgnoreCase) }).First;
 
@@ -37,10 +61,19 @@ sealed class BrowserFlow(IPage page)
         Func<string?, Task<bool>>? approve = null, CancellationToken token = default)
     {
         await Check();
-        var account = page.Locator("[aria-label*='Google Account'], [aria-label*='Google 帳戶'], [aria-label*='Google 帳號'], [aria-label*='Google 账号'], a[href*='accounts.google.com/SignOutOptions']").First;
-        if (!await account.IsVisibleAsync())
-            throw new InvalidOperationException("Could not verify the Google account. No file was uploaded. Check your sign-in in Edge.");
+        // The account menu loads independently of the editor. Hidden mobile/desktop
+        // duplicates must not mask the active control.
+        var account = page.Locator("[aria-label*='Google Account' i], [aria-label*='Google 帳戶'], [aria-label*='Google 帳號'], [aria-label*='Google 账号'], [aria-label*='Google 帐号'], a[href*='accounts.google.com/SignOutOptions'][aria-label]")
+            .Filter(new() { Visible = true }).First;
+        try { await account.WaitForAsync(new() { State = WaitForSelectorState.Visible, Timeout = 20000 }); }
+        catch (TimeoutException)
+        {
+            throw new InvalidOperationException("Google account menu not found after 20 seconds. Check your profile in the dedicated Edge window. Nothing uploaded.");
+        }
+        VerifyPage();
         string? label = await account.GetAttributeAsync("aria-label");
+        if (string.IsNullOrWhiteSpace(label))
+            throw new InvalidOperationException("Google account label unavailable. Nothing uploaded.");
         if (confirm != null && !confirm(label ?? "Check the account in the upper right corner of Edge."))
             throw new OperationCanceledException();
         if (approve != null && !await approve(label)) throw new OperationCanceledException();
@@ -93,12 +126,7 @@ sealed class BrowserFlow(IPage page)
         {
             await Task.Delay(1000, token);
             if (page.IsClosed) break;
-            if (await Responses.CountAsync() != 1) continue;
-            var body = Responses.First.Locator("message-content, .markdown").First;
-            if (!await body.IsVisibleAsync()) continue;
-            string text = (await body.InnerTextAsync()).Trim();
-            if (text.EndsWith("\n" + marker, StringComparison.Ordinal) && text.Length > marker.Length + 1)
-                return text[..^marker.Length].Trim();
+            if (await ReadSummaryAsync(marker) is { } summary) return summary;
         }
         throw new TimeoutException("Could not confirm a complete response. Open Gemini and check your chat history before retrying.");
     }

@@ -109,7 +109,7 @@ static async Task<int> Run(string[] args)
             {
                 await flow.Send(mp3, prompt, approve: async label =>
                 {
-                    await page.Locator("a").EvaluateAsync("a => a.setAttribute('aria-label','Google Account: Other (other@example.org)')");
+                    await page.Locator("#profile").EvaluateAsync("a => a.setAttribute('aria-label','Google Account: Other (other@example.org)')");
                     return AccountConsent.Matches(key, label);
                 });
                 throw new Exception("Account changed during approval.");

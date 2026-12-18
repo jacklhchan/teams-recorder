@@ -494,12 +494,17 @@ void WasapiCapture::CaptureThread(CaptureRequest request, AudioBlockCallback cal
             if (!reconnecting_) return;
         }
         if (WaitForSingleObject(stop_event_, 1000) != WAIT_TIMEOUT) break;
-        CaptureAttempt(request, [&callback, first = true](AudioBlock&& packet) mutable {
+        bool delivered = false;
+        CaptureAttempt(request, [&callback, &delivered, first = true](AudioBlock&& packet) mutable {
+            delivered = true;
             packet.reconnected = first;
             packet.discontinuity = packet.discontinuity || first;
             first = false;
             callback(std::move(packet));
         }, retry.Get());
+        if (delivered) {
+            attempt = -1;
+        }
     }
     std::lock_guard<std::mutex> lock(mutex_);
     reconnecting_ = false;

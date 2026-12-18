@@ -6,7 +6,7 @@
     xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
     xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
     xmlns:views="using:TeamsRecorder.Windows.WinUI.Views"
-    Background="{ThemeResource RecorderAppBackgroundBrush}"
+    Background="Transparent"
     mc:Ignorable="d">
 
     <NavigationView

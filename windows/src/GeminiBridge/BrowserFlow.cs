@@ -97,8 +97,12 @@ sealed class BrowserFlow(IPage page)
             var body = Responses.First.Locator("message-content, .markdown").First;
             if (!await body.IsVisibleAsync()) continue;
             string text = (await body.InnerTextAsync()).Trim();
-            if (text.EndsWith("\n" + marker, StringComparison.Ordinal) && text.Length > marker.Length + 1)
-                return text[..^marker.Length].Trim();
+            var endMatch = Regex.Match(
+                text,
+                $@"(?:\r?\n|\s+)[`*""']*{Regex.Escape(marker)}[`*""'。．.!！]*$",
+                RegexOptions.CultureInvariant);
+            if (endMatch.Success && endMatch.Index > 0)
+                return text[..endMatch.Index].Trim();
         }
         throw new TimeoutException("Could not confirm a complete response. Open Gemini and check your chat history before retrying.");
     }

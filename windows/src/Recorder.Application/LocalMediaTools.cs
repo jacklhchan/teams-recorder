@@ -8,13 +8,13 @@ public sealed class LocalMediaTools(string executable)
 {
     public static string Tracks(string session) => Path.Combine(session, "speech-tracks.s16le");
 
-    private Process Start(IEnumerable<string> args)
+    private Process Start(IEnumerable<string> args, bool redirectStandardOutput)
     {
         if (!Path.IsPathFullyQualified(executable) || !File.Exists(executable))
             throw new FileNotFoundException("需要 FFmpeg，請將 ffmpeg.exe 放在程式旁或 Program Files\\ffmpeg\\bin。");
         var info = new ProcessStartInfo(executable)
         {
-            CreateNoWindow = true, UseShellExecute = false, RedirectStandardOutput = true,
+            CreateNoWindow = true, UseShellExecute = false, RedirectStandardOutput = redirectStandardOutput,
             RedirectStandardError = true
         };
         foreach (string option in new[] { "-nostdin", "-v", "error", "-n", "-protocol_whitelist", "file,pipe" }.Concat(args))
@@ -52,8 +52,16 @@ public sealed class LocalMediaTools(string executable)
         var output = Path.Combine(destination, $"Meeting-{DateTime.Now:yyyyMMdd-HHmmss}-{Guid.NewGuid():N}.{format}");
         var pending = output + ".partial." + format;
         List<string> args = [];
-        if (remix) args.AddRange(["-f", "s16le", "-ar", "48000", "-ac", "2"]);
-        args.AddRange(["-i", Path.GetFullPath(source), "-ss", start.ToString("0.###", CultureInfo.InvariantCulture)]);
+        if (remix)
+        {
+            args.AddRange(["-f", "s16le", "-ar", "48000", "-ac", "2", "-i", Path.GetFullPath(source),
+                "-ss", start.ToString("0.###", CultureInfo.InvariantCulture)]);
+        }
+        else
+        {
+            if (start > 0) args.AddRange(["-ss", start.ToString("0.###", CultureInfo.InvariantCulture)]);
+            args.AddRange(["-i", Path.GetFullPath(source)]);
+        }
         if (end > 0) args.AddRange(["-t", (end - start).ToString("0.###", CultureInfo.InvariantCulture)]);
         if (format == "mp4") args.AddRange(["-map", "0:v:0", "-c:v", "libx264", "-preset", "veryfast"]);
         args.AddRange(["-map", "0:a:0", "-map_metadata", "-1", "-map_chapters", "-1"]);
@@ -63,7 +71,7 @@ public sealed class LocalMediaTools(string executable)
             "-abort_on", "empty_output", pending]);
         try
         {
-            using var process = Start(args);
+            using var process = Start(args, redirectStandardOutput: false);
             using var registration = token.Register(() => Stop(process));
             var errors = process.StandardError.ReadToEndAsync();
             await Finish(process, errors, token);
@@ -76,9 +84,11 @@ public sealed class LocalMediaTools(string executable)
 
     public async Task<(byte[] Peaks, double Seconds)> InspectAsync(string source, CancellationToken token)
     {
+        if (!File.Exists(source) || (File.GetAttributes(source) & FileAttributes.ReparsePoint) != 0)
+            throw new IOException("找不到可用的本機來源檔。");
         // Decode once. Keep only the peak of each 100ms bucket.
         using var process = Start(["-xerror", "-i", Path.GetFullPath(source), "-map", "0:a:0",
-            "-ac", "1", "-ar", "8000", "-f", "u8", "pipe:1"]);
+            "-ac", "1", "-ar", "8000", "-f", "u8", "pipe:1"], redirectStandardOutput: true);
         using var registration = token.Register(() => Stop(process));
         var errors = process.StandardError.ReadToEndAsync();
         byte[] buffer = new byte[800];

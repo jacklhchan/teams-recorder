@@ -3605,15 +3605,20 @@ public sealed partial class RecordingViewModel : INotifyPropertyChanged, IRecord
 
         await RefreshTeamsPlaybackEndpointObservationAsync();
         RefreshStorageReadiness();
-        if (IsSharedContentCaptureEnabled)
+        VideoCaptureTarget? requestedVideoTarget = null;
+        if (kind == RecordingSessionKind.Manual && IsSharedContentCaptureEnabled)
         {
+            var selected = SelectedVideoCaptureWindow?.Target;
             // Meet Now often creates its top-level window after app startup.
             // Refresh now; RecordingLifecycleService revalidates the exact
             // result once more before asking native WGC to begin capture.
             await RefreshTeamsWindowsCoreAsync();
+            requestedVideoTarget = VideoCaptureTargetSelection.Resolve(selected, TeamsCaptureWindows.Select(choice => choice.Target));
+            if (requestedVideoTarget is null)
+                throw new InvalidOperationException("請重新選擇有效的 Teams 會議視窗，或取消勾選畫面錄製。");
+            SelectedVideoCaptureWindow = TeamsCaptureWindows.First(choice => choice.Target == requestedVideoTarget);
         }
         var lifecycle = GetRecordingLifecycle();
-        var requestedVideoTarget = SelectedVideoTargetOrNull();
         RecordingLifecycleStartResult started;
         if (SelectedCaptureSource?.Kind == CaptureSourceKind.SelectedApplication)
         {
@@ -3649,6 +3654,7 @@ public sealed partial class RecordingViewModel : INotifyPropertyChanged, IRecord
                 VideoTarget: requestedVideoTarget), cancellationToken);
         }
         var plan = started.Session;
+        if (requestedVideoTarget is not null) IsSharedContentCaptureEnabled = false;
         // New Windows sessions are always MP4.  Legacy root-level M4A files
         // remain a playback-only compatibility path in the library.
         NextOutputPath = plan.FinalVideoPath;
@@ -3671,11 +3677,6 @@ public sealed partial class RecordingViewModel : INotifyPropertyChanged, IRecord
         ApplySnapshot(started.Snapshot);
         return started.Snapshot;
     }
-
-    private VideoCaptureTarget? SelectedVideoTargetOrNull() =>
-        IsSharedContentCaptureEnabled
-            ? SelectedVideoCaptureWindow?.Target
-            : null;
 
     private async Task RefreshEndpointsCoreAsync(bool announce = false)
     {

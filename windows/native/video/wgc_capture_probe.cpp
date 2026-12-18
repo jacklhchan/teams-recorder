@@ -200,12 +200,15 @@ WgcProbeResult ProbeWindowGraphicsCaptureFrames(HWND window,
                        "Frame probing requires a non-zero frame count and timeout.");
     }
 
-    WgcProbeResult result = ProbeWindowGraphicsCapture(window);
-    if (result.status != WgcProbeStatus::kSupported) return result;
-
+    // Keep one apartment alive across both the capability check and capture.
+    // Otherwise the nested check tears down WinRT between two uses of WGC.
+    ProbeApartment apartment;
+    WgcProbeResult result{};
     try {
-        ProbeApartment apartment;
         const HRESULT apartment_result = apartment.Initialize();
+        if (SUCCEEDED(apartment_result)) {
+            result = ProbeWindowGraphicsCapture(window);
+        }
         result.apartment = apartment.apartment();
         result.apartment_initialized_by_probe = apartment.initialized_by_probe();
         if (FAILED(apartment_result)) {
@@ -215,6 +218,7 @@ WgcProbeResult ProbeWindowGraphicsCaptureFrames(HWND window,
             return result;
         }
 
+        if (result.status != WgcProbeStatus::kSupported) return result;
         const auto interop = winrt::get_activation_factory<
             winrt::Windows::Graphics::Capture::GraphicsCaptureItem,
             IGraphicsCaptureItemInterop>();

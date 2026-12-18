@@ -129,7 +129,11 @@
                                             Command="{Binding RefreshTeamsWindowsCommand}"
                                             Content="重新整理" />
                                     </Grid>
-                                    <TextBlock Foreground="{ThemeResource TextFillColorSecondaryBrush}" Text="錄音開始後，可在浮動視窗隨時開啟或停止畫面錄製；音訊不會中斷。" TextWrapping="Wrap" />
+                                    <CheckBox AutomationProperties.AutomationId="CaptureNextManualVideo"
+                                              Content="下次手動錄製時一併錄低所選 Teams 視窗"
+                                              IsEnabled="{Binding IsDeviceSelectionEnabled}"
+                                              IsChecked="{Binding IsSharedContentCaptureEnabled, Mode=TwoWay}" />
+                                    <TextBlock Foreground="{ThemeResource TextFillColorSecondaryBrush}" Text="未勾選時只錄音。錄製期間可在浮動視窗開關畫面。" TextWrapping="Wrap" />
                                 </StackPanel>
                             </Grid>
                         </StackPanel>

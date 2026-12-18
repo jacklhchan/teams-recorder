@@ -376,6 +376,7 @@ void ControlStatusIsPrivate()
 void ControlsAreRoutedToTheirWorkspace()
 {
     var record = WorkspaceDocument("RecordDashboardView.xaml");
+    AssertDocumentContains(record, "IsSharedContentCaptureEnabled, Mode=TwoWay");
     foreach (var required in new[] { "RefreshTeamsWindowsCommand", "TeamsCaptureWindows", "SelectedVideoCaptureWindow", "ScreenCaptureTargetSelector", "ScreenCaptureRefreshButton" })
         AssertDocumentContains(record, required);
 
@@ -533,12 +534,16 @@ void TeamsWindowTargetRefreshIsBounded()
         "The refreshed target must still receive lifecycle exact-identity validation.");
 
     var start = viewModelCode.IndexOf("private async Task<RecordingCoordinatorSnapshot> StartRecordingAsync", StringComparison.Ordinal);
-    var resolve = viewModelCode.IndexOf("private VideoCaptureTarget? SelectedVideoTargetOrNull", start, StringComparison.Ordinal);
+    var resolve = viewModelCode.IndexOf("private async Task RefreshEndpointsCoreAsync", start, StringComparison.Ordinal);
     if (start < 0 || resolve < start)
         throw new InvalidOperationException("The recording start path is missing.");
     var recordingStart = viewModelCode[start..resolve];
     var refresh = recordingStart.IndexOf("await RefreshTeamsWindowsCoreAsync();", StringComparison.Ordinal);
-    var target = recordingStart.IndexOf("SelectedVideoTargetOrNull()", StringComparison.Ordinal);
+    Contains("kind == RecordingSessionKind.Manual && IsSharedContentCaptureEnabled", recordingStart,
+        "The opt-in must never enable automatic meeting capture.");
+    Contains("IsSharedContentCaptureEnabled = false", recordingStart,
+        "Manual capture consent must be reset after starting.");
+    var target = recordingStart.IndexOf("VideoCaptureTargetSelection.Resolve(selected,", StringComparison.Ordinal);
     if (refresh < 0 || target < refresh)
         throw new InvalidOperationException("Recording start must refresh Teams windows before resolving the exact capture target.");
 
@@ -564,6 +569,9 @@ void OverlayIsDpiAwareAndCompact()
 void OverlayCanBeMovedSafely()
 {
     var handle = SingleByAutomationIdOrName(overlay, "RecordingOverlayDragSurface");
+    Equal("OnHeaderPointerPressed", SingleByAutomationIdOrName(overlay, "OverlayRoot").Attribute("PointerPressed")?.Value,
+        "Dragging must work on non-interactive areas outside the header.");
+    Contains("or ToggleSwitch", overlayCode, "Video switches cannot initiate a drag.");
     Equal("OnHeaderPointerPressed", handle.Attribute("PointerPressed")?.Value,
         "The full header must route pointer input to its guarded move handler.");
     Contains("IsLeftButtonPressed", overlayCode,

@@ -14,6 +14,7 @@ namespace {
 void PrintUsage() {
     std::cerr
         << "Usage:\n"
+        << "  Recorder.BridgeProbe.exe window <hwnd> <pid> <seconds> <new-output.mp4>\n"
         << "  Recorder.BridgeProbe.exe system <seconds> <output.wav> [endpoint-id]\n"
         << "  Recorder.BridgeProbe.exe mic <seconds> <output.wav> [endpoint-id]\n"
         << "  Recorder.BridgeProbe.exe process <pid> <seconds> <output.wav>\n"
@@ -115,6 +116,49 @@ int main(int argc, char** argv) {
     selected_options.struct_size = sizeof(selected_options);
     std::uint32_t seconds = 0;
 
+    if (mode_text == "window") {
+        RecorderNativeSelectedWindowAvStartOptions av{};
+        av.struct_size = sizeof(av);
+        std::uint32_t hwnd = 0;
+        if (argc != 6 || !ParsePositiveU32(argv[2], &hwnd) ||
+            !ParsePositiveU32(argv[3], &av.target_window_process_id) ||
+            !ParsePositiveU32(argv[4], &seconds) || seconds > 60 ||
+            !ReadProcessCreationTime100ns(av.target_window_process_id,
+                                         &av.target_window_process_creation_time_100ns)) {
+            PrintUsage();
+            return 64;
+        }
+        const std::string safety = std::string(argv[5]) + ".audio-safety.partial.mp4";
+        av.audio_output_path_utf8 = safety.c_str();
+        av.video_output_path_utf8 = argv[5];
+        av.target_window_handle = hwnd;
+        av.audio_source = RECORDER_NATIVE_SELECTED_AUDIO_SYSTEM_LOOPBACK;
+        av.video_width = 1280;
+        av.video_height = 720;
+        av.video_frame_rate = 15;
+        av.video_bitrate_bps = 2000000;
+        av.aac_bitrate_bps = 128000;
+        auto* bridge = recorder_native_create();
+        if (!bridge) return 1;
+        auto result = recorder_native_start_selected_window_av(bridge, &av);
+        if (result == RECORDER_NATIVE_OK) {
+            Sleep(seconds * 1000U);
+            const auto start = GetTickCount64();
+            result = recorder_native_stop(bridge);
+            std::cout << "stop_ms=" << GetTickCount64() - start << "\n";
+        }
+        if (result != RECORDER_NATIVE_OK) PrintFailure(bridge, "window", result);
+        RecorderNativeStats stats{};
+        stats.struct_size = sizeof(stats);
+        recorder_native_get_stats(bridge, &stats);
+        std::cout << "captured_window_frames=" << stats.captured_window_frames << "\n";
+        recorder_native_destroy(bridge);
+        if (result != RECORDER_NATIVE_OK) return 1;
+        const auto start = GetTickCount64();
+        result = recorder_native_validate_h264_aac_mp4(av.video_output_path_utf8);
+        std::cout << "validation_ms=" << GetTickCount64() - start << " result=" << result << "\n";
+        return result == RECORDER_NATIVE_OK && stats.captured_window_frames > 0 ? 0 : 1;
+    }
     if (mode_text == "system" || mode_text == "mic") {
         if (argc != 4 && argc != 5) {
             PrintUsage();

@@ -53,13 +53,14 @@ private:
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc != 2 && argc != 4) {
-        std::cerr << "Usage: Recorder.WgcCaptureProbe.exe <top-level-hwnd-in-decimal|--self-window|--self-window-sta> [--frames N]\n";
+    if (argc != 2 && argc != 4 && argc != 6) {
+        std::cerr << "Usage: Recorder.WgcCaptureProbe.Tool.exe <top-level-hwnd-in-decimal|--self-window|--self-window-sta> [--frames N [--timeout-ms N]]\n";
         return 64;
     }
     const std::string_view input(argv[1]);
     std::uint64_t required_frames = 0;
-    if (argc == 4) {
+    DWORD timeout_ms = 5'000;
+    if (argc >= 4) {
         if (std::string_view(argv[2]) != "--frames") {
             std::cerr << "Expected --frames N.\n";
             return 64;
@@ -68,6 +69,16 @@ int main(int argc, char** argv) {
         const auto parsed = std::from_chars(count.data(), count.data() + count.size(), required_frames, 10);
         if (parsed.ec != std::errc{} || parsed.ptr != count.data() + count.size() || required_frames == 0) {
             std::cerr << "Frame count must be a positive integer.\n";
+            return 64;
+        }
+    }
+    if (argc == 6) {
+        const std::string_view value(argv[5]);
+        const auto end = value.data() + value.size();
+        const auto parsed = std::from_chars(value.data(), end, timeout_ms);
+        if (std::string_view(argv[4]) != "--timeout-ms" || parsed.ec != std::errc{} ||
+            parsed.ptr != end || timeout_ms == 0 || timeout_ms == INFINITE) {
+            std::cerr << "Expected --timeout-ms with a positive finite millisecond count.\n";
             return 64;
         }
     }
@@ -99,7 +110,7 @@ int main(int argc, char** argv) {
     }
     const auto result = required_frames == 0
         ? recorder::video::ProbeWindowGraphicsCapture(window)
-        : recorder::video::ProbeWindowGraphicsCaptureFrames(window, required_frames, 5'000);
+        : recorder::video::ProbeWindowGraphicsCaptureFrames(window, required_frames, timeout_ms);
     std::cout << "status=" << recorder::video::WgcProbeStatusName(result.status)
               << " hresult=0x" << std::hex << static_cast<unsigned long>(result.hresult)
               << std::dec << " pid=" << result.process_id

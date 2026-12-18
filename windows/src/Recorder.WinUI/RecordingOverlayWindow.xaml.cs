@@ -285,7 +285,7 @@ public sealed partial class RecordingOverlayWindow : Window
 
     private void OnHeaderPointerPressed(object sender, PointerRoutedEventArgs e)
     {
-        if (!e.GetCurrentPoint(HeaderDragSurface).Properties.IsLeftButtonPressed ||
+        if (e.Handled || !e.GetCurrentPoint(OverlayRoot).Properties.IsLeftButtonPressed ||
             IsInteractiveHeaderElement(e.OriginalSource as DependencyObject))
         {
             return;
@@ -303,14 +303,14 @@ public sealed partial class RecordingOverlayWindow : Window
             WindowNative.GetWindowHandle(this),
             WmNcLButtonDown,
             HtCaption,
-            nint.Zero);
+            unchecked((int)GetMessagePos()));
     }
 
     private bool IsInteractiveHeaderElement(DependencyObject? source)
     {
-        for (var current = source; current is not null && current != HeaderDragSurface; current = VisualTreeHelper.GetParent(current))
+        for (var current = source; current is not null && current != OverlayRoot; current = VisualTreeHelper.GetParent(current))
         {
-            if (current is ButtonBase or Selector or Slider)
+            if (current is ButtonBase or Selector or Slider or ToggleSwitch or ComboBoxItem)
             {
                 return true;
             }
@@ -432,6 +432,9 @@ public sealed partial class RecordingOverlayWindow : Window
     [DllImport("user32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool ReleaseCapture();
+
+    [DllImport("user32.dll")]
+    private static extern uint GetMessagePos();
 
     [DllImport("user32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]

@@ -14,6 +14,9 @@
                     </VisualState.StateTriggers>
                     <VisualState.Setters>
                         <Setter Target="DetailPanel.(Grid.Row)" Value="1" />
+                        <Setter Target="LibraryColumn.Width" Value="*" />
+                        <Setter Target="PlayerColumn.Width" Value="0" />
+                        <Setter Target="LibraryLayout.ColumnSpacing" Value="0" />
                         <Setter Target="DetailPanel.(Grid.Column)" Value="0" />
                         <Setter Target="DetailsHeader.Orientation" Value="Vertical" />
                         <Setter Target="MetadataPanel.Orientation" Value="Vertical" />
@@ -62,14 +65,14 @@
         </Grid>
 
         <ScrollViewer Grid.Row="1" HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
-            <Grid Margin="24,0,24,28" RowSpacing="16" ColumnSpacing="16">
+            <Grid x:Name="LibraryLayout" Margin="24,0,24,28" RowSpacing="16" ColumnSpacing="16">
                 <Grid.RowDefinitions>
                     <RowDefinition Height="Auto" />
                     <RowDefinition Height="*" />
                 </Grid.RowDefinitions>
                 <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="420" />
-                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition x:Name="LibraryColumn" Width="420" />
+                    <ColumnDefinition x:Name="PlayerColumn" Width="*" />
                 </Grid.ColumnDefinitions>
 
                 <Border

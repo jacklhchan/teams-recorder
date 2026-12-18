@@ -381,6 +381,8 @@ void ControlsAreRoutedToTheirWorkspace()
         AssertDocumentContains(record, required);
 
     var recordings = WorkspaceDocument("RecordingLibraryView.xaml");
+    AssertDocumentContains(recordings, "LibraryColumn.Width");
+    AssertDocumentContains(recordings, "PlayerColumn.Width");
     foreach (var binding in new[] { "PlayCommand", "PauseCommand", "StopPlaybackCommand", "SkipBackward15Command", "SkipForward15Command", "PlaybackPositionSeconds, Mode=TwoWay", "PlaybackVolume, Mode=TwoWay", "SelectedPlaybackRate, Mode=TwoWay", "IsVideoPlaybackStageVisible", "IsAudioPlaybackStageVisible", "PlaybackPlayButton", "PlaybackPauseButton", "PlaybackStopButton", "LibraryLoadingText" })
         AssertDocumentContains(recordings, binding);
     _ = recordings.Descendants().Single(element => element.Name.LocalName == "MediaPlayerElement");
@@ -572,8 +574,16 @@ void OverlayCanBeMovedSafely()
     Equal("OnHeaderPointerPressed", SingleByAutomationIdOrName(overlay, "OverlayRoot").Attribute("PointerPressed")?.Value,
         "Dragging must work on non-interactive areas outside the header.");
     Contains("or ToggleSwitch", overlayCode, "Video switches cannot initiate a drag.");
-    Equal("OnHeaderPointerPressed", handle.Attribute("PointerPressed")?.Value,
-        "The full header must route pointer input to its guarded move handler.");
+    Equal("HeaderDragSurface", handle.Attribute(x + "Name")?.Value,
+        "The native caption must track the actual header.");
+    Contains("SetRegionRects(NonClientRegionKind.Caption", overlayCode,
+        "The caption must be ready before the first press.");
+    Contains("HeaderActions.TransformToVisual", overlayCode, "Keep buttons outside the caption.");
+    Contains("CompactChevron.Glyph", overlayCode, "Show the direction of expansion.");
+    Contains("ActionButton.Visibility = isFinalizing ?", overlayCode, "Keep Stop accessible in compact mode.");
+    DoesNotContain("ActionButton.AccessKey =", overlayCode, "Do not use translated labels as key tips.");
+    Contains("loadedPlaybackIdentity == target.Identity", viewModelCode, "Resume only the same media.");
+    Contains("seekTimer.IsRunning", viewModelCode, "Do not overwrite a pending scrub position.");
     Contains("IsLeftButtonPressed", overlayCode,
         "Only a primary-button drag may move the recording overlay.");
     Contains("WmNcLButtonDown", overlayCode,

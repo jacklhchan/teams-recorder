@@ -122,6 +122,10 @@
                                 Text="選取已完成的受管理錄音後，您可以明確選擇建立逐字稿或為既有逐字稿產生摘要。"
                                 TextWrapping="Wrap" />
                             <Grid ColumnSpacing="12" RowSpacing="10">
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="Auto" />
+                                </Grid.RowDefinitions>
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="*" />
                                     <ColumnDefinition Width="*" />

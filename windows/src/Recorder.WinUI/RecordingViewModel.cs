@@ -39,6 +39,8 @@ public sealed partial class RecordingViewModel : INotifyPropertyChanged, IRecord
     private readonly DispatcherQueue dispatcherQueue;
     private readonly DispatcherQueueTimer telemetryTimer;
     private readonly DispatcherQueueTimer playbackTimer;
+    private readonly DispatcherQueueTimer seekTimer;
+    private RecordingLibrarySessionIdentity? loadedPlaybackIdentity;
     private readonly DispatcherQueueTimer teamsLocalHeuristicTimer;
     private readonly DispatcherQueueTimer inputMuteTimer;
     private readonly DispatcherQueueTimer teamsMuteFollowTimer;
@@ -207,6 +209,10 @@ public sealed partial class RecordingViewModel : INotifyPropertyChanged, IRecord
         playbackTimer = dispatcherQueue.CreateTimer();
         playbackTimer.Interval = TimeSpan.FromMilliseconds(250);
         playbackTimer.Tick += (_, _) => UpdatePlaybackPosition();
+        seekTimer = dispatcherQueue.CreateTimer();
+        seekTimer.IsRepeating = false;
+        seekTimer.Interval = TimeSpan.FromMilliseconds(85);
+        seekTimer.Tick += (_, _) => SeekPlaybackToSeconds(PlaybackPositionSeconds);
         teamsLocalHeuristicTimer = dispatcherQueue.CreateTimer();
         teamsLocalHeuristicTimer.Interval = TimeSpan.FromSeconds(2);
         teamsLocalHeuristicTimer.Tick += OnTeamsLocalHeuristicTimerTick;
@@ -1479,7 +1485,13 @@ public sealed partial class RecordingViewModel : INotifyPropertyChanged, IRecord
             var clamped = Math.Clamp(value, 0d, Math.Max(0d, PlaybackDurationSeconds));
             if (SetProperty(ref playbackPositionSeconds, clamped) && !isUpdatingPlaybackPosition)
             {
-                SeekPlaybackToSeconds(clamped);
+                // Coalesce slider updates. A seek for every mouse movement
+                // makes the decoder chase outdated keyframes.
+                seekTimer.Stop();
+                seekTimer.Start();
+                OnPropertyChanged(nameof(PlaybackElapsedText));
+                OnPropertyChanged(nameof(PlaybackRemainingText));
+                OnPropertyChanged(nameof(PlaybackTimeReadout));
             }
         }
     }
@@ -1569,6 +1581,8 @@ public sealed partial class RecordingViewModel : INotifyPropertyChanged, IRecord
         mediaPlayer.MediaFailed += (_, args) => dispatcherQueue.TryEnqueue(() =>
         {
             playbackTimer.Stop();
+            seekTimer.Stop();
+            loadedPlaybackIdentity = null;
             PlaybackText = $"無法播放：{args.ErrorMessage}";
             ClearPlaybackTimeline();
             UpdateCommandStates();
@@ -2366,6 +2380,7 @@ public sealed partial class RecordingViewModel : INotifyPropertyChanged, IRecord
         CancelGemini();
         telemetryTimer.Stop();
         playbackTimer.Stop();
+        seekTimer.Stop();
         teamsLocalHeuristicTimer.Stop();
         inputMuteTimer.Stop();
         teamsMuteFollowTimer.Stop();
@@ -3431,6 +3446,16 @@ public sealed partial class RecordingViewModel : INotifyPropertyChanged, IRecord
         }
 
         var target = CaptureLibraryActionTarget(requireManaged: false);
+        // Resume the open player only. Every new source still passes the
+        // canonical session check and full media validation before attachment.
+        if (mediaPlayer.Source is not null && loadedPlaybackIdentity == target.Identity &&
+            mediaPlayer.PlaybackSession.PlaybackState == MediaPlaybackState.Paused)
+        {
+            mediaPlayer.Play();
+            PlaybackText = $"正在播放：{target.DisplayName}";
+            return;
+        }
+        PlaybackText = "正在驗證錄製檔案…";
         var item = await ResolveCanonicalLibraryActionAsync(target);
         // Selection is allowed to change while the filesystem is re-checked;
         // never attach a just-resolved old row to the newly selected stage.
@@ -3445,10 +3470,12 @@ public sealed partial class RecordingViewModel : INotifyPropertyChanged, IRecord
             return;
         }
 
-        if (!PathEquals(loadedPlaybackPath, item.MediaPath))
+        if (loadedPlaybackIdentity != target.Identity || mediaPlayer.Source is null)
         {
+            seekTimer.Stop();
             mediaPlayer.Source = MediaSource.CreateFromUri(new Uri(item.MediaPath, UriKind.Absolute));
             loadedPlaybackPath = item.MediaPath;
+            loadedPlaybackIdentity = target.Identity;
             ClearPlaybackTimeline();
         }
 
@@ -3467,6 +3494,7 @@ public sealed partial class RecordingViewModel : INotifyPropertyChanged, IRecord
 
     private Task StopPlaybackAsync() => RunOperationAsync(() =>
     {
+        seekTimer.Stop();
         mediaPlayer?.Pause();
         if (mediaPlayer is not null)
         {
@@ -4514,7 +4542,7 @@ public sealed partial class RecordingViewModel : INotifyPropertyChanged, IRecord
 
     private void UpdatePlaybackPosition()
     {
-        if (mediaPlayer is null)
+        if (mediaPlayer is null || seekTimer.IsRunning)
         {
             return;
         }
@@ -4566,6 +4594,7 @@ public sealed partial class RecordingViewModel : INotifyPropertyChanged, IRecord
 
     private void SeekPlaybackToSeconds(double seconds)
     {
+        seekTimer.Stop();
         if (!CanSeek || mediaPlayer is null)
         {
             return;
@@ -4580,7 +4609,7 @@ public sealed partial class RecordingViewModel : INotifyPropertyChanged, IRecord
 
     private void ResetPlaybackForSelectionChange(LibraryRecording? selected)
     {
-        if (selected is not null && PathEquals(loadedPlaybackPath, selected.MediaPath))
+        if (selected is not null && loadedPlaybackIdentity == selected.Identity)
         {
             return;
         }
@@ -4591,6 +4620,8 @@ public sealed partial class RecordingViewModel : INotifyPropertyChanged, IRecord
     private void ClearLoadedPlayback()
     {
         playbackTimer.Stop();
+        seekTimer.Stop();
+        loadedPlaybackIdentity = null;
         if (mediaPlayer is not null)
         {
             mediaPlayer.Pause();

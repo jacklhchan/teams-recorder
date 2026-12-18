@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using Microsoft.UI.Windowing;
+using Microsoft.UI.Input;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
@@ -21,7 +22,7 @@ public sealed partial class RecordingOverlayWindow : Window
     private const int DefaultHeightDips = 392;
     private const int MinimumWidthDips = 420;
     private const int MinimumHeightDips = 300;
-    private const int CompactWidthDips = 300;
+    private const int CompactWidthDips = 436;
     private const int CompactHeightDips = 64;
     private const int GwlExStyle = -20;
     private const nint WsExToolWindow = 0x00000080;
@@ -48,8 +49,6 @@ public sealed partial class RecordingOverlayWindow : Window
         InitializeComponent();
         isCompact = RecorderPreferences.Current.Compact;
         OverlayRoot.RequestedTheme = (ElementTheme)RecorderPreferences.Current.Theme;
-        OverlayRoot.PointerEntered += (_, _) => { hovering = true; OverlayRoot.Opacity = 1; };
-        OverlayRoot.PointerExited += (_, _) => hovering = false;
         _ = SetWindowDisplayAffinity(WindowNative.GetWindowHandle(this), 0x11);
 
         ResizeForCurrentDpi(resetToDefault: true);
@@ -71,6 +70,8 @@ public sealed partial class RecordingOverlayWindow : Window
         }
 
         ApplyNoActivateStyle();
+        captionSource = InputNonClientPointerSource.GetForWindowId(AppWindow.Id);
+        OverlayRoot.LayoutUpdated += UpdateCaption;
         AppWindow.Changed += OnAppWindowChanged;
         AppWindow.Closing += OnAppWindowClosing;
         indicatorTimer = DispatcherQueue.CreateTimer();
@@ -106,7 +107,6 @@ public sealed partial class RecordingOverlayWindow : Window
             ActionButton.Visibility = isFinalizing ? Visibility.Collapsed : Visibility.Visible;
             ActionButton.IsEnabled = !isFinalizing;
             ActionButton.Content = isRecording ? "停止錄音" : "取消";
-            ActionButton.AccessKey = isRecording ? "停止錄音" : "取消自動錄音";
             AutomationProperties.SetName(ActionButton, isRecording ? "停止錄音" : "取消自動錄音");
 
             SourcesPanel.Visibility = isRecording || isFinalizing ? Visibility.Visible : Visibility.Collapsed;
@@ -117,6 +117,15 @@ public sealed partial class RecordingOverlayWindow : Window
                     ? "同步輸入 Recorder 與虛擬麥克風"
                     : "輸入 Recorder；虛擬麥克風未就緒";
             MicrophoneIcon.Glyph = presentation.IsRecorderMicrophoneMuted ? "\uE74F" : "\uE720";
+            QuickMicIcon.Glyph = MicrophoneIcon.Glyph;
+            var paused = controls?.RecordingPaused == true;
+            QuickPauseIcon.Glyph = paused ? "\uE768" : "\uE769";
+            QuickPause.IsEnabled = controls is not null && isRecording;
+            QuickVideo.IsEnabled = isRecording && presentation.CanToggleTeamsWindowCapture;
+            VideoOffSlash.Visibility = presentation.IsTeamsWindowCaptureEnabled ? Visibility.Collapsed : Visibility.Visible;
+            Describe(QuickMute, presentation.IsRecorderMicrophoneMuted ? "取消錄音器靜音" : "將錄音器靜音");
+            Describe(QuickPause, paused ? "繼續錄製" : "暫停錄製");
+            Describe(QuickVideo, presentation.IsTeamsWindowCaptureEnabled ? "停止錄製 Teams 畫面" : "開始錄製 Teams 畫面");
             SystemWaveform.Value = presentation.SystemAudioLevelPercent;
             MicrophoneWaveform.Value = presentation.IsRecorderMicrophoneMuted ? 0 : presentation.MicrophoneLevelPercent;
             ToolTipService.SetToolTip(MicrophoneScopeText, presentation.VirtualMicrophoneStatus);
@@ -146,13 +155,13 @@ public sealed partial class RecordingOverlayWindow : Window
             isApplyingPresentation = false;
         }
 
-        if (isRecording)
+        if (isRecording && !indicatorTimer.IsRunning)
         {
             indicatorVisible = true;
             RecordingIndicator.Opacity = 1;
             indicatorTimer.Start();
         }
-        else
+        else if (!isRecording)
         {
             indicatorTimer.Stop();
             indicatorVisible = true;
@@ -162,12 +171,43 @@ public sealed partial class RecordingOverlayWindow : Window
 
     internal void ShowNonActivating()
     {
+        OverlayRoot.RequestedTheme = (ElementTheme)RecorderPreferences.Current.Theme;
+        if (isShown) return;
         var hwnd = WindowNative.GetWindowHandle(this);
-        _ = SetWindowPos(hwnd, HwndTopmost, 0, 0, 0, 0,
+        isShown = SetWindowPos(hwnd, HwndTopmost, 0, 0, 0, 0,
             SwpNoSize | SwpNoMove | SwpNoActivate | SwpShowWindow);
     }
 
-    private bool positionDirty, hovering;
+    private bool positionDirty;
+    private bool isShown;
+    private readonly InputNonClientPointerSource captionSource;
+    private RectInt32 lastCaption;
+
+    // Reserve the grip, status and elapsed time before the very first press.
+    // XAML still handles all buttons and the non-header drag fallback.
+    private void UpdateCaption(object? sender, object args)
+    {
+        if (isClosing || OverlayRoot.XamlRoot is not { } root || HeaderActions.ActualWidth <= 0) return;
+        var origin = HeaderActions.TransformToVisual(OverlayRoot).TransformPoint(default);
+        var header = HeaderDragSurface.TransformToVisual(OverlayRoot).TransformPoint(default);
+        var width = (int)Math.Floor((origin.X - 3) * root.RasterizationScale);
+        var height = (int)Math.Floor((header.Y + HeaderDragSurface.ActualHeight) * root.RasterizationScale);
+        if (width <= 0 || height <= 0 || (lastCaption.Width == width && lastCaption.Height == height)) return;
+        var caption = new RectInt32(0, 0, width, height);
+        captionSource.SetRegionRects(NonClientRegionKind.Caption, new[] { caption });
+        lastCaption = caption;
+    }
+
+    private static void Describe(Button button, string name)
+    {
+        if (AutomationProperties.GetName(button) == name) return;
+        AutomationProperties.SetName(button, name);
+        ToolTipService.SetToolTip(button, name);
+    }
+
+    private void OnQuickVideo(object sender, RoutedEventArgs args) =>
+        TeamsWindowCaptureToggleRequested?.Invoke(this,
+            new TeamsWindowCaptureToggleRequestedEventArgs(!TeamsWindowCaptureToggle.IsOn));
 
     private RecordingViewModel? controls;
     private async void OnPauseRecording(object sender, RoutedEventArgs args)
@@ -179,6 +219,7 @@ public sealed partial class RecordingOverlayWindow : Window
     {
         controls = owner;
         MuteRecorder.Command = owner.ToggleLocalMicrophoneMuteCommand;
+        QuickMute.Command = owner.ToggleLocalMicrophoneMuteCommand;
     }
 
     [DllImport("user32.dll")]
@@ -254,6 +295,7 @@ public sealed partial class RecordingOverlayWindow : Window
 
     internal void HideNonActivating()
     {
+        isShown = false;
         indicatorTimer.Stop();
         _ = ShowWindow(WindowNative.GetWindowHandle(this), SwHide);
     }
@@ -291,12 +333,7 @@ public sealed partial class RecordingOverlayWindow : Window
             return;
         }
 
-        // WS_EX_NOACTIVATE prevents reliable XAML pointer capture on this
-        // auxiliary window. Hand the complete header (not a tiny handle) to
-        // Windows' native caption move loop instead. Post rather than send the
-        // message so this routed pointer event can unwind before the modal
-        // native move loop begins; a synchronous SendMessage makes the header
-        // feel stuck while WinUI is still dispatching the press.
+        // Fallback for non-interactive areas below the native caption.
         e.Handled = true;
         _ = ReleaseCapture();
         _ = PostMessage(
@@ -327,6 +364,7 @@ public sealed partial class RecordingOverlayWindow : Window
             currentMode == RecordingOverlayMode.Recording,
             currentMode == RecordingOverlayMode.Finalizing);
         ResizeForCurrentDpi(resetToDefault: true);
+        SnapToWorkArea();
     }
 
     private void ApplyCompactVisibility(bool isRecording, bool isFinalizing)
@@ -335,10 +373,13 @@ public sealed partial class RecordingOverlayWindow : Window
         CountdownCard.Visibility = isCompact || isRecording || isFinalizing ? Visibility.Collapsed : Visibility.Visible;
         SourcesPanel.Visibility = isCompact || (!isRecording && !isFinalizing) ? Visibility.Collapsed : Visibility.Visible;
         ScreenCaptureCard.Visibility = isCompact || !isRecording ? Visibility.Collapsed : Visibility.Visible;
-        ActionButton.Visibility = isCompact || isFinalizing ? Visibility.Collapsed : Visibility.Visible;
-        CompactButton.Content = isCompact ? "□" : "—";
-        AutomationProperties.SetName(CompactButton, isCompact ? "還原錄音控制器" : "最小化錄音控制器");
-        ToolTipService.SetToolTip(CompactButton, isCompact ? "還原" : "最小化");
+        CompactControls.Visibility = isCompact && isRecording ? Visibility.Visible : Visibility.Collapsed;
+        ActionButton.Visibility = isFinalizing ? Visibility.Collapsed : Visibility.Visible;
+        ActionButton.MinWidth = isCompact ? 58 : 96;
+        if (isCompact && isRecording) ActionButton.Content = "停止";
+        if (!isCompact && isRecording) ActionButton.Content = "停止錄音";
+        CompactChevron.Glyph = isCompact ? "\uE70D" : "\uE70E";
+        Describe(CompactButton, isCompact ? "展開錄音控制器" : "收起錄音控制器");
     }
 
     private void OnTeamsWindowCaptureToggleToggled(object sender, RoutedEventArgs e)
@@ -375,6 +416,7 @@ public sealed partial class RecordingOverlayWindow : Window
     {
         if (isClosing)
         {
+            OverlayRoot.LayoutUpdated -= UpdateCaption;
             AppWindow.Changed -= OnAppWindowChanged;
             return;
         }
@@ -385,7 +427,6 @@ public sealed partial class RecordingOverlayWindow : Window
 
     private void OnIndicatorTimerTick(Microsoft.UI.Dispatching.DispatcherQueueTimer sender, object args)
     {
-        if (!hovering) OverlayRoot.Opacity = 0.80;
         if (positionDirty && (GetAsyncKeyState(1) & 0x8000) == 0)
         {
             SnapToWorkArea();

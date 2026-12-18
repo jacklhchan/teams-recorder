@@ -2,6 +2,23 @@ using TeamsRecorder.Windows.Application.Settings;
 
 internal static class RecorderAppSettingsTests
 {
+    public static void ManualMuteDefaultsAndUpgrade()
+    {
+        using var root = new TestRoot();
+        var path = Path.Combine(root.Path, "app-settings.json");
+        var store = new JsonRecorderAppSettingsStore(path);
+        if (!new RecorderAppSettings().MuteTeamsOnRecorderClick) throw new Exception("Fresh install must enable manual mute.");
+        foreach (var version in new[] { 1, 3, RecorderAppSettings.CurrentSchemaVersion })
+        {
+            File.WriteAllText(path, "{\"schemaVersion\":" + version + "}");
+            if (store.LoadAsync().GetAwaiter().GetResult()?.MuteTeamsOnRecorderClick != true)
+                throw new Exception("Missing setting did not default on.");
+        }
+        store.SaveAsync(new RecorderAppSettings { MuteTeamsOnRecorderClick = false }).GetAwaiter().GetResult();
+        if (store.LoadAsync().GetAwaiter().GetResult()?.MuteTeamsOnRecorderClick != false)
+            throw new Exception("Explicit disable must survive restart.");
+    }
+
     public static void RoundTripsPublicChoicesWithoutSecrets()
     {
         using var root = new TestRoot();

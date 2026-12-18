@@ -31,7 +31,7 @@ public sealed record RecorderAppSettings
     [JsonPropertyName("teamsAutomaticRecordingEnabled")] public bool TeamsAutomaticRecordingEnabled { get; init; }
     [JsonPropertyName("localTeamsHeuristicAutoStartEnabled")] public bool LocalTeamsHeuristicAutoStartEnabled { get; init; }
     [JsonPropertyName("followTeamsMuteEnabled")] public bool FollowTeamsMuteEnabled { get; init; }
-    [JsonPropertyName("muteTeamsOnRecorderClick")] public bool MuteTeamsOnRecorderClick { get; init; }
+    [JsonPropertyName("muteTeamsOnRecorderClick")] public bool MuteTeamsOnRecorderClick { get; init; } = true;
 
     public static RecorderAppSettings Validate(RecorderAppSettings value)
     {
@@ -55,7 +55,6 @@ public sealed record RecorderAppSettings
             // schema-v3 build. The separate read-only mute follower requires
             // fresh consent from a schema-v4 build.
             TeamsMuteSyncEnabled = false,
-            MuteTeamsOnRecorderClick = value.SchemaVersion == CurrentSchemaVersion && value.MuteTeamsOnRecorderClick,
             LocalTeamsHeuristicAutoStartEnabled = value.SchemaVersion >= 3 &&
                 value.LocalTeamsHeuristicAutoStartEnabled,
             TeamsAutomaticRecordingEnabled = value.SchemaVersion >= 3 &&

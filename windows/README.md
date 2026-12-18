@@ -5,7 +5,7 @@
 ### Optional Teams mute request (Windows preview)
 
 Settings offers two independent directions. The read-only follower observes Teams.
-The second option, off by default, requests mute when you manually mute Recorder
+The second option, on by default, requests mute when you manually mute Recorder
 from the dashboard or overlay. Local unmute, keyboard shortcuts, automatic state
 changes and recorderctl never send a Teams command. The request requires one
 verified Teams window with an enabled English “Mute mic” button. Check the Teams

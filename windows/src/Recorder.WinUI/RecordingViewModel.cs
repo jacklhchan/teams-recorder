@@ -143,7 +143,7 @@ public sealed partial class RecordingViewModel : INotifyPropertyChanged, IRecord
     private readonly ITeamsMuteFollowProbe teamsMuteFollowProbe = new WindowsTeamsMuteFollowProbe();
     private bool isTeamsMuteFollowRefreshInProgress;
     private bool isFollowTeamsMuteEnabled;
-    private bool muteTeamsOnRecorderClick;
+    private bool muteTeamsOnRecorderClick = true;
     private int muteRequestRevision;
     private string muteRequestStatus = string.Empty;
     public string MuteRequestStatus
@@ -2111,6 +2111,7 @@ public sealed partial class RecordingViewModel : INotifyPropertyChanged, IRecord
         try
         {
             pendingAppSettings = await appSettingsStore.LoadAsync();
+            MuteTeamsOnRecorderClick = pendingAppSettings?.MuteTeamsOnRecorderClick ?? true;
             pendingSelectedApplicationExecutable = pendingAppSettings?.SelectedApplicationExecutable;
             restoreTeamsAutomaticRecordingAfterInitialization = pendingAppSettings?.LocalTeamsHeuristicAutoStartEnabled == true;
             if (!string.IsNullOrWhiteSpace(pendingAppSettings?.OutputFolder))
@@ -2126,6 +2127,7 @@ public sealed partial class RecordingViewModel : INotifyPropertyChanged, IRecord
             // Its detailed content (including the user's local folder) is intentionally
             // not surfaced in the UI or diagnostic status.
             pendingAppSettings = null;
+            MuteTeamsOnRecorderClick = false;
             pendingSelectedApplicationExecutable = null;
             restoreTeamsAutomaticRecordingAfterInitialization = false;
             StatusText = "無法還原先前的應用程式設定；將使用安全預設值。";
@@ -2167,7 +2169,6 @@ public sealed partial class RecordingViewModel : INotifyPropertyChanged, IRecord
                 : $"正在尋找已儲存的應用程式 {pendingSelectedApplicationExecutable}。";
         }
         IsFollowTeamsMuteEnabled = saved.FollowTeamsMuteEnabled;
-        MuteTeamsOnRecorderClick = saved.MuteTeamsOnRecorderClick;
         StatusText = "已還原本機錄音設定。";
     }
 

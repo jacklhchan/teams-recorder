@@ -154,6 +154,7 @@ var tests = new (string Name, Action Run)[]
     ,("Teams mute remains independent from Recorder manual mute", InputMuteTests.TeamsMuteIsIndependentAndNeverClearsManualMute)
     ,("exact Teams mute action names map to Recorder mute", TeamsMuteFollowTests.ExactTeamsActionNamesMapToRecorderMute)
     ,("manual Teams mute sends once and confirms the same target", TeamsMuteFollowTests.ManualMuteIsOneWay)
+    ,("manual Teams mute defaults on for new installs and upgrades and preserves opt-out", RecorderAppSettingsTests.ManualMuteDefaultsAndUpgrade)
     ,("missing Teams controls stay unmuted while ambiguity fails closed", TeamsMuteFollowTests.MissingControlMeansNotInCallButAmbiguityFailsClosed)
     ,("virtual microphone accepts the trusted endpoint", VirtualMicCapabilityTests.TrustedCaptureEndpointIsAvailable)
     ,("virtual microphone rejects a missing trusted endpoint", VirtualMicCapabilityTests.MissingTrustedIdentityFailsClosed)

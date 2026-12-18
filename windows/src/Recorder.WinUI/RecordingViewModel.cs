@@ -967,6 +967,7 @@ public sealed partial class RecordingViewModel : INotifyPropertyChanged, IRecord
             {
                 librarySelectionGeneration++;
                 RefreshGeminiCommands();
+                _ = RestoreGeminiSummaryAsync(value);
                 PlaybackText = value is null
                     ? "請從錄音庫選取有效的 MP4 或舊版 M4A 檔案。"
                     : $"已選取：{value.DisplayName}";

@@ -45,6 +45,23 @@ public sealed partial class RecordingViewModel
             ? summary
             : null;
 
+    private async Task RestoreGeminiSummaryAsync(LibraryRecording? item)
+    {
+        if (item is null || geminiSummariesBySession.ContainsKey(item.Identity)) return;
+        try
+        {
+            var summary = await Task.Run(() => GeminiSummaryStore.FindSummary(item.Identity, SummaryDirectory));
+            if (summary != null && !isShuttingDown && SelectedLibraryItem?.Identity == item.Identity &&
+                geminiSummariesBySession.TryAdd(item.Identity, summary))
+                OnPropertyChanged(nameof(GeminiSummaryVisibility));
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            if (SelectedLibraryItem?.Identity == item.Identity && geminiCancellation == null)
+                GeminiStatus = "未能讀取文件資料夾內的 Gemini 摘要。";
+        }
+    }
+
     private void RefreshGeminiCommands()
     {
         OnPropertyChanged(nameof(CanSendToGemini));
@@ -175,10 +192,13 @@ public sealed partial class RecordingViewModel
                     attached = true;
                     GeminiStatus = $"{message} · {title}";
                 });
-            receivedSummary = $"{title}{Environment.NewLine}{Environment.NewLine}{notes}";
-            geminiSummariesBySession[target.Identity] = receivedSummary;
-            var path = Path.Combine(SummaryDirectory, $"summary-{DateTime.Now:yyyyMMdd-HHmmss}-{id[..10]}.txt");
-            await File.WriteAllTextAsync(path, receivedSummary);
+            receivedSummary = $"{title.ReplaceLineEndings(" ")}{Environment.NewLine}{Environment.NewLine}{notes}";
+            geminiSummariesBySession[target.Identity] = notes.Trim();
+            var path = Path.Combine(SummaryDirectory,
+                $"summary-{DateTime.Now:yyyyMMdd-HHmmssfff}-{id[..10]}-{GeminiSummaryStore.SummaryKey(target.Identity)}.txt");
+            var pending = path + ".pending";
+            await File.WriteAllTextAsync(pending, receivedSummary);
+            File.Move(pending, path);
             GeminiStatus = $"已儲存{languageLabel} · {title}";
             if (remember != null)
             {

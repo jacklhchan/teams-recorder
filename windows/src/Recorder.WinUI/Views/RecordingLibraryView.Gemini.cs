@@ -40,8 +40,19 @@ public sealed partial class RecordingLibraryView
         await new ContentDialog
         {
             XamlRoot = XamlRoot, Title = "會議摘要", CloseButtonText = "關閉",
-            Content = new TextBox { Text = text, IsReadOnly = true, TextWrapping = TextWrapping.Wrap,
-                AcceptsReturn = true, MaxHeight = 420 }
+            Content = new ScrollViewer
+            {
+                MaxHeight = 420,
+                HorizontalScrollMode = ScrollMode.Disabled,
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                Content = new TextBlock
+                {
+                    Text = text.ReplaceLineEndings("\n").Trim(),
+                    TextWrapping = TextWrapping.Wrap,
+                    IsTextSelectionEnabled = true
+                }
+            }
         }.ShowAsync();
     }
 }

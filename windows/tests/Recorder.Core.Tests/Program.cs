@@ -1,4 +1,5 @@
 using Recorder.Core;
+using TeamsRecorder.Windows.Application.Library;
 using TeamsRecorder.Windows.Application;
 
 if (args is ["--check-exports", var ffmpeg, var source])
@@ -12,6 +13,24 @@ if (args is ["--check-exports", var ffmpeg, var source])
 
 var tests = new (string Name, Action Run)[]
 {
+    ("Gemini summary survives restart and metadata edits without leaking across recordings", () =>
+    {
+        var temp = Directory.CreateTempSubdirectory("gemini-summary-test-");
+        try
+        {
+            const string folder = "meeting-20261218-010101001";
+            var id = new RecordingLibrarySessionIdentity(folder, Path.Combine(folder, "recording.mp4"), 100, 1, 2, null, true);
+            var other = id with { FolderPath = "meeting-20261218-010101002", MediaPath = "other.mp4" };
+            string? Read(RecordingLibrarySessionIdentity identity) => GeminiSummaryStore.FindSummary(identity, temp.FullName);
+            File.WriteAllText(Path.Combine(temp.FullName, "summary-20261218-100000-0123456789.txt"), folder + "\r\n\r\nBody\r\nDetails");
+            if (Read(id) != "Body\r\nDetails" || Read(other) != null) throw new Exception("Legacy restore");
+            var name = $"summary-20261218-110000000-0123456789-{GeminiSummaryStore.SummaryKey(id)}.txt";
+            File.WriteAllText(Path.Combine(temp.FullName, name), "Title\n\nNew body");
+            if (Read(id with { MetadataLastWriteUtcTicks = 42 }) != "New body" || Read(other) != null)
+                throw new Exception("Linked restore");
+        }
+        finally { temp.Delete(true); }
+    }),
     ("recording profile and capacity", RecordingProtectionTests.Profile),
     ("manual takeover and short sound filtering", RecordingProtectionTests.Meeting),
     ("storage policy uses exact thresholds", StoragePolicyUsesExactThresholds),

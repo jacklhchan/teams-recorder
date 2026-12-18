@@ -43,6 +43,7 @@ public sealed partial class RecordingOverlayWindow : Window
     private WriteableBitmap? thumbnail;
     private Recorder.Core.VideoCaptureTarget? previewTarget;
     private bool previewVisible;
+    private bool muteResultVisible;
     private bool indicatorVisible = true;
 
     [DllImport("Recorder.NativeBridge.dll", EntryPoint = "recorder_copy_video_preview")]
@@ -159,7 +160,17 @@ public sealed partial class RecordingOverlayWindow : Window
             if (controls?.MuteTeamsOnRecorderClick == true)
                 MicrophoneScopeText.Text = "按靜音同步 Teams";
             MuteResult.Text = controls?.MuteRequestStatus ?? string.Empty;
-            MuteResult.Visibility = isRecording && MuteResult.Text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+            var showMuteResult = isRecording && MuteResult.Text.Length > 0;
+            MuteResult.Visibility = showMuteResult ? Visibility.Visible : Visibility.Collapsed;
+            if (muteResultVisible != showMuteResult)
+            {
+                muteResultVisible = showMuteResult;
+                if (!isCompact)
+                {
+                    ResizeForCurrentDpi(resetToDefault: false);
+                    SnapToWorkArea();
+                }
+            }
             MicrophoneIcon.Glyph = presentation.IsRecorderMicrophoneMuted ? "\uE74F" : "\uE720";
             QuickMicIcon.Glyph = MicrophoneIcon.Glyph;
             var paused = controls?.RecordingPaused == true;
@@ -321,8 +332,14 @@ public sealed partial class RecordingOverlayWindow : Window
             dpi = 96;
         }
 
+        var extraDips = (previewVisible ? 133 : 0) + (muteResultVisible ? 26 : 0);
         var width = ScaleForDpi(isCompact ? CompactWidthDips : DefaultWidthDips, dpi);
-        var height = ScaleForDpi(isCompact ? CompactHeightDips : DefaultHeightDips + (previewVisible ? 133 : 0), dpi);
+        var height = ScaleForDpi(isCompact ? CompactHeightDips : DefaultHeightDips + extraDips, dpi);
+        var workArea = DisplayArea.GetFromWindowId(AppWindow.Id, DisplayAreaFallback.Nearest).WorkArea;
+        if (workArea.Height > 48)
+        {
+            height = Math.Min(height, workArea.Height - 24);
+        }
 
         if (AppWindow.Size.Width == width && AppWindow.Size.Height == height)
         {

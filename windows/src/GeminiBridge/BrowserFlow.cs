@@ -23,7 +23,9 @@ sealed class BrowserFlow(IPage page)
             var reply = replies.Nth(i);
             if (!await reply.IsVisibleAsync()) continue;
             var text = await reply.InnerTextAsync(new() { Timeout = 3000 });
-            var end = Regex.Match(text, @"(?m)^[\t \u200B]*" + Regex.Escape(marker) + @"[\t \r\u200B]*$");
+            var end = Regex.Match(text,
+                @"(?m)(?:^|[\t \u200B]+)[`*""']*" + Regex.Escape(marker) + @"[`*""'。．.!！]*[\t \r\u200B]*$",
+                RegexOptions.CultureInvariant);
             if (!end.Success) continue;
             var summary = Regex.Replace(text[..end.Index],
                 @"(?m)^[ \t]*meeting-[a-f0-9]{10}\.mp3[ \t]*\r?\n?", "").Trim();

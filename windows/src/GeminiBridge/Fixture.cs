@@ -44,7 +44,7 @@ static class Fixture
               setTimeout(() => {
                 response.firstChild.innerText = 'Summary ready';
                 const end = document.createElement('div');
-                end.innerText = 'meeting-0123456789.mp3\n' + prompt.match(/END-[a-f0-9]+/)[0] + '\nCopy response';
+                end.innerText = 'meeting-0123456789.mp3\n' + (split ? '**' + prompt.match(/END-[a-f0-9]+/)[0] + '**。' : prompt.match(/END-[a-f0-9]+/)[0]) + '\nCopy response';
                 response.append(end);
               }, 1500);
             };

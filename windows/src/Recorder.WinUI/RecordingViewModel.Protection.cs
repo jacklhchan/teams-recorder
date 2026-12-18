@@ -50,6 +50,7 @@ public sealed partial class RecordingViewModel
             var result = nativeRecorderBridge.SetRecordingPaused(!RecordingPaused);
             if (!result.IsSuccess) { ErrorText = "無法切換暫停狀態。"; return; }
             RecordingPaused = !RecordingPaused;
+            OnPropertyChanged(nameof(RecordingPaused));
             if (RecordingPaused)
             {
                 restoreWindow = isTeamsWindowCaptureEnabled ? activeTeamsVideoTarget : null;
@@ -74,10 +75,19 @@ public sealed partial class RecordingViewModel
             heardAudio = false;
             silenceStart = frozenStart = null;
         }
-        if (!recording) { RecordingPaused = false; restoreWindow = null; }
+        if (!recording)
+        {
+            if (RecordingPaused)
+            {
+                RecordingPaused = false;
+                OnPropertyChanged(nameof(RecordingPaused));
+            }
+            restoreWindow = null;
+        }
         if (!recording && !protecting) return;
-        // Renew the idle timer on telemetry ticks. No persistent power policy.
-        if (recording) SetThreadExecutionState(1);
+        // Renew the idle timer on telemetry ticks. Keep the display awake while
+        // exact-window WGC capture is active so lock/sleep does not freeze video.
+        if (recording) SetThreadExecutionState(isTeamsWindowCaptureEnabled ? 3u : 1u);
         var stats = snapshot.Stats;
         long now = Environment.TickCount64;
         bool sound = stats.PrimaryLevelRms > .0001 || stats.MicrophoneLevelRms > .0001;

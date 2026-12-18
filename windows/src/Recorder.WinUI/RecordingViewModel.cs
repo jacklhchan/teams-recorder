@@ -2796,18 +2796,38 @@ public sealed partial class RecordingViewModel : INotifyPropertyChanged, IRecord
 
     private async Task ToggleLocalMicrophoneMuteAsync()
     {
+        var revision = Interlocked.Increment(ref muteRequestRevision);
         var muted = !recorderMicrophoneMute.IsLocalMuted;
         recorderMicrophoneMute.SetLocalMuted(muted);
         if (!MuteTeamsOnRecorderClick) return;
         if (!muted)
         {
             MuteRequestStatus = "只解除錄音器的本機靜音，Teams 狀態不變。";
+            NotifyRecordingOverlayStateChanged();
             return;
         }
-        var revision = Volatile.Read(ref muteRequestRevision);
+        var hasLiveMicrophoneRecording =
+            snapshot.State == RecordingCoordinatorState.Recording &&
+            recordingLifecycle is not null &&
+            recordingLifecycle.Snapshot.Generation == snapshot.Generation &&
+            recordingLifecycle.Snapshot.State == RecordingCoordinatorState.Recording &&
+            snapshot.Request is NativeMixedRecordingRequest { IncludesMicrophone: true } or
+                NativeSelectedAudioRequest { IncludesMicrophone: true } or
+                NativeSelectedWindowAvRequest { MicrophoneEndpointId.Length: > 0 };
+        if (!hasLiveMicrophoneRecording)
+        {
+            MuteRequestStatus = "已切換錄音器本機靜音；未進行麥克風錄音時不會操作 Teams。";
+            NotifyRecordingOverlayStateChanged();
+            return;
+        }
         MuteRequestStatus = "錄音器已靜音，正在確認 Teams 狀態…";
+        NotifyRecordingOverlayStateChanged();
+        var lifecycle = recordingLifecycle!;
+        var generation = snapshot.Generation;
         var result = await Task.Run(() => TeamsMuteRequest.Send(() =>
-            revision == Volatile.Read(ref muteRequestRevision) && recorderMicrophoneMute.IsLocalMuted));
+            revision == Volatile.Read(ref muteRequestRevision) && recorderMicrophoneMute.IsLocalMuted &&
+            lifecycle.Snapshot is { State: RecordingCoordinatorState.Recording } current &&
+            current.Generation == generation));
         if (revision != Volatile.Read(ref muteRequestRevision)) return;
         MuteRequestStatus = result switch
         {

@@ -1,12 +1,14 @@
 using System.Diagnostics;
 using Microsoft.Playwright;
 using Microsoft.UI.Xaml;
+using TeamsRecorder.Windows.Application.Library;
 
 namespace TeamsRecorder.Windows.WinUI;
 
 public sealed partial class RecordingViewModel
 {
     private const string ConsentFile = "gemini-approved-account-v1";
+    private const string LanguageFile = "gemini-summary-language-v1";
     private static readonly string GeminiProfile = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Teams Recorder", "GeminiProfile");
     private static readonly string SummaryDirectory = Path.Combine(
@@ -14,13 +16,15 @@ public sealed partial class RecordingViewModel
     private static string EdgeExecutable => new[] { Environment.SpecialFolder.ProgramFilesX86,
         Environment.SpecialFolder.ProgramFiles, Environment.SpecialFolder.LocalApplicationData }
         .Select(dir => Path.Combine(Environment.GetFolderPath(dir), "Microsoft", "Edge", "Application", "msedge.exe"))
-        .FirstOrDefault(File.Exists) ?? throw new InvalidOperationException("Install Microsoft Edge to use Gemini.");
+        .FirstOrDefault(File.Exists) ?? throw new InvalidOperationException("請先安裝 Microsoft Edge 才能使用 Gemini 摘要。");
 
     private CancellationTokenSource? geminiCancellation;
     private IBrowserContext? geminiSession;
     private string? approvedAccount = RecorderPreferences.Load<string>(ConsentFile);
-    private string? lastSummary;
-    private string geminiStatus = "English summary · Audio only · First time? Select Options to sign in.";
+    private string geminiSummaryLanguage = RecorderPreferences.Load<string>(LanguageFile) == "en" ? "en" : "zh-HK";
+    private readonly Dictionary<RecordingLibrarySessionIdentity, string> geminiSummariesBySession = [];
+    private string geminiStatus = (RecorderPreferences.Load<string>(LanguageFile) == "en" ? "英文摘要" : "繁體中文摘要") +
+        " · 僅上傳音訊 · 首次使用請先按「選項」登入 Gemini。";
 
     public string GeminiStatus
     {
@@ -28,25 +32,44 @@ public sealed partial class RecordingViewModel
         private set => SetProperty(ref geminiStatus, value);
     }
 
+    public string GeminiSummaryLanguage => geminiSummaryLanguage;
+    public string GeminiSummaryLanguageLabel => geminiSummaryLanguage == "en" ? "英文摘要" : "繁體中文摘要";
+
     public bool CanSendToGemini => !isShuttingDown && geminiCancellation == null &&
         SelectedLibraryItem is { IsPlayable: true };
     public Visibility GeminiStopVisibility => geminiCancellation == null ? Visibility.Collapsed : Visibility.Visible;
-    public Visibility GeminiSummaryVisibility => lastSummary == null ? Visibility.Collapsed : Visibility.Visible;
-    internal string? LastGeminiSummary => lastSummary;
+    public Visibility GeminiSummaryVisibility => LastGeminiSummary == null ? Visibility.Collapsed : Visibility.Visible;
+    internal string? LastGeminiSummary =>
+        SelectedLibraryItem is { Identity: var identity } &&
+        geminiSummariesBySession.TryGetValue(identity, out var summary)
+            ? summary
+            : null;
 
     private void RefreshGeminiCommands()
     {
         OnPropertyChanged(nameof(CanSendToGemini));
         OnPropertyChanged(nameof(GeminiStopVisibility));
         OnPropertyChanged(nameof(GeminiSummaryVisibility));
+        OnPropertyChanged(nameof(GeminiSummaryLanguage));
+        OnPropertyChanged(nameof(GeminiSummaryLanguageLabel));
+    }
+
+    internal void SetGeminiSummaryLanguage(string language)
+    {
+        var normalized = language == "en" ? "en" : "zh-HK";
+        if (geminiSummaryLanguage == normalized) return;
+        geminiSummaryLanguage = normalized;
+        _ = RecorderPreferences.Save(LanguageFile, normalized);
+        GeminiStatus = $"{GeminiSummaryLanguageLabel} · 僅上傳音訊。";
+        RefreshGeminiCommands();
     }
 
     internal void ForgetGeminiAccount()
     {
         approvedAccount = null;
         GeminiStatus = RecorderPreferences.Save(ConsentFile, "")
-            ? "You’ll be asked to confirm the account before each upload."
-            : "Confirmation enabled for this session only. Could not update settings on disk.";
+            ? "已重設：之後每次上傳前都會再次請您確認 Google 帳戶。"
+            : "僅於本次工作階段啟用每次確認，未能寫入本機設定。";
     }
 
     internal void OpenGemini(bool folder)
@@ -66,9 +89,9 @@ public sealed partial class RecordingViewModel
             start.ArgumentList.Add("--disable-background-mode");
             start.ArgumentList.Add(BrowserFlow.Home);
             Process.Start(start);
-            GeminiStatus = "Sign in with your Google account, then close that Edge window before sending.";
+            GeminiStatus = "請於專用 Edge 視窗登入 Google 帳戶，登入後關閉該視窗再傳送。";
         }
-        catch (Exception) { GeminiStatus = folder ? "Could not open Documents → GeminiBridge." : "Could not open Microsoft Edge."; }
+        catch (Exception) { GeminiStatus = folder ? "無法開啟「文件 → GeminiBridge」資料夾。" : "無法啟動 Microsoft Edge。"; }
     }
 
     internal void CancelGemini()
@@ -92,18 +115,20 @@ public sealed partial class RecordingViewModel
             return;
         }
         var target = CaptureLibraryActionTarget(requireManaged: false);
+        var language = geminiSummaryLanguage;
+        var languageLabel = language == "en" ? "英文摘要" : "繁體中文摘要";
         using var cancellation = new CancellationTokenSource();
         var token = cancellation.Token;
         geminiCancellation = cancellation;
-        lastSummary = null;
         RefreshGeminiCommands();
         DirectoryInfo? temp = null;
         bool attached = false;
         string title = target.DisplayName;
         string? remember = null;
+        string? receivedSummary = null;
         try
         {
-            GeminiStatus = $"Preparing audio locally · {title}";
+            GeminiStatus = $"正在本機準備音訊 · {title}";
             var item = await ResolveCanonicalLibraryActionAsync(target);
             if (!IsCurrentLibraryActionTarget(target)) throw new OperationCanceledException();
             token.ThrowIfCancellationRequested();
@@ -114,12 +139,12 @@ public sealed partial class RecordingViewModel
             using (var guard = File.Open(item.MediaPath, FileMode.Open, FileAccess.Read, FileShare.Read))
             {
                 if (guard.Length != item.MediaBytes || File.GetAttributes(item.MediaPath).HasFlag(FileAttributes.ReparsePoint))
-                    throw new InvalidOperationException("The recording changed. Refresh the library and try again.");
+                    throw new InvalidOperationException("錄音檔案已變更，請重新整理錄音庫後再試。");
                 await Task.Run(() => WindowsAudio.ConvertAudio(item.MediaPath, audio, token), token);
             }
             token.ThrowIfCancellationRequested();
             if (!IsCurrentLibraryActionTarget(target)) throw new OperationCanceledException();
-            GeminiStatus = $"Checking your Gemini account · {title}";
+            GeminiStatus = $"正在確認 Gemini 帳戶 · {title}";
             using var playwright = await Playwright.CreateAsync();
             token.ThrowIfCancellationRequested();
             await using var browser = await playwright.Chromium.LaunchPersistentContextAsync(GeminiProfile, new()
@@ -137,50 +162,51 @@ public sealed partial class RecordingViewModel
                 if (token.IsCancellationRequested || !IsCurrentLibraryActionTarget(target)) return false;
                 if (AccountConsent.Matches(approvedAccount, label)) return true;
                 var key = AccountConsent.Fingerprint(label);
-                GeminiStatus = $"Confirm the upload in Teams Recorder · {title}";
+                GeminiStatus = $"請在 Teams Recorder 確認上傳 · {title}";
                 var decision = await confirm(title, label, key != null);
                 if (!decision.Send || token.IsCancellationRequested || !IsCurrentLibraryActionTarget(target)) return false;
                 if (decision.Remember) remember = key;
                 return true;
             }
-            string notes = await flow.Send(audio, MeetingPrompt.Build(), approve: Approve, token: token,
+            string notes = await flow.Send(audio, MeetingPrompt.Build("summary", language), approve: Approve, token: token,
                 report: message =>
                 {
                     if (!attached && !IsCurrentLibraryActionTarget(target)) throw new OperationCanceledException();
                     attached = true;
                     GeminiStatus = $"{message} · {title}";
                 });
-            lastSummary = $"{title}{Environment.NewLine}{Environment.NewLine}{notes}";
+            receivedSummary = $"{title}{Environment.NewLine}{Environment.NewLine}{notes}";
+            geminiSummariesBySession[target.Identity] = receivedSummary;
             var path = Path.Combine(SummaryDirectory, $"summary-{DateTime.Now:yyyyMMdd-HHmmss}-{id[..10]}.txt");
-            await File.WriteAllTextAsync(path, lastSummary);
-            GeminiStatus = $"Saved English summary · {title}";
+            await File.WriteAllTextAsync(path, receivedSummary);
+            GeminiStatus = $"已儲存{languageLabel} · {title}";
             if (remember != null)
             {
                 if (RecorderPreferences.Save(ConsentFile, remember))
                 {
                     approvedAccount = remember;
-                    GeminiStatus += " · One-click sending enabled";
+                    GeminiStatus += " · 已啟用單鍵傳送";
                 }
-                else GeminiStatus += " · Could not save one-click preference";
+                else GeminiStatus += " · 未能儲存單鍵傳送偏好";
             }
         }
-        catch (Exception) when (lastSummary != null)
-        { GeminiStatus = "Summary received. Use View summary to copy it if saving failed."; }
+        catch (Exception) when (receivedSummary != null)
+        { GeminiStatus = "已收到摘要，但寫入檔案失敗；請按「檢視摘要」複製內容。"; }
         catch (Exception) when (attached)
-        { GeminiStatus = $"Check Gemini history before retrying. The audio may already have been sent · {title}"; }
+        { GeminiStatus = $"重試前請先檢查 Gemini 對話紀錄，音訊可能已經上傳 · {title}"; }
         catch (Exception ex) when (token.IsCancellationRequested || ex is OperationCanceledException)
-        { GeminiStatus = "Cancelled before upload."; }
+        { GeminiStatus = "已在上傳前取消。"; }
         catch (InvalidOperationException ex) { GeminiStatus = ex.Message; }
         catch (Exception ex) when (ex is PlaywrightException or TimeoutException)
-        { GeminiStatus = "Close the dedicated Edge window, then use Options to check your Gemini sign-in."; }
+        { GeminiStatus = "請先關閉專用的 Edge 視窗，再透過「選項」確認 Gemini 登入狀態。"; }
         catch (Exception)
-        { GeminiStatus = "Check that the recording is playable and Documents is writable. Nothing was uploaded."; }
+        { GeminiStatus = "請確認錄音可正常播放且「文件」資料夾可寫入。未上傳任何檔案。"; }
         finally
         {
             geminiSession = null;
             geminiCancellation = null;
             try { temp?.Delete(true); }
-            catch (Exception) { GeminiStatus += $" Remove temporary audio in {temp?.FullName}."; }
+            catch (Exception) { GeminiStatus += $" 請手動清除暫存音訊：{temp?.FullName}"; }
             RefreshGeminiCommands();
         }
     }

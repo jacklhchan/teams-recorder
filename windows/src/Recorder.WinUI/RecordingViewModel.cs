@@ -143,6 +143,25 @@ public sealed partial class RecordingViewModel : INotifyPropertyChanged, IRecord
     private readonly ITeamsMuteFollowProbe teamsMuteFollowProbe = new WindowsTeamsMuteFollowProbe();
     private bool isTeamsMuteFollowRefreshInProgress;
     private bool isFollowTeamsMuteEnabled;
+    private bool muteTeamsOnRecorderClick;
+    private int muteRequestRevision;
+    private string muteRequestStatus = string.Empty;
+    public string MuteRequestStatus
+    {
+        get => muteRequestStatus;
+        private set => SetProperty(ref muteRequestStatus, value);
+    }
+    public bool MuteTeamsOnRecorderClick
+    {
+        get => muteTeamsOnRecorderClick;
+        set
+        {
+            if (!SetProperty(ref muteTeamsOnRecorderClick, value)) return;
+            Interlocked.Increment(ref muteRequestRevision);
+            MuteRequestStatus = string.Empty;
+            PersistAppSettingsInBackground();
+        }
+    }
     private int teamsMuteFollowRevision;
     private TeamsMuteFollowObservation teamsMuteFollowObservation = TeamsMuteFollowObservation.NotInCall;
     private TeamsAutomaticRecordingController? teamsAutomaticRecorder;
@@ -2148,6 +2167,7 @@ public sealed partial class RecordingViewModel : INotifyPropertyChanged, IRecord
                 : $"正在尋找已儲存的應用程式 {pendingSelectedApplicationExecutable}。";
         }
         IsFollowTeamsMuteEnabled = saved.FollowTeamsMuteEnabled;
+        MuteTeamsOnRecorderClick = saved.MuteTeamsOnRecorderClick;
         StatusText = "已還原本機錄音設定。";
     }
 
@@ -2188,6 +2208,7 @@ public sealed partial class RecordingViewModel : INotifyPropertyChanged, IRecord
         TeamsAutomaticRecordingEnabled = IsLocalHeuristicAutoStartEnabled,
         LocalTeamsHeuristicAutoStartEnabled = IsLocalHeuristicAutoStartEnabled,
         FollowTeamsMuteEnabled = IsFollowTeamsMuteEnabled,
+            MuteTeamsOnRecorderClick = MuteTeamsOnRecorderClick,
     };
 
     private void PersistAppSettingsInBackground()
@@ -2377,6 +2398,7 @@ public sealed partial class RecordingViewModel : INotifyPropertyChanged, IRecord
         }
 
         isShuttingDown = true;
+        Interlocked.Increment(ref muteRequestRevision);
         CancelGemini();
         telemetryTimer.Stop();
         playbackTimer.Stop();
@@ -2771,10 +2793,29 @@ public sealed partial class RecordingViewModel : INotifyPropertyChanged, IRecord
         else _ = dispatcherQueue.TryEnqueue(Apply);
     }
 
-    private Task ToggleLocalMicrophoneMuteAsync()
+    private async Task ToggleLocalMicrophoneMuteAsync()
     {
-        recorderMicrophoneMute.SetLocalMuted(!recorderMicrophoneMute.IsLocalMuted);
-        return Task.CompletedTask;
+        var muted = !recorderMicrophoneMute.IsLocalMuted;
+        recorderMicrophoneMute.SetLocalMuted(muted);
+        if (!MuteTeamsOnRecorderClick) return;
+        if (!muted)
+        {
+            MuteRequestStatus = "只解除錄音器的本機靜音，Teams 狀態不變。";
+            return;
+        }
+        var revision = Volatile.Read(ref muteRequestRevision);
+        MuteRequestStatus = "錄音器已靜音，正在確認 Teams 狀態…";
+        var result = await Task.Run(() => TeamsMuteRequest.Send(() =>
+            revision == Volatile.Read(ref muteRequestRevision) && recorderMicrophoneMute.IsLocalMuted));
+        if (revision != Volatile.Read(ref muteRequestRevision)) return;
+        MuteRequestStatus = result switch
+        {
+            TeamsMuteRequestResult.AlreadyMuted => "上次操作時 Teams 已靜音。",
+            TeamsMuteRequestResult.Confirmed => "上次操作已確認 Teams 靜音。",
+            TeamsMuteRequestResult.Skipped => "無法確認唯一的 Teams 咪高峰按鈕，請自行檢查 Teams。",
+            _ => "未能確認 Teams 靜音，請立即檢查 Teams。"
+        };
+        NotifyRecordingOverlayStateChanged();
     }
 
     private void InitializeGlobalMuteHotKey()
@@ -3693,6 +3734,7 @@ public sealed partial class RecordingViewModel : INotifyPropertyChanged, IRecord
         UpdateCommandStates();
 
         recordingStartedAt = DateTimeOffset.Now;
+        MuteRequestStatus = string.Empty;
         elapsed = TimeSpan.Zero;
         ErrorText = null;
         OnPropertyChanged(nameof(ElapsedText));

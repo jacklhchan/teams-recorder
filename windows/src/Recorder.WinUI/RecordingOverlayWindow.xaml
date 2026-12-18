@@ -91,6 +91,7 @@
             </Border>
 
             <StackPanel Grid.Row="2" x:Name="SourcesPanel" Spacing="6" Visibility="Collapsed">
+                <TextBlock x:Name="MuteResult" FontSize="12" TextWrapping="Wrap" Visibility="Collapsed" />
                 <Border Padding="10,7" CornerRadius="10" Background="{ThemeResource CardBackgroundFillColorSecondaryBrush}">
                     <Grid ColumnSpacing="8"><Grid.ColumnDefinitions><ColumnDefinition Width="Auto" /><ColumnDefinition Width="108" /><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
                         <FontIcon Glyph="&#xE767;" Foreground="{ThemeResource SystemFillColorAttentionBrush}" />

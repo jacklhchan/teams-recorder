@@ -2,6 +2,16 @@
 
 [Send a recording to Gemini for an English summary](docs/gemini.md)
 
+### Optional Teams mute request (Windows preview)
+
+Settings offers two independent directions. The read-only follower observes Teams.
+The second option, off by default, requests mute when you manually mute Recorder
+from the dashboard or overlay. Local unmute, keyboard shortcuts, automatic state
+changes and recorderctl never send a Teams command. The request requires one
+verified Teams window with an enabled English “Mute mic” button. Check the Teams
+indicator before speaking. The control can change between inspection and invocation,
+and Recorder never retries a toggle. The dashboard reports the last request result.
+
 [Windows 錄音更新、FFmpeg 設定及驗收步驟](docs/windows-recording-update.md)
 
 This directory contains the Windows-native re-platform of Local Meeting

@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using Recorder.Core;
 
 namespace TeamsRecorder.Windows.Application;
 
@@ -81,8 +82,11 @@ public sealed class WindowsTeamsMuteFollowProbe : ITeamsMuteFollowProbe
         this.identityVerifier = identityVerifier ?? new WindowsTeamsWindowIdentityVerifier();
     }
 
-    public TeamsMuteFollowObservation Observe()
+    public TeamsMuteFollowObservation Observe() => Observe(out _);
+
+    internal TeamsMuteFollowObservation Observe(out TeamsWindowIdentity? target)
     {
+        target = null;
         if (!OperatingSystem.IsWindows())
         {
             return TeamsMuteFollowObservation.Unavailable(TeamsUiAutomationFailure.PlatformUnavailable);
@@ -139,8 +143,10 @@ public sealed class WindowsTeamsMuteFollowProbe : ITeamsMuteFollowProbe
                 }
 
                 observations.Add(state);
+                target = window.Identity;
                 if (observations.Count > 1)
                 {
+                    target = null;
                     return TeamsMuteFollowObservation.Unavailable(TeamsUiAutomationFailure.AmbiguousControls);
                 }
             }

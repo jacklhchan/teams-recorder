@@ -416,6 +416,10 @@ RECORDER_NATIVE_API RecorderNativeResult recorder_native_read_teams_mute_button_
     uint64_t window_handle,
     uint32_t* out_state);
 
+/* Manual opt-in only. Never invoke an Unmute action. Verify separately. */
+RECORDER_NATIVE_API RecorderNativeResult recorder_native_request_teams_mute(
+    uint64_t window_handle, uint32_t pid, uint64_t creation_time);
+
 /* Releases an endpoint snapshot. NULL is accepted. */
 RECORDER_NATIVE_API void recorder_native_endpoint_list_destroy(
     RecorderNativeEndpointList* list);

@@ -163,7 +163,7 @@
                     </Border>
 
                     <Border Padding="20" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="16">
-                        <StackPanel Spacing="10"><TextBlock Style="{StaticResource SubtitleTextBlockStyle}" Text="快速控制" /><Button Command="{Binding ToggleLocalMicrophoneMuteCommand}" Content="切換錄音麥克風靜音" /><TextBlock Foreground="{ThemeResource TextFillColorSecondaryBrush}" Text="{Binding RecordingMicrophoneMuteText}" TextWrapping="Wrap" /><Button Command="{Binding SaveDiagnosticsCommand}" Content="儲存診斷報告" /></StackPanel>
+                        <StackPanel Spacing="10"><TextBlock Style="{StaticResource SubtitleTextBlockStyle}" Text="快速控制" /><Button Command="{Binding ToggleLocalMicrophoneMuteCommand}" Content="切換錄音麥克風靜音" /><TextBlock Foreground="{ThemeResource TextFillColorSecondaryBrush}" Text="{Binding RecordingMicrophoneMuteText}" TextWrapping="Wrap" /><TextBlock Text="{Binding MuteRequestStatus}" TextWrapping="Wrap" /><Button Command="{Binding SaveDiagnosticsCommand}" Content="儲存診斷報告" /></StackPanel>
                     </Border>
                 </StackPanel>
             </Grid>

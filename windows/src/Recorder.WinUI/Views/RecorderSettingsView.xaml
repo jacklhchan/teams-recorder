@@ -138,20 +138,24 @@
                 <Border Padding="20" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="12">
                     <StackPanel Spacing="12">
                         <StackPanel Spacing="2">
-                            <TextBlock Style="{StaticResource SubtitleTextBlockStyle}" Text="跟隨 Teams 麥克風靜音" />
-                            <TextBlock Foreground="{ThemeResource TextFillColorSecondaryBrush}" Text="只讀取目前 Teams 通話的麥克風按鈕；只控制 Recorder 是否混入實體麥克風。" TextWrapping="Wrap" />
+                            <TextBlock Style="{StaticResource SubtitleTextBlockStyle}" Text="Teams 麥克風靜音" />
                         </StackPanel>
                         <CheckBox
                             AutomationProperties.AutomationId="SettingsFollowTeamsMuteCheckBox"
-                            Content="啟用單向 Teams 靜音跟隨（Preview）"
+                            Content="錄音器跟隨 Teams 靜音狀態（唯讀）"
                             IsChecked="{Binding IsFollowTeamsMuteEnabled, Mode=TwoWay}" />
                         <InfoBar
                             IsClosable="False"
                             IsOpen="True"
-                            Message="不需要 Teams API 或 Virtual Mic，也不會按下或改變 Teams 靜音。若 Teams 更新令狀態無法確認，Recorder 會基於隱私暫停混入實體麥克風；系統輸出仍繼續錄製。"
+                            Message="啟用跟隨後，若無法確認 Teams 狀態，錄音器會暫停混入實體麥克風，系統輸出仍繼續錄製。"
                             Severity="Informational"
                             Title="單向、唯讀" />
                         <TextBlock Text="{Binding TeamsMuteFollowStatusText}" TextWrapping="Wrap" />
+                        <CheckBox AutomationProperties.AutomationId="MuteTeamsOnRecorderClick"
+                                  Content="按錄音器靜音按鈕時，同時將 Teams 靜音（預覽）"
+                                  IsChecked="{Binding MuteTeamsOnRecorderClick, Mode=TwoWay}" />
+                        <TextBlock TextWrapping="Wrap" Text="只適用於主視窗和浮窗按鈕。需能辨識單一 Teams 英文通話控制項。請核對 Teams 靜音圖示。解除錄音器靜音不會要求 Teams 開咪。"/>
+                        <TextBlock Text="{Binding MuteRequestStatus}" TextWrapping="Wrap" />
                     </StackPanel>
                 </Border>
 

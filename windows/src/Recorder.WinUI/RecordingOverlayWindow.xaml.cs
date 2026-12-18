@@ -116,6 +116,10 @@ public sealed partial class RecordingOverlayWindow : Window
                 : presentation.IsVirtualMicrophoneReady
                     ? "同步輸入 Recorder 與虛擬麥克風"
                     : "輸入 Recorder；虛擬麥克風未就緒";
+            if (controls?.MuteTeamsOnRecorderClick == true)
+                MicrophoneScopeText.Text = "按靜音同步 Teams";
+            MuteResult.Text = controls?.MuteRequestStatus ?? string.Empty;
+            MuteResult.Visibility = isRecording && MuteResult.Text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
             MicrophoneIcon.Glyph = presentation.IsRecorderMicrophoneMuted ? "\uE74F" : "\uE720";
             QuickMicIcon.Glyph = MicrophoneIcon.Glyph;
             var paused = controls?.RecordingPaused == true;

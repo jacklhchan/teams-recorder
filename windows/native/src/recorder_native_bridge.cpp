@@ -37,7 +37,20 @@
 namespace {
 
 #if defined(_WIN32)
-RecorderNativeTeamsMuteButtonState ReadTeamsMuteButtonState(HWND window) noexcept {
+bool MatchesMuteTarget(HWND window, uint32_t pid, uint64_t created) noexcept {
+    DWORD owner = 0;
+    if (!GetWindowThreadProcessId(window, &owner) || owner != pid ||
+        !IsWindowVisible(window) || GetAncestor(window, GA_ROOT) != window) return false;
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, owner);
+    if (!process) return false;
+    FILETIME start{}, exit_time{}, kernel{}, user{};
+    const BOOL ok = GetProcessTimes(process, &start, &exit_time, &kernel, &user);
+    CloseHandle(process);
+    return ok && ((static_cast<uint64_t>(start.dwHighDateTime) << 32) | start.dwLowDateTime) == created;
+}
+
+RecorderNativeTeamsMuteButtonState InspectTeamsMuteButton(HWND window,
+    uint32_t request_pid = 0, uint64_t request_created = 0) noexcept {
     class ScopedComApartment final {
     public:
         ScopedComApartment() noexcept : result_(CoInitializeEx(nullptr, COINIT_MULTITHREADED)) {}
@@ -130,6 +143,20 @@ RecorderNativeTeamsMuteButtonState ReadTeamsMuteButtonState(HWND window) noexcep
         ? recorder::teams::InterpretMicrophoneButtonAction(action_name)
         : RECORDER_NATIVE_TEAMS_MUTE_BUTTON_UNAVAILABLE;
     SysFreeString(action_name);
+    if (request_pid != 0 && state == RECORDER_NATIVE_TEAMS_MUTE_BUTTON_UNMUTED) {
+        Microsoft::WRL::ComPtr<IUIAutomationInvokePattern> invoke;
+        if (FAILED(button->GetCurrentPatternAs(UIA_InvokePatternId, IID_PPV_ARGS(&invoke))) ||
+            !invoke || !MatchesMuteTarget(window, request_pid, request_created))
+            return RECORDER_NATIVE_TEAMS_MUTE_BUTTON_UNAVAILABLE;
+        // Re-read the exact element immediately before the single request.
+        BSTR current = nullptr;
+        hr = button->get_CurrentName(&current);
+        const bool can_mute = SUCCEEDED(hr) && current &&
+            recorder::teams::InterpretMicrophoneButtonAction(current) == RECORDER_NATIVE_TEAMS_MUTE_BUTTON_UNMUTED;
+        SysFreeString(current);
+        if (!can_mute || FAILED(invoke->Invoke()))
+            return RECORDER_NATIVE_TEAMS_MUTE_BUTTON_UNAVAILABLE;
+    }
     return state;
 }
 
@@ -1138,8 +1165,23 @@ extern "C" RecorderNativeResult recorder_native_read_teams_mute_button_state(
         *out_state = RECORDER_NATIVE_TEAMS_MUTE_BUTTON_UNAVAILABLE;
         return RECORDER_NATIVE_INVALID_ARGUMENT;
     }
-    *out_state = static_cast<uint32_t>(ReadTeamsMuteButtonState(window));
+    *out_state = static_cast<uint32_t>(InspectTeamsMuteButton(window));
     return RECORDER_NATIVE_OK;
+#endif
+}
+
+extern "C" RecorderNativeResult recorder_native_request_teams_mute(
+    uint64_t window_handle, uint32_t pid, uint64_t creation_time) {
+#if defined(_WIN32)
+    auto window = reinterpret_cast<HWND>(static_cast<uintptr_t>(window_handle));
+    if (!pid || !creation_time || !MatchesMuteTarget(window, pid, creation_time))
+        return RECORDER_NATIVE_INVALID_ARGUMENT;
+    const auto state = InspectTeamsMuteButton(window, pid, creation_time);
+    return state == RECORDER_NATIVE_TEAMS_MUTE_BUTTON_UNMUTED ||
+           state == RECORDER_NATIVE_TEAMS_MUTE_BUTTON_MUTED
+        ? RECORDER_NATIVE_OK : RECORDER_NATIVE_CAPTURE_ERROR;
+#else
+    return RECORDER_NATIVE_NOT_IMPLEMENTED;
 #endif
 }
 

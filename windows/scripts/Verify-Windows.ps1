@@ -75,7 +75,9 @@ try {
     Invoke-Checked $dotnet "run" "--project" ".\tests\Recorder.WinUI.Layout.Tests\Recorder.WinUI.Layout.Tests.csproj" "--configuration" "Release" "--tl:off"
     $publishDirectory = Join-Path $windowsRoot "out\publish\win-x64"
     Invoke-Checked $dotnet "publish" ".\src\Recorder.WinUI\Recorder.WinUI.csproj" "--configuration" "Release" "--property:Platform=x64" "--property:RuntimeIdentifier=win-x64" "--property:WindowsPackageType=None" "--no-restore" "--output" $publishDirectory "--tl:off"
-    foreach ($publishedFile in @("Recorder.WinUI.exe", "Recorder.NativeBridge.dll", "Recorder.AsrWorker.exe")) {
+    foreach ($publishedFile in @("Recorder.WinUI.exe", "Recorder.NativeBridge.dll", "Recorder.AsrWorker.exe",
+        "Microsoft.Playwright.dll", "NAudio.Wasapi.dll", "Gemini-THIRD-PARTY.txt",
+        ".playwright\node\win32_x64\node.exe", ".playwright\package\cli.js")) {
         if (-not (Test-Path -LiteralPath (Join-Path $publishDirectory $publishedFile) -PathType Leaf)) {
             throw "Unpackaged publish did not produce $publishedFile."
         }

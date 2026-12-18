@@ -381,6 +381,8 @@ void ControlsAreRoutedToTheirWorkspace()
         AssertDocumentContains(record, required);
 
     var recordings = WorkspaceDocument("RecordingLibraryView.xaml");
+    foreach (var action in new[] { "SendRecordingToGemini", "CanSendToGemini", "GeminiStatus", "ResetGeminiConsent", "ReadGeminiSummary", "StopGemini" })
+        AssertDocumentContains(recordings, action);
     foreach (var binding in new[] { "PlayCommand", "PauseCommand", "StopPlaybackCommand", "SkipBackward15Command", "SkipForward15Command", "PlaybackPositionSeconds, Mode=TwoWay", "PlaybackVolume, Mode=TwoWay", "SelectedPlaybackRate, Mode=TwoWay", "IsVideoPlaybackStageVisible", "IsAudioPlaybackStageVisible", "PlaybackPlayButton", "PlaybackPauseButton", "PlaybackStopButton", "LibraryLoadingText" })
         AssertDocumentContains(recordings, binding);
     _ = recordings.Descendants().Single(element => element.Name.LocalName == "MediaPlayerElement");

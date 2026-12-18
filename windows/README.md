@@ -1,5 +1,7 @@
 # Teams Recorder for Windows
 
+[Send a recording to Gemini for an English summary](docs/gemini.md)
+
 [Windows 錄音更新、FFmpeg 設定及驗收步驟](docs/windows-recording-update.md)
 
 This directory contains the Windows-native re-platform of Local Meeting

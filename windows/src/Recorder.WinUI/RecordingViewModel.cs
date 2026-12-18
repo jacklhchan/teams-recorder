@@ -941,6 +941,7 @@ public sealed partial class RecordingViewModel : INotifyPropertyChanged, IRecord
             if (SetProperty(ref selectedLibraryItem, value))
             {
                 librarySelectionGeneration++;
+                RefreshGeminiCommands();
                 PlaybackText = value is null
                     ? "請從錄音庫選取有效的 MP4 或舊版 M4A 檔案。"
                     : $"已選取：{value.DisplayName}";
@@ -2362,6 +2363,7 @@ public sealed partial class RecordingViewModel : INotifyPropertyChanged, IRecord
         }
 
         isShuttingDown = true;
+        CancelGemini();
         telemetryTimer.Stop();
         playbackTimer.Stop();
         teamsLocalHeuristicTimer.Stop();

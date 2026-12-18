@@ -1,0 +1,10 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <PlaywrightPlatform Condition="'$(RuntimeIdentifier)'=='win-x64'">win</PlaywrightPlatform>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Remove="Desktop/**/*.cs;WindowsAudio.cs" />
+    <PackageReference Include="Microsoft.Playwright" Version="1.66.0" />
+  </ItemGroup>
+</Project>

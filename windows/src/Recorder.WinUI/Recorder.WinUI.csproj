@@ -16,6 +16,7 @@
     <WindowsAppSDKSelfContained Condition="'$(WindowsPackageType)' == 'None'">true</WindowsAppSDKSelfContained>
     <PublishProfile Condition="Exists('Properties\PublishProfiles\win-x64.pubxml')">win-x64</PublishProfile>
     <UseWinUI>true</UseWinUI>
+    <PlaywrightPlatform>win</PlaywrightPlatform>
     <WinUISDKReferences>false</WinUISDKReferences>
     <EnableMsixTooling>true</EnableMsixTooling>
     <ImplicitUsings>enable</ImplicitUsings>
@@ -71,6 +72,13 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Content Include="..\GeminiBridge\THIRD-PARTY.txt" Link="Gemini-THIRD-PARTY.txt" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <Compile Include="..\GeminiBridge\BrowserFlow.cs" Link="Gemini\BrowserFlow.cs" />
+    <Compile Include="..\GeminiBridge\MeetingPrompt.cs" Link="Gemini\MeetingPrompt.cs" />
+    <Compile Include="..\GeminiBridge\WindowsAudio.cs" Link="Gemini\WindowsAudio.cs" />
+    <Compile Include="..\GeminiBridge\AccountConsent.cs" Link="Gemini\AccountConsent.cs" />
+    <PackageReference Include="Microsoft.Playwright" Version="1.66.0" />
+    <PackageReference Include="NAudio.Wasapi" Version="2.3.0" />
     <PackageReference Include="Microsoft.Windows.SDK.BuildTools" Version="10.0.28000.2526" />
     <PackageReference Include="Microsoft.WindowsAppSDK" Version="2.3.1" />
     <PackageReference Include="Microsoft.Windows.SDK.BuildTools.WinApp" Version="0.5.0" />

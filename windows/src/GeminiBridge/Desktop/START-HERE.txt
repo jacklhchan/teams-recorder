@@ -1,0 +1,34 @@
+GeminiBridge | Meeting notes for Windows
+Preview for Windows 10/11 x64 with Microsoft Edge
+
+1. Extract the ZIP. Double-click GeminiBridge.exe.
+2. Select Open Gemini. Sign in with your own Google account, then close
+   that separate Edge window. Your everyday Edge windows can stay open.
+3. Drop one recording into the app or choose a file. Start with a short,
+   non-sensitive test. Defaults are Meeting summary and English, even if
+   the recording is in a different language.
+4. Select Send to Gemini. Check the account and filename. Select Yes
+   only if you have permission to share this audio with Google.
+5. Keep Edge open while the summary is generated. Read or copy the
+   result in the app. Notes are saved in Documents > GeminiBridge.
+
+If automatic upload fails
+Check your recent Gemini conversations first to avoid sending twice.
+For Manual upload, the app saves an MP3 in Documents > GeminiBridge
+and opens its folder and Gemini. Drag the MP3 into the chat. Click Copy
+text in the app, paste into Gemini, and send. Save the response yourself.
+Delete the MP3 when done. Documents may sync with OneDrive.
+
+Privacy and requirements
+The app converts audio locally with Windows Media Foundation. No API key,
+separate .NET installation, FFmpeg, or admin setup is needed. Windows N
+may need the Media Feature Pack. The app uses the first audio track only.
+Supported input depends on Windows codecs. Maximum duration is 3 hours.
+Gemini limits, data settings and availability depend on the signed-in account.
+Stopping does not recall audio already uploaded. Local summaries and the
+dedicated Edge sign-in are private to your Windows account. On shared PCs,
+sign out using Open Gemini. Share only the original ZIP, never the browser
+profile or recordings. The profile is in %LOCALAPPDATA%\Teams Recorder\GeminiProfile.
+
+This is an unsigned third-party preview. Only run it from a trusted source.
+Google may change its website. Check generated notes against the recording.

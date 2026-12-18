@@ -1,4 +1,5 @@
 #include "dynamic_video_route.h"
+#include "video_preview.h"
 #include "trusted_video_frame_hold.h"
 
 #include <cstdlib>
@@ -147,6 +148,17 @@ void HeldFrameFailsClosedAcrossEveryPrivacyBoundary() {
 }  // namespace
 
 int main() {
+    recorder::video::VideoPreview preview;
+    const auto id = Target(1, 2, 3);
+    const unsigned char sample[] = {16, 235, 16, 235, 128, 128};
+    unsigned char output[224 * 126 * 4]{};
+    preview.Publish(id, sample, 2, 2, 2);
+    Expect(preview.Copy(id, output, sizeof output), "Missing accepted sample");
+    Expect(output[0] == 0 && output[3] == 255 && output[223 * 4] == 255, "Incorrect preview scale");
+    Expect(!preview.Copy(Target(1, 2, 4), output, sizeof output), "Reused HWND exposed old preview");
+    Expect(!preview.Copy(id, output, 1), "Small destination accepted");
+    preview.Clear();
+    Expect(!preview.Copy(id, output, sizeof output), "Privacy frame retained stale preview");
     MidRecordingAddRemoveReplaceUsesOnlyCurrentFrames();
     HwndReuseAndStaleCallbacksFailClosed();
     ResizeAndTargetCloseRemainPrivateAndAudioContinues();

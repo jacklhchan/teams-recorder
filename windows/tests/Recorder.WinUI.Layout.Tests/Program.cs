@@ -36,6 +36,11 @@ var tests = new (string Name, Action Run)[]
     ("recording overlay supports active countdown and finalizing states", OverlayStatesAreComplete),
     ("recording overlay scales for DPI and has a compact mode", OverlayIsDpiAwareAndCompact),
     ("recording overlay header supports native caption dragging", OverlayCanBeMovedSafely),
+    ("expanded video preview follows the exact recording target", () => {
+        _ = overlay.Descendants(xaml + "Image").Single(e => (string?)e.Attribute(x + "Name") == "PreviewImage");
+        Contains("!isCompact && isRecording && TeamsWindowCaptureToggle.IsOn", overlayCode, "Hide preview outside active expanded capture.");
+        Contains("CopyPreview(target.WindowHandle, target.ProcessId, target.ProcessCreationTimeFileTimeUtc", overlayCode, "Bind preview to the full target identity.");
+    }),
     ("recording microphone mute is applied only on state transitions", RecordingMuteIsTransitionBounded),
     ("completed recordings release the lifecycle before library reindexing", StopDoesNotWaitForLibraryReindex),
     ("pipe control joins the UI lifecycle and stops before finalization", ControlRuntimeLifecycleIsBounded),
@@ -54,6 +59,8 @@ void RecordingMuteIsTransitionBounded()
     }
 
     var apply = viewModelCode[applyStart..applyEnd];
+    Contains("recordingLifecycle.Snapshot.Generation != snapshot.Generation", apply, "Ignore outdated capture generations.");
+    Contains("snapshot.Request is not", apply, "Check the actual recording request before applying mute.");
     Contains("lastAppliedRecordingMicrophoneMute == muted", apply,
         "Repeated telemetry snapshots must not reapply an unchanged native mute state.");
     Contains("lastAppliedRecordingMicrophoneMute = muted", apply,

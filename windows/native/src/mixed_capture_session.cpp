@@ -14,6 +14,7 @@
 #include "discontinuity_fade.h"
 #include "dynamic_video_route.h"
 #include "trusted_video_frame_hold.h"
+#include "video_preview.h"
 #include "session_duration_clock.h"
 #include "video_pts_mapper.h"
 #include "wgc_window_capture_session.h"
@@ -34,6 +35,14 @@
 #include <thread>
 #include <utility>
 #include <vector>
+
+static recorder::video::VideoPreview preview;
+
+extern "C" __declspec(dllexport) int recorder_copy_video_preview(
+    std::uintptr_t window, std::uint32_t pid, std::uint64_t created,
+    unsigned char* pixels, unsigned size) {
+    return preview.Copy({window, pid, created}, pixels, size) ? 1 : 0;
+}
 
 namespace recorder::bridge {
 namespace {
@@ -1053,6 +1062,11 @@ private:
                     MarkVideoFailure("Writing the privacy-safe MP4 video frame failed.");
                     break;
                 }
+                if (use_target_frame) {
+                    preview.Publish(target, bytes, stride, config_.video_width, config_.video_height);
+                } else {
+                    preview.Clear();
+                }
                 // This is intentionally recorded only after the exact-window
                 // frame has reached the muxer. A committed WGC target alone,
                 // or any privacy-black continuity frame, is not evidence that
@@ -1068,6 +1082,7 @@ private:
         } catch (...) {
             MarkVideoFailure("The privacy-safe video worker failed.");
         }
+        preview.Clear();
     }
 
     void MixerThread() noexcept {

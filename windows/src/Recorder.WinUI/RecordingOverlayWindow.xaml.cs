@@ -1,4 +1,6 @@
 using System.Runtime.InteropServices;
+using Microsoft.UI.Xaml.Media.Imaging;
+using System.Runtime.InteropServices.WindowsRuntime;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Input;
 using Microsoft.UI.Xaml;
@@ -37,7 +39,45 @@ public sealed partial class RecordingOverlayWindow : Window
     private static readonly nint HwndTopmost = new(-1);
 
     private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer indicatorTimer;
+    private readonly byte[] previewPixels = new byte[224 * 126 * 4];
+    private WriteableBitmap? thumbnail;
+    private Recorder.Core.VideoCaptureTarget? previewTarget;
+    private bool previewVisible;
     private bool indicatorVisible = true;
+
+    [DllImport("Recorder.NativeBridge.dll", EntryPoint = "recorder_copy_video_preview")]
+    private static extern int CopyPreview(nint window, int pid, long created, [Out] byte[] pixels, int length);
+
+    private void ClearPreview()
+    {
+        PreviewImage.Source = null;
+        thumbnail = null;
+        Array.Clear(previewPixels);
+    }
+
+    private void RefreshPreview()
+    {
+        if (!previewVisible || !isShown || previewTarget is not { } target) return;
+        try
+        {
+            if (CopyPreview(target.WindowHandle, target.ProcessId, target.ProcessCreationTimeFileTimeUtc,
+                            previewPixels, previewPixels.Length) == 0)
+            {
+                ClearPreview();
+                PreviewHint.Text = "未收到錄製畫面";
+                return;
+            }
+            thumbnail ??= new WriteableBitmap(224, 126);
+            using (var stream = thumbnail.PixelBuffer.AsStream()) stream.Write(previewPixels);
+            thumbnail.Invalidate();
+            PreviewImage.Source = thumbnail;
+        }
+        catch (Exception error) when (error is EntryPointNotFoundException or DllNotFoundException or COMException or IOException)
+        {
+            ClearPreview();
+            PreviewHint.Text = "預覽暫時無法使用";
+        }
+    }
     private bool isClosing;
     private bool isApplyingPresentation;
     private bool isApplyingWindowSize;
@@ -150,6 +190,12 @@ public sealed partial class RecordingOverlayWindow : Window
             TeamsWindowCaptureTargetSelector.SelectedItem = presentation.SelectedTeamsWindow;
             TeamsWindowCaptureRefreshButton.IsEnabled =
                 isRecording && presentation.CanToggleTeamsWindowCapture;
+            var next = presentation.SelectedTeamsWindow?.Target;
+            if (next != previewTarget)
+            {
+                ClearPreview();
+                previewTarget = next;
+            }
             ApplyCompactVisibility(isRecording, isFinalizing);
         }
         finally
@@ -276,7 +322,7 @@ public sealed partial class RecordingOverlayWindow : Window
         }
 
         var width = ScaleForDpi(isCompact ? CompactWidthDips : DefaultWidthDips, dpi);
-        var height = ScaleForDpi(isCompact ? CompactHeightDips : DefaultHeightDips, dpi);
+        var height = ScaleForDpi(isCompact ? CompactHeightDips : DefaultHeightDips + (previewVisible ? 133 : 0), dpi);
 
         if (AppWindow.Size.Width == width && AppWindow.Size.Height == height)
         {
@@ -300,6 +346,7 @@ public sealed partial class RecordingOverlayWindow : Window
     internal void HideNonActivating()
     {
         isShown = false;
+        ClearPreview();
         indicatorTimer.Stop();
         _ = ShowWindow(WindowNative.GetWindowHandle(this), SwHide);
     }
@@ -377,6 +424,15 @@ public sealed partial class RecordingOverlayWindow : Window
         CountdownCard.Visibility = isCompact || isRecording || isFinalizing ? Visibility.Collapsed : Visibility.Visible;
         SourcesPanel.Visibility = isCompact || (!isRecording && !isFinalizing) ? Visibility.Collapsed : Visibility.Visible;
         ScreenCaptureCard.Visibility = isCompact || !isRecording ? Visibility.Collapsed : Visibility.Visible;
+        var showPreview = !isCompact && isRecording && TeamsWindowCaptureToggle.IsOn && controls?.RecordingPaused != true;
+        if (previewVisible != showPreview)
+        {
+            previewVisible = showPreview;
+            PreviewPanel.Visibility = showPreview ? Visibility.Visible : Visibility.Collapsed;
+            ClearPreview();
+            ResizeForCurrentDpi(resetToDefault: true);
+            SnapToWorkArea();
+        }
         CompactControls.Visibility = isCompact && isRecording ? Visibility.Visible : Visibility.Collapsed;
         ActionButton.Visibility = isFinalizing ? Visibility.Collapsed : Visibility.Visible;
         ActionButton.MinWidth = isCompact ? 58 : 96;
@@ -431,6 +487,7 @@ public sealed partial class RecordingOverlayWindow : Window
 
     private void OnIndicatorTimerTick(Microsoft.UI.Dispatching.DispatcherQueueTimer sender, object args)
     {
+        RefreshPreview();
         if (positionDirty && (GetAsyncKeyState(1) & 0x8000) == 0)
         {
             SnapToWorkArea();

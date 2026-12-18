@@ -2872,8 +2872,12 @@ public sealed partial class RecordingViewModel : INotifyPropertyChanged, IRecord
     private void ApplyRecordingMicrophoneMute(bool muted)
     {
         if (snapshot.State != RecordingCoordinatorState.Recording ||
-            SelectedMicrophoneEndpoint?.EndpointId is null ||
-            recordingLifecycle is null)
+            recordingLifecycle is null ||
+            recordingLifecycle.Snapshot.Generation != snapshot.Generation ||
+            recordingLifecycle.Snapshot.State != RecordingCoordinatorState.Recording ||
+            snapshot.Request is not (NativeMixedRecordingRequest { IncludesMicrophone: true } or
+                NativeSelectedAudioRequest { IncludesMicrophone: true } or
+                NativeSelectedWindowAvRequest { MicrophoneEndpointId.Length: > 0 }))
         {
             return;
         }
@@ -2892,7 +2896,13 @@ public sealed partial class RecordingViewModel : INotifyPropertyChanged, IRecord
         var result = recordingLifecycle.SetMicrophoneMuted(muted);
         if (!result.IsSuccess)
         {
-            ErrorText = result.Error ?? "無法更新錄音麥克風靜音狀態。";
+            var current = recordingLifecycle.Snapshot;
+            if (result.Result == NativeRecorderResult.InvalidState &&
+                (current.Generation != snapshot.Generation || current.State != RecordingCoordinatorState.Recording))
+                return;
+            ErrorText = result.Result == NativeRecorderResult.InvalidState
+                ? "錄音器未能切換咪高峰靜音，請確認錄音狀態。"
+                : result.Error ?? "無法更新錄音麥克風靜音狀態。";
         }
     }
 

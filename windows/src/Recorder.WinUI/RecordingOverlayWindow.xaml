@@ -112,7 +112,7 @@
 
             <Border Grid.Row="3" x:Name="ScreenCaptureCard" Padding="10,7" CornerRadius="10" Background="{ThemeResource CardBackgroundFillColorSecondaryBrush}" Visibility="Collapsed">
                 <Grid ColumnSpacing="8" RowSpacing="7">
-                    <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /></Grid.RowDefinitions>
+                    <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /></Grid.RowDefinitions>
                     <Grid.ColumnDefinitions><ColumnDefinition Width="Auto" /><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
                     <FontIcon Glyph="&#xE7F4;" Foreground="{ThemeResource SystemFillColorAttentionBrush}" VerticalAlignment="Center" />
                     <StackPanel Grid.Column="1" Spacing="1"><TextBlock Text="錄製 Teams 畫面" FontSize="12" /><TextBlock x:Name="TeamsWindowCaptureStatusText" FontSize="11" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Text="自動尋找目前會議視窗" TextTrimming="CharacterEllipsis" /></StackPanel>
@@ -141,6 +141,14 @@
                         ToolTipService.ToolTip="重新整理 Teams 視窗">
                         <FontIcon Glyph="&#xE72C;" FontSize="14" />
                     </Button>
+                    <Border x:Name="PreviewPanel" Grid.Row="2" Grid.ColumnSpan="3" Visibility="Collapsed"
+                            Width="224" Height="126" CornerRadius="6" Background="#FF141414">
+                        <Grid>
+                            <TextBlock x:Name="PreviewHint" HorizontalAlignment="Center" VerticalAlignment="Center"
+                                       Text="等待錄製畫面…" Foreground="White" FontSize="12" />
+                            <Image x:Name="PreviewImage" Stretch="Uniform" AutomationProperties.Name="錄製畫面預覽" />
+                        </Grid>
+                    </Border>
                 </Grid>
             </Border>
         </Grid>

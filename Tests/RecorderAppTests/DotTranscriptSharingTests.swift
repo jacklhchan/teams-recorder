@@ -251,12 +251,25 @@ final class DotTranscriptSharingTests: XCTestCase {
     }
 
     func testSwiftConfirmedSnapshotIsReadableThroughActualPythonMCPStdio() throws {
+        try verifySnapshotRead(automatic: false)
+    }
+
+    func testSwiftAutomaticSnapshotIsReadableThroughActualPythonMCPStdio() throws {
+        try verifySnapshotRead(automatic: true)
+    }
+
+    private func verifySnapshotRead(automatic: Bool) throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let store = DotShareOutbox(root: root)
         try store.setSharingAllowed(true)
         let original = try request(transcript: "Complete transcript🙂\n第二行\n", instructions: "List decisions\nInclude dates")
-        _ = try store.enqueue(original)
+        if automatic {
+            _ = try store.enqueueAutomatic(original, meetingID: "synthetic", authorizedSince: 1)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("requests/\(original.id).json").path))
+        } else {
+            _ = try store.enqueue(original)
+        }
         let script = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("scripts/your_dot_bridge.py")
         let process = Process()
@@ -283,6 +296,77 @@ final class DotTranscriptSharingTests: XCTestCase {
         XCTAssertEqual(payload["meeting_time_zone"] as? String, "Asia/Hong_Kong")
         XCTAssertEqual(payload["transcript_sha256"] as? String, original.transcriptSHA256)
         XCTAssertTrue(payload["next_offset"] is NSNull)
+        let status = try store.deliveryStatus(id: original.id)
+        XCTAssertNotNil(status.servedAt)
+        XCTAssertNil(status.lastSuccess)
+    }
+
+    func testAutomaticDotSupersessionAndConsentDoNotRevokeManualCopies() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = DotShareOutbox(root: root)
+        try store.setSharingAllowed(true)
+        let first = try request(transcript: "v1")
+        let next = try request(transcript: "v2")
+        let shared = try request(transcript: "manually approved")
+        let preexisting = try request(transcript: "previously shared")
+        _ = try store.enqueue(preexisting)
+        _ = try store.enqueueAutomatic(preexisting, meetingID: "old", authorizedSince: 1)
+        _ = try store.enqueueAutomatic(shared, meetingID: "both", authorizedSince: 1)
+        _ = try store.enqueue(shared)
+        _ = try store.enqueueAutomatic(first, meetingID: "meeting", authorizedSince: 1)
+        _ = try store.enqueueAutomatic(next, meetingID: "meeting", authorizedSince: 1)
+        XCTAssertTrue(try store.deliveryStatus(id: first.id).withdrawn)
+        XCTAssertThrowsError(try store.readRequest(id: first.id))
+        XCTAssertFalse(try store.deliveryStatus(id: next.id).withdrawn)
+        XCTAssertThrowsError(try store.enqueueAutomatic(first, meetingID: "meeting", authorizedSince: 1))
+        try store.revokeAutomatic(through: 1)
+        let restarted = DotShareOutbox(root: root)
+        XCTAssertTrue(try restarted.deliveryStatus(id: next.id).withdrawn)
+        XCTAssertFalse(try restarted.deliveryStatus(id: shared.id).withdrawn)
+        XCTAssertFalse(try restarted.deliveryStatus(id: preexisting.id).withdrawn)
+        let another = try request(transcript: "another")
+        XCTAssertThrowsError(try restarted.enqueueAutomatic(another, meetingID: "other", authorizedSince: 1))
+        _ = try restarted.enqueueAutomatic(another, meetingID: "other", authorizedSince: 2)
+        try restarted.supersede(id: another.id)
+        XCTAssertTrue(try restarted.deliveryStatus(id: another.id).withdrawn)
+    }
+
+    func testDotReadbackAndRetryStayIndependentFromWebhookState() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = DotShareOutbox(root: root)
+        let snapshot = try request()
+        let initial = try store.enqueue(snapshot)
+        let id = initial.id
+        let path = root.appendingPathComponent("receipts/\(id).json")
+        func webhook(_ state: DotShareDeliveryState) throws {
+            let receipt = DotShareReceipt(id: id, meetingTitle: initial.meetingTitle,
+                meetingStartedAt: initial.meetingStartedAt, state: state, attempts: 6, message: "")
+            try JSONEncoder().encode(receipt).write(to: path)
+        }
+        try webhook(.delivered)
+        XCTAssertNil(try store.deliveryStatus(id: id).lastSuccess)
+        try webhook(.failed)
+        try store.setSharingAllowed(false)
+        XCTAssertThrowsError(try store.retryDelivery(id: id))
+        try store.setSharingAllowed(true)
+        try store.retryDelivery(id: id)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: root.appendingPathComponent("retry/\(id).json").path))
+        let directory = root.appendingPathComponent("readback")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        let record: [String: Any] = ["id": id, "transcript_sha256": snapshot.transcriptSHA256,
+                                     "through": snapshot.transcript.unicodeScalars.count,
+                                     "served_at": 100, "confirmed_at": 110]
+        let data = try JSONSerialization.data(withJSONObject: record)
+        XCTAssertTrue(FileManager.default.createFile(atPath: directory.appendingPathComponent(id + ".json").path,
+                                                     contents: data, attributes: [.posixPermissions: 0o600]))
+        let status = try DotShareOutbox(root: root).deliveryStatus(id: id)
+        XCTAssertEqual(status.lastSuccess, Date(timeIntervalSince1970: 110))
+        XCTAssertFalse(status.canRetry)
+        XCTAssertThrowsError(try store.retryDelivery(id: id))
+        XCTAssertTrue(try store.failedRequests(ids: [id]).isEmpty)
     }
 
     @MainActor

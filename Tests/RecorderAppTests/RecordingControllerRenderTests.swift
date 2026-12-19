@@ -5,6 +5,22 @@ import XCTest
 
 @MainActor
 final class RecordingControllerRenderTests: XCTestCase {
+    func testSpeakerTurnButtonsPlayCorrectSavedTime() throws {
+        var requested: [Double] = []
+        let text = "[00:00:01] Speaker A：Hello\n[00:00:33] Jack：第二項"
+        let host = PanelRenderHost(rootView: SpeakerTurnsView(text: .constant(text), report: nil)
+            .environment(\.playTranscriptTurn, { requested.append($0) })
+            .frame(width: 530, height: 250), size: .init(width: 530, height: 250))
+        defer { host.close() }
+        let deadline = Date().addingTimeInterval(3)
+        while !host.contains("recorder.transcript.turn.1.marker"), Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+        }
+        XCTAssertTrue(host.boundsContain("recorder.transcript.turn.1"))
+        try host.click("recorder.transcript.turn.1")
+        XCTAssertEqual(requested, [33])
+    }
+
     func testTranscriptCueClickSeeksToExactSeconds() throws {
         let timeline = PlaybackTimeline.make(sidecar: nil, quality: nil,
                                               text: "[00:01] First\n[00:08.5] 第二項", duration: 20)

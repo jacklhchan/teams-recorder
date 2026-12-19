@@ -98,6 +98,9 @@ struct TeamsPostMeetingJob: Identifiable, Codable, Equatable, Sendable {
     var codexAuthorization: Double? = nil
     var manualDotRevision: PostMeetingAudioRevision? = nil
     var preparedDotID: String? = nil
+    // Shared version anchor. Only a successful Astra callback may populate it.
+    var astraCommitSHA: String? = nil
+    var astraMediaRevision: PostMeetingAudioRevision? = nil
     var pendingDotSHA: String? = nil
     var dotRequestID: String? = nil
     let workspaceURL: URL
@@ -216,7 +219,7 @@ final class TeamsPostMeetingQueue {
     }
 
     func setStage(_ stage: TeamsPostMeetingStage, for id: UUID, in workspace: URL, errorMessage: String? = nil,
-                  queuedNotes: TeamsNotesState? = nil, pendingDotSHA: String? = nil) throws {
+                  queuedNotes: TeamsNotesState? = nil, pendingDotSHA: String? = nil, astraSHA: String? = nil) throws {
         let root = workspace.resolvingSymlinksInPath().standardizedFileURL
         var records = try readJobs()
         guard let index = records.firstIndex(where: { $0.id == id && $0.workspaceURL.path == root.path }) else {
@@ -226,10 +229,26 @@ final class TeamsPostMeetingQueue {
         if stage == .ready, records[index].stage != .ready {
             records[index].notes = queuedNotes
             records[index].pendingDotSHA = pendingDotSHA
+            if records[index].codexAuthorization != nil, let sha = astraSHA ?? pendingDotSHA {
+                records[index].astraCommitSHA = sha
+                records[index].astraMediaRevision = Self.mediaSnapshot(at: records[index].recordingURL)?.revision
+            }
         }
         records[index].stage = stage
         records[index].errorMessage = stage == .needsAttention ? errorMessage : nil
         try save(records)
+    }
+
+    func dshText(_ item: DSHItem, in workspace: URL, since: Double, codex: Double) throws -> String {
+        guard let job = try readJobs().first(where: { $0.id == item.id }),
+              job.codexAuthorization == codex, codex > 0, since >= codex,
+              job.meetingStart == item.started, job.meetingStart.timeIntervalSince1970 >= since,
+              job.createdAt.timeIntervalSince1970 >= since, job.astraCommitSHA == item.digest,
+              [.ready, .completed, .skipped].contains(job.stage), jobIsCurrent(job, in: workspace),
+              let revision = job.astraMediaRevision, Self.mediaSnapshot(at: job.recordingURL)?.revision == revision,
+              let source = try TeamsPostMeetingTranscriptSource.originalAstra(in: job.folderURL),
+              source.sha256 == item.digest, jobIsCurrent(job, in: workspace) else { throw DSHFailure.source }
+        return source.text
     }
 
     // Use the app's own successful ASR callback as proof. A transcript or a
@@ -267,7 +286,7 @@ final class TeamsPostMeetingQueue {
     // A manual run can finish before publication recovery creates the post-meeting job.
     // Only a validated, consent-bound job may consume the local commit.
     func reconcileAstra(in workspace: URL, dotSince: Double, codexSince: Double,
-                        store: DotShareOutbox) throws -> Bool {
+                        store: DotShareOutbox, dotEnabledSince: Double? = nil, dotEnabled: Bool = true) throws -> Bool {
         let commits = try manualCommits()
         var records = try readJobs()
         var changed = false
@@ -276,15 +295,19 @@ final class TeamsPostMeetingQueue {
             guard [.ready, .needsAttention, .pending].contains(job.stage),
                   job.codexAuthorization == codexSince, dotSince >= codexSince, codexSince > 0,
                   job.meetingStart.timeIntervalSince1970 >= dotSince, job.createdAt.timeIntervalSince1970 >= dotSince,
-                  job.dotRequestID == nil, job.preparedDotID == nil,
                   job.workspaceURL.path == workspace.resolvingSymlinksInPath().standardizedFileURL.path else { continue }
             let commit = commits.first { $0.folder == job.folderIdentity && $0.media == job.recordingIdentity
                 && $0.since == dotSince && $0.codex == codexSince }
-            guard (commit != nil && commit?.sha != job.pendingDotSHA) || job.stage == .pending,
+            let dotStart = dotEnabledSince ?? dotSince
+            let shareDot = dotEnabled && job.meetingStart.timeIntervalSince1970 >= dotStart &&
+                job.createdAt.timeIntervalSince1970 >= dotStart
+            guard (commit != nil && commit?.sha != job.astraCommitSHA) ||
+                    (shareDot && job.stage == .pending && job.dotRequestID == nil),
                   jobIsCurrent(job, in: workspace),
                   let original = try TeamsPostMeetingTranscriptSource.originalAstra(in: job.folderURL) else { continue }
             let folderStart = DotShareDraft.recordingStart(folder: job.folderURL, timeZoneID: job.timezoneID)
-            let prior = try store.existingAstraRequest(start: job.meetingStart, folderStart: folderStart, text: original.text)
+            let prior = shareDot && commit == nil
+                ? try store.existingAstraRequest(start: job.meetingStart, folderStart: folderStart, text: original.text) : nil
             if prior == nil {
                 guard let commit, commit.sha == original.sha256 else { continue }
                 let unchanged = job.verifiedMediaSHA.map { $0 == commit.mediaSHA } ?? (commit.revision == job.recordingRevision)
@@ -296,12 +319,20 @@ final class TeamsPostMeetingQueue {
                     }
                     continue
                 }
-                records[index].manualDotRevision = commit.revision
+                records[index].manualDotRevision = shareDot ? commit.revision : nil
+                records[index].astraCommitSHA = original.sha256
+                records[index].astraMediaRevision = commit.revision
             }
             records[index].stage = .ready
             records[index].errorMessage = nil
-            records[index].dotRequestID = prior
-            records[index].pendingDotSHA = prior == nil ? original.sha256 : nil
+            if shareDot {
+                if let old = job.dotRequestID ?? job.preparedDotID, old != prior {
+                    try store.supersede(id: old)
+                }
+                records[index].preparedDotID = nil
+                records[index].dotRequestID = prior
+                records[index].pendingDotSHA = prior == nil ? original.sha256 : nil
+            }
             changed = true
         }
         if changed { try save(records) }
@@ -333,7 +364,8 @@ final class TeamsPostMeetingQueue {
             metadata: RecordingSessionMetadataStoreAdapter().load(in: job.folderURL),
             fallbackFolderName: job.folderURL.lastPathComponent)
         let request = try DotShareRequest.make(title: title, meetingStart: job.meetingStart,
-            timeZoneID: job.timezoneID, instructions: instructions, transcript: text)
+            timeZoneID: job.timezoneID, instructions: instructions, transcript: text,
+            meetingKey: DotShareRequest.digest(Data(job.id.uuidString.utf8)))
         guard jobIsCurrent(job, in: workspace), try store.sharingAllowed() else { return nil }
         if let prepared = job.preparedDotID {
             guard prepared == request.id else { return nil }
@@ -341,7 +373,7 @@ final class TeamsPostMeetingQueue {
             records[index].preparedDotID = request.id
             try save(records)
         }
-        return try store.enqueue(request).id
+        return try store.enqueueAutomatic(request, meetingID: job.id.uuidString, authorizedSince: since).id
     }
 
     func recordDotRequest(_ id: String, for job: TeamsPostMeetingJob, in workspace: URL) throws {
@@ -354,6 +386,17 @@ final class TeamsPostMeetingQueue {
         records[index].manualDotRevision = nil
         records[index].pendingDotSHA = nil
         records[index].dotRequestID = id
+        try save(records)
+    }
+
+    func completeManualHandoff(_ job: TeamsPostMeetingJob, requestID: String?, in workspace: URL) throws {
+        var records = try readJobs()
+        guard let i = records.firstIndex(where: { $0.id == job.id }), records[i].stage == .ready,
+              jobIsCurrent(job, in: workspace), records[i].astraCommitSHA == job.astraCommitSHA else {
+            throw PostMeetingQueueError.invalidTransition
+        }
+        if let requestID { records[i].dotRequestID = requestID }
+        records[i].stage = .completed
         try save(records)
     }
 

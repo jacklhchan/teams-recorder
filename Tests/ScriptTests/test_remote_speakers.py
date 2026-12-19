@@ -28,3 +28,22 @@ class SpeakerTests(unittest.TestCase):
         self.assertEqual(mic["speakerId"], "me")
         dialogue.update(1, {"start": 120, "commit": "嗯"})
         self.assertNotIn("speakerId", dialogue.snapshot()["committedRows"][-1])
+
+    def test_postcall_windows_exclude_other_voices_and_preserve_short_turns(self):
+        from remote_speakers import postcall_windows
+        self.assertEqual(postcall_windows([[0, 3000], [2500, 5000], [5000, 5100]]),
+                         [(0, 2500), (3000, 5000), None])
+        self.assertEqual(postcall_windows([[0, 9000], [1000, 8000], [3000, 5000]]),
+                         [None, None, None])
+        self.assertEqual(postcall_windows([[0, 6000], [2000, 3000]]), [(3000, 6000), None])
+
+    def test_short_reply_can_only_match_an_existing_unambiguous_centre(self):
+        group = MeetingSpeakers()
+        self.assertIsNone(group.match_known([1., 0.]))
+        group.match([1., 0.])
+        group.match([0., 1.])
+        snapshot = list(group.centres)
+        self.assertEqual(group.match_known([0.9, 0.1]), 1)
+        self.assertIsNone(group.match_known([0.65, 0.65]))
+        self.assertIsNone(group.match_known([-1., 0.]))
+        self.assertEqual(group.centres, snapshot)

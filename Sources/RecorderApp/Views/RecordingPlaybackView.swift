@@ -30,7 +30,10 @@ struct RecordingPlaybackView: View {
                 GeometryReader { geometry in
                     HStack(spacing: 16) {
                         mediaStage.frame(maxWidth: .infinity, maxHeight: .infinity)
-                        PlaybackTranscriptSidebar(timeline: transcript, progress: progress, seek: seekPlayback)
+                        PlaybackTranscriptSidebar(timeline: transcript, progress: progress) { seconds in
+                            seekPlayback(seconds)
+                            if !isPlaying { togglePlayback() }
+                        }
                             .frame(width: min(380, geometry.size.width * 0.46))
                     }
                 }

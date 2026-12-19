@@ -46,7 +46,7 @@ final class CodexPostCallTests: XCTestCase {
         XCTAssertEqual(Double(chunks.reduce(0) { $0 + $1.count - 44 }) / 32000, 2.5, accuracy: 0.01)
         XCTAssertEqual(try String(contentsOf: live, encoding: .utf8), "corrected")
         XCTAssertEqual(try String(contentsOf: original, encoding: .utf8), "original")
-        XCTAssertEqual(try String(contentsOf: result.transcriptURL, encoding: .utf8), "part 1\npart 2\npart 3")
+        XCTAssertEqual(try String(contentsOf: result.transcriptURL, encoding: .utf8), "[00:00:00] Speaker ?：part 1\n[00:00:01] Speaker ?：part 2\n[00:00:02] Speaker ?：part 3")
         XCTAssertEqual(TeamsPostMeetingTranscriptSource.resolve(in: dir), .canonical)
         let manifest = try String(contentsOf: XCTUnwrap(result.manifestURL), encoding: .utf8)
         XCTAssertTrue(manifest.contains("gpt-6.3-astra"))
@@ -89,8 +89,8 @@ final class CodexPostCallTests: XCTestCase {
 
 private actor AudioChunks411 {
     var data = [Data]()
-    func append(_ chunk: Data) -> String {
+    func append(_ chunk: Data) -> [AstraTurn] {
         data.append(chunk)
-        return "part \(data.count)"
+        return [.init(startMs: 0, endMs: (chunk.count - 44) / 32, text: "part \(data.count)")]
     }
 }

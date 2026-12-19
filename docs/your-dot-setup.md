@@ -1,12 +1,17 @@
 # Send a full transcript to Your dot
 
-## Automatic Astra handoff (build 412)
+Build 418 adds [independent DSH delivery](dual-handoff.md) and explicit
+full-text receipts. An event or a successful page fetch alone cannot confirm
+delivery. After fetching every page in order, acknowledge the SHA-256 of the
+assembled UTF-8 text with recorder_ack_shared_transcript. The ACK confirms
+receipt only. No change to the existing retrieval schedule is required.
+
+## Automatic Astra handoff
 
 Enable Teams post-call transcription with Codex, then enable **Astra 完稿後自動交畀 Your dot**
-in the post-meeting settings. Only subsequent automatically recorded Teams meetings
-are eligible. The request includes the meeting title, timestamp, time zone, instructions
+in the post-meeting settings. Subsequent automatic Teams meetings and webinars are eligible. The request includes the meeting title, timestamp, time zone, instructions
 and newly committed post-call text. No live transcript, manual imports, earlier calls or
-recording files are shared. Disable the setting to stop adding future snapshots.
+recording files are shared. Disable the setting to stop new deliveries and withdraw the new automatic grants. Legacy and manual shares are preserved.
 Privacy Mode pauses bridge access, including previously queued snapshots.
 
 A queued item is ready for the connected plugin. It does not establish that Dot has

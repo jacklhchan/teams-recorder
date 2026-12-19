@@ -27,6 +27,7 @@ struct DotShareRequest: Codable, Equatable, Sendable, Identifiable {
     let transcriptSHA256: String
     let transcriptByteCount: Int
     let createdAt: String
+    var meetingKey: String? = nil
 
     var manualMessage: String {
         """
@@ -50,11 +51,11 @@ struct DotShareRequest: Codable, Equatable, Sendable, Identifiable {
         case meetingTitle = "meeting_title", meetingStartedAt = "meeting_started_at"
         case meetingTimeZone = "meeting_time_zone", instructions, transcript
         case transcriptSHA256 = "transcript_sha256", transcriptByteCount = "transcript_byte_count"
-        case createdAt = "created_at"
+        case createdAt = "created_at", meetingKey = "meeting_key"
     }
 
     static func make(title: String, meetingStart: Date, timeZoneID: String,
-                     instructions: String, transcript: String) throws -> Self {
+                     instructions: String, transcript: String, meetingKey: String? = nil) throws -> Self {
         guard let zone = TimeZone(identifier: timeZoneID) else {
             throw DotSharingError.invalidRequest("Choose a valid time zone, such as Asia/Hong_Kong.")
         }
@@ -75,13 +76,18 @@ struct DotShareRequest: Codable, Equatable, Sendable, Identifiable {
         let hash = digest(Data(transcript.utf8))
         // Length-prefixed fields avoid ambiguous concatenation and keep retry IDs
         // stable without exposing a recording path or a filesystem identity.
-        let fields = ["1", title, start, timeZoneID, instructions, hash, String(transcript.utf8.count)]
+        var fields = ["1", title, start, timeZoneID, instructions, hash, String(transcript.utf8.count)]
+        if let meetingKey {
+            guard meetingKey.utf8.count == 64, meetingKey.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) })
+            else { throw DotSharingError.unsafeOutbox }
+            fields.append(meetingKey)
+        }
         let key = fields.map { "\($0.utf8.count):\($0)" }.joined()
         formatter.timeZone = TimeZone(secondsFromGMT: 0)
         return .init(schemaVersion: 1, id: digest(Data(key.utf8)), meetingTitle: title,
             meetingStartedAt: start, meetingTimeZone: timeZoneID, instructions: instructions,
             transcript: transcript, transcriptSHA256: hash, transcriptByteCount: transcript.utf8.count,
-            createdAt: formatter.string(from: Date()))
+            createdAt: formatter.string(from: Date()), meetingKey: meetingKey)
     }
 
     func validate() throws {
@@ -89,7 +95,7 @@ struct DotShareRequest: Codable, Equatable, Sendable, Identifiable {
             throw DotSharingError.invalidRequest("The shared transcript snapshot is invalid.")
         }
         let rebuilt = try Self.make(title: meetingTitle, meetingStart: start, timeZoneID: meetingTimeZone,
-                                    instructions: instructions, transcript: transcript)
+                                    instructions: instructions, transcript: transcript, meetingKey: meetingKey)
         guard id == rebuilt.id, meetingStartedAt == rebuilt.meetingStartedAt,
               transcriptSHA256 == rebuilt.transcriptSHA256, transcriptByteCount == rebuilt.transcriptByteCount else {
             throw DotSharingError.invalidRequest("The shared transcript snapshot has changed.")

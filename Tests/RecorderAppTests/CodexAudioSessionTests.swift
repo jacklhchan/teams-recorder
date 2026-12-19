@@ -40,12 +40,12 @@ final class CodexAudioSessionTests: XCTestCase {
             print("A"*20000000,flush=True)
         turn=accept("turn/start",{"turn":{"id":"turn"}})
         assert turn["threadId"]=="thread" and turn["effort"]=="high"
-        assert turn["outputSchema"]["required"]==["text"]
+        assert turn["outputSchema"]["required"]==["turns"]
         hint,audio=turn["input"]
         assert hint["type"]=="text" and "synthetic" in hint["text"]
         assert audio["type"]=="audio" and audio["url"].startswith("data:audio/wav;base64,")
         assert base64.b64decode(audio["url"].split(",")[1]) == b"wav"
-        text="broken" if mode=="broken" else json.dumps({"text":"" if mode=="silence" else "廣東話 test"})
+        text="broken" if mode=="broken" else json.dumps({"turns":[] if mode=="silence" else [{"startMs":100,"endMs":2200,"text":"廣東話 test"}]})
         emit({"method":"item/completed","params":{"threadId":"thread","turnId":"other" if mode=="stale" else "turn","item":{"type":"agentMessage","text":text}}})
         emit({"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"turn","status":"failed" if mode=="failed" else "completed"}}})
         """#.write(to: executable, atomically: true, encoding: .utf8)
@@ -57,9 +57,9 @@ final class CodexAudioSessionTests: XCTestCase {
 
     func testStructuredHighEffortAudioAndSilence() async throws {
         let text = try await client().transcribe(wav: wav, guidance: "synthetic")
-        XCTAssertEqual(text, "廣東話 test")
+        XCTAssertEqual(text, [AstraTurn(startMs: 100, endMs: 2200, text: "廣東話 test")])
         let silence = try await client("silence").transcribe(wav: wav, guidance: "synthetic")
-        XCTAssertEqual(silence, "")
+        XCTAssertTrue(silence.isEmpty)
     }
 
     func testRejectsWrongAccountAndModelBeforeSendingAudio() async throws {

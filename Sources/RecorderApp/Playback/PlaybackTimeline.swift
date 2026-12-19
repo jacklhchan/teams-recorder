@@ -87,6 +87,33 @@ struct PlaybackTimeline: Sendable {
             }
             plainText = speech.isEmpty ? canonical : untimed.joined(separator: "\n")
         }
+        // Use validated sub-second offsets when available, otherwise the saved clock survives edits.
+        speech = speech.map { row in
+            guard row.speaker.isEmpty, let line = SpeakerLine(row.text) else { return row }
+            return Row(seconds: row.seconds, end: row.end, speaker: line.name, text: line.words)
+        }
+        // A label-only edit changes the digest. Retain exact offsets only if every
+        // displayed clock and utterance still agrees with the original timed rows.
+        if let quality, !speech.isEmpty, plainText.isEmpty, !speech[0].speaker.isEmpty {
+            let original = quality.chunks.flatMap { chunk in
+                chunk.segments.compactMap { segment -> (SpeakerLine, Double, Double?)? in
+                    guard let line = SpeakerLine(segment.text),
+                          let start = segment.start, start >= 0, start < chunk.duration else { return nil }
+                    let end = segment.end.flatMap { $0 > start && $0 <= chunk.duration ? chunk.start + $0 : nil }
+                    return (line, chunk.start + start, end)
+                }
+            }
+            if original.count == speech.count,
+               speech.indices.allSatisfy({ i in
+                   let (line, seconds, _) = original[i]
+                   return seconds.isFinite && (0...limit).contains(seconds) &&
+                       floor(seconds) == floor(speech[i].seconds) && line.words == speech[i].text
+               }) {
+                speech = speech.indices.map { i in
+                    Row(seconds: original[i].1, end: original[i].2, speaker: speech[i].speaker, text: speech[i].text)
+                }
+            }
+        }
         return .init(rows: (speech + bookmarks).sorted { $0.seconds < $1.seconds },
                      plainText: plainText, hasSpeech: !speech.isEmpty)
     }
@@ -108,6 +135,9 @@ struct PlaybackTimeline: Sendable {
         if fields.count == 3 {
             guard minutes < 60, let hour = Int(fields[0]), (0...999).contains(hour) else { return nil }
             offset += Double(hour * 3600)
+        }
+        if let labeled = SpeakerLine(String(line)) {
+            return .init(seconds: offset, speaker: labeled.name, text: labeled.words)
         }
         return .init(seconds: offset, text: line[line.index(after: closing)...].trimmingCharacters(in: .whitespaces))
     }

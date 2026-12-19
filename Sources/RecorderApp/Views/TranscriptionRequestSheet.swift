@@ -41,6 +41,7 @@ struct TranscriptionRequestSheet: View {
                  ? "Send this recording’s audio and optional prompt to Codex using your ChatGPT login. The live transcript stays separate."
                  : "Send audio to your saved provider. The live transcript stays separate.")
                 .font(.callout).foregroundStyle(.secondary)
+            if draft.engine == .codex { PostCallSpeakerPicker() }
             Picker("Language", selection: $draft.language) {
                 ForEach(MeetingLanguage.allCases, id: \.rawValue) {
                     Text($0.displayName).tag($0)

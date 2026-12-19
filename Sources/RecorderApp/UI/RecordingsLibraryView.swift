@@ -81,6 +81,7 @@ struct RecordingsLibraryView: View {
             },
             transcriptionStatesBySessionID: transcription.transcriptionStatesBySessionID,
             play: model.play,
+            playTurn: model.playTranscriptTurn,
             open: model.open,
             revealRecording: model.revealRecording,
             cancelTranscription: model.cancelTranscription,
@@ -251,6 +252,7 @@ private struct SessionListView: View {
     let currentTranscribingSessionID: () -> RecordingSession.ID?
     let transcriptionStatesBySessionID: [RecordingSession.ID: TranscriptionState]
     let play: (RecordingSession) -> Void
+    let playTurn: (RecordingSession, TimeInterval) -> Void
     let open: (RecordingSession) -> Void
     let revealRecording: (RecordingSession) -> Void
     let cancelTranscription: () -> Void
@@ -911,6 +913,9 @@ private struct SessionListView: View {
                 dotSharingFeature: dotSharingFeature,
                 dotSharingAdmission: { canonicalSessions().contains(where: { $0.id == session.id }) }
             )
+            .environment(\.playTranscriptTurn, { seconds in
+                _ = admission.perform(sessionID: session.id) { playTurn($0, seconds) }
+            })
             .environment(\.colorScheme, systemColorScheme)
         } else {
             compactLibraryList()

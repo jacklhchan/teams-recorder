@@ -256,6 +256,31 @@ to GPT-6.3 Astra with high reasoning effort using your ChatGPT login, even with 
 captions. The app extracts audio from video and submits bounded sections in ephemeral
 Codex sessions. Each section uses Codex quota. Local Only pauses uploads.
 
+Build 418 uses the same post-call speaker setting for scheduled and manual
+Astra requests. Choose it in post-meeting settings or the transcription sheet.
+
+* **Balanced** (default) uses Core ML for segmentation and voice features.
+* **Fast** uses the Apple GPU for segmentation and Core ML for voice features.
+* **Lightweight** runs CAM++ per section with the local speech runtime and
+  the model from `scripts/install-live-speaker-model.sh`.
+
+The two Community-1 modes use a separately installed, local **Post-call Speakers 1**
+runtime in Recorder’s Application Support folder. The app ZIP contains the worker,
+not the model pack. A missing or failed worker switches the job to Lightweight.
+Analysis runs locally. Only the original Astra request is sent to Codex.
+The original post-mute `speech-tracks.caf`, when present and synchronized,
+can mark microphone-dominant turns **Mic** in all modes. Recordings without
+a matching split track continue with acoustic labels. The labels represent
+sources and voice groups. Speaker vectors are scoped to the current job.
+Short, ambiguous or overlapping speech and missing model support can produce
+**Speaker ?**. Letter labels are per recording and do not verify identities.
+
+Open the saved transcript and expand **講者與時間**. Click a timestamp to play
+from that point, or a speaker to rename matching labels in the draft. Save the
+draft to keep the changes. You can edit an individual line directly. The original
+Astra snapshot queued for Dot includes timestamps and labels. Later local edits
+do not replace a queued copy or trigger another automatic handoff.
+
 The recording menu's **Transcribe** action also offers a per-recording choice of Codex
 or your saved provider. Codex transcription requires a compatible Codex CLI and account.
 An error keeps the live transcript and offers retry for automatic jobs. Recorder does
@@ -519,3 +544,12 @@ Local Meeting Recorder is available under the Apache License 2.0. See
 
 The Apple-derived virtual microphone sample material retains the separate
 license in `Driver/LocalRecorderVirtualMic/LICENSE-Apple-Sample.txt`.
+
+## Optional local post-call speaker models
+
+The separately installed model pack uses [speaker-diarization-community-1](https://huggingface.co/pyannote/speaker-diarization-community-1)
+by pyannote under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+Its segmentation network and WeSpeaker feature extractor were adapted to
+fixed-shape Core ML models for local inference (FP32 segmentation, FP16 features).
+The PLDA model was trained by [BUT Speech@FIT](https://speech.fit.vut.cz/).
+The app bundle does not contain these model weights.

@@ -6,13 +6,6 @@ import XCTest
 
 @MainActor
 final class RecordingControllerPanelTests: XCTestCase {
-    override class func setUp() {
-        super.setUp()
-        if ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] == "true" {
-            XCTestObservationCenter.shared.addTestObserver(CIProgress.shared)
-        }
-    }
-
     func testPanelToggleAccessibilityObservationFailsClosedWhenControlCannotBeObserved() {
         let presenter = RecordingControllerPanelPresenter()
 
@@ -423,49 +416,5 @@ private struct RecordingControllerPresenterFactorySpy:
 
     func makePresenter() -> any RecordingControllerPresenting {
         presenter
-    }
-}
-
-// Temporary diagnostic for the hosted macOS runner. Only inspect this XCTest process.
-private final class CIProgress: NSObject, XCTestObservation {
-    static let shared = CIProgress()
-    private let lock = NSLock()
-    private var active: UUID?
-    private func trace(_ message: String) {
-        FileHandle.standardError.write(Data(("[ci-test] " + message + "\n").utf8))
-    }
-
-    func testCaseWillStart(_ testCase: XCTestCase) {
-        let name = testCase.name
-        let id = UUID()
-        lock.withLock { active = id }
-        trace("start " + name)
-        DispatchQueue.global().asyncAfter(deadline: .now() + 45) { [self] in
-            guard lock.withLock({ active == id }) else { return }
-            trace("still running after 45s " + name)
-            let file = FileManager.default.temporaryDirectory.appendingPathComponent(id.uuidString)
-            let sample = Process()
-            sample.executableURL = URL(fileURLWithPath: "/usr/bin/sample")
-            sample.arguments = [String(getpid()), "1", "20", "-file", file.path]
-            sample.standardOutput = FileHandle.nullDevice
-            sample.standardError = FileHandle.nullDevice
-            do {
-                try sample.run()
-                sample.waitUntilExit()
-                let report = try String(contentsOf: file, encoding: .utf8)
-                try? FileManager.default.removeItem(at: file)
-                let lines = report.components(separatedBy: "Call graph:").last?.split(separator: "\n") ?? []
-                for line in lines.prefix(160) where line.contains("(in ") {
-                    trace(String(line.prefix(380)))
-                }
-            } catch { trace("sample unavailable") }
-            guard lock.withLock({ active == id }) else { return }
-            trace("diagnostic run stopped on stalled test " + name)
-            exit(EXIT_FAILURE)
-        }
-    }
-
-    func testCaseDidFinish(_ testCase: XCTestCase) {
-        lock.withLock { active = nil }
     }
 }

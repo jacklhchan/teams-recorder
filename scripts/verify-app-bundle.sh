@@ -44,6 +44,7 @@ test ! -e "$APP/Contents/Resources/google_live_captions.py"
 test -f "$APP/Contents/Resources/qwen_live_captions.py"
 test -f "$APP/Contents/Resources/dialogue_captions.py"
 test -f "$APP/Contents/Resources/remote_speakers.py"
+test -f "$APP/Contents/Resources/postcall_diarize.py"
 test ! -e "$APP/Contents/Resources/transcribe-openai-compatible.sh"
 test ! -e "$APP/Contents/Resources/transcribe-qwen-asr.sh"
 test ! -e "$APP/Contents/Resources/openai_asr_longform.py"
@@ -95,6 +96,7 @@ FORBIDDEN_BUNDLE_CONTENT="$(
     ! -path "$APP/Contents/Resources/qwen_live_captions.py" \
     ! -path "$APP/Contents/Resources/dialogue_captions.py" \
     ! -path "$APP/Contents/Resources/remote_speakers.py" \
+    ! -path "$APP/Contents/Resources/postcall_diarize.py" \
     ! -path "$APP/Contents/Resources/your_dot_bridge.py" \
     ! -path "$APP/Contents/Resources/qwen_forced_aligner.py" \
     -print -quit

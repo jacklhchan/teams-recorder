@@ -59,6 +59,93 @@ class BridgeTests(unittest.TestCase):
         return self.bridge.subscribe(dict(name="transcript.shared", arguments={},
             delivery=dict(mode="webhook", url="https://receiver.example/events", secret=self.secret)))
 
+    def test_stdio_readback_requires_complete_transcript_then_idempotent_ack(self):
+        text = "測試🙂" * 6001
+        value = self.request(text)
+        rid = value["id"]
+        path = f"readback/{rid}.json"
+        args = [sys.executable, "-I", "-B", str(SCRIPT), "--outbox", str(self.root)]
+
+        def call(name, **fields):
+            request = dict(jsonrpc="2.0", id=1, method="tools/call", params=dict(name=name, arguments=fields))
+            run = subprocess.run(args, input=json.dumps(request) + "\n", capture_output=True, text=True, timeout=5)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertNotIn("測試", run.stderr)
+            return json.loads(run.stdout)
+
+        def page(offset):
+            return call("recorder_get_shared_transcript", request_id=rid, offset=offset)["result"]["structuredContent"]
+
+        def ack(sha):
+            return call("recorder_ack_shared_transcript", request_id=rid, transcript_sha256=sha)
+
+        # Restarts between every operation, with gaps and duplicated pages.
+        self.assertIn("result", call("recorder_list_shared_transcripts"))
+        self.assertFalse((self.root / path).exists())
+        page(12000)
+        first = page(0)
+        self.assertEqual(first, page(0))
+        self.assertNotIn("served_at", self.bridge.disk.read(path))
+        self.assertIn("error", ack(value["transcript_sha256"]))
+        last = page(first["next_offset"])
+        body = first["transcript"] + last["transcript"]
+        self.assertEqual(body, text)
+        self.assertIn("served_at", self.bridge.disk.read(path))
+        self.assertNotIn("confirmed_at", self.bridge.disk.read(path))
+        self.assertIn("error", ack("0" * 64))
+        sha = hashlib.sha256(body.encode()).hexdigest()
+        self.bridge.disk.write("policy.json", {"schema_version": 1, "enabled": False})
+        self.assertIn("error", ack(sha))
+        self.assertNotIn("confirmed_at", self.bridge.disk.read(path))
+        self.bridge.disk.write("policy.json", {"schema_version": 1, "enabled": True})
+        receipt = ack(sha)["result"]["structuredContent"]
+        self.assertEqual(receipt["confirmed_at"], self.bridge.disk.read(path)["confirmed_at"])
+        self.assertEqual(receipt, ack(sha)["result"]["structuredContent"])
+        self.assertNotIn("測試", (self.root / path).read_text())
+        self.assertNotIn("Planning", (self.root / path).read_text())
+
+    def test_superseded_and_cancelled_auto_shares_cannot_be_read_or_retried(self):
+        first, second, manual = (self.request(text)["id"] for text in ("revision 1", "revision 2", "manual"))
+        for rid in [first, second]:
+            (self.root / f"requests/{rid}.json").rename(self.root / f"automatic-requests/{rid}.json")
+        self.assertEqual(self.bridge.disk.files("requests"), [manual])
+        self.assertEqual(self.bridge.request_ids(), [manual])
+        with self.assertRaises(ValueError):
+            self.bridge.get_transcript(first)
+        policy = dict(revokedThrough=0, entries={
+            first: dict(meeting="1" * 64, since=1, superseded=False, manual=False),
+            second: dict(meeting="1" * 64, since=1, superseded=False, manual=False)})
+        self.bridge.disk.write("automatic.json", policy)
+        self.subscribe()
+        self.transport.status = 503
+        self.bridge.deliver_pending()
+        policy["entries"][first]["superseded"] = True
+        self.bridge.disk.write("automatic.json", policy)
+        with self.assertRaises(ValueError):
+            self.bridge.get_transcript(first)
+        self.assertEqual(self.bridge.get_transcript(second)["transcript"], "revision 2")
+        policy["revokedThrough"] = 1
+        self.bridge.disk.write("automatic.json", policy)
+        for rid in [first, second]:
+            self.bridge.disk.write(f"retry/{rid}.json", {})
+        self.transport.calls.clear()
+        self.now += 60
+        restarted = self.module.Bridge(self.root, self.transport, clock=lambda: self.now)
+        self.assertEqual([item["id"] for item in restarted.list_transcripts()["requests"]], [manual])
+        with self.assertRaises(ValueError):
+            restarted.get_transcript(second)
+        restarted.deliver_pending()
+        self.assertEqual([json.loads(call[1])["eventId"] for call in self.transport.calls], [manual])
+        policy["entries"][first]["manual"] = True
+        self.bridge.disk.write("automatic.json", policy)
+        self.assertEqual(restarted.get_transcript(first)["transcript"], "revision 1")
+
+    def test_pull_only_bridge_idle_worker_does_not_open_meeting_files(self):
+        self.request()
+        self.bridge.read_request = lambda *_: self.fail("Idle worker opened a transcript")
+        self.bridge.deliver_pending()
+        self.assertFalse(self.transport.calls)
+
     def test_isolated_probe_seeds_only_new_directory_and_requires_both_pages(self):
         # Running the real CLI with stdin closed also detects accidental server startup.
         folder = self.root.parent / "new-fixture"
@@ -159,6 +246,9 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(event["eventId"], request["id"])
         self.assertEqual(event["data"]["meeting_started_at"], request["meeting_started_at"])
         self.assertNotIn("transcript", event["data"])
+        self.assertEqual(self.bridge.disk.files("readback"), [])
+        with self.assertRaises(ValueError):
+            self.bridge.update_readback(request["id"], request["transcript_sha256"])
         self.assertLess(len(body), 256 * 1024)
         signed = f"{headers['webhook-id']}.{headers['webhook-timestamp']}.".encode() + body
         expected = base64.b64encode(hmac.new(b"a" * 32, signed, hashlib.sha256).digest()).decode()

@@ -170,6 +170,8 @@ final class AppModel: ObservableObject {
         runner.timeout = .seconds(120)
         return try await runner.meetingNotes(source, language: language, template: template, privacy: privacy)
     }
+    let dsh: DSHDelivery
+    private var handoffSince: Double? { [autoDotSince, dsh.state.since].compactMap { $0 }.min() }
     private let postMeetingQueue: TeamsPostMeetingQueue
     private var postMeetingRunning: TeamsPostMeetingJob?
     private var reportedProcessingFailures = Set<UUID>()
@@ -563,6 +565,7 @@ final class AppModel: ObservableObject {
         teamsNotesTemplate = defaults.string(forKey: "teamsNotesTemplate").flatMap(TeamsNotesTemplate.init(rawValue:)) ?? .internalMeeting
         housekeepingInstructions = defaults.string(forKey: "teamsHousekeepingInstructions")
             ?? "整理會議重點、已作決定、待辦事項、負責人、限期及未解決問題。未有提及的資料請留空。"
+        dsh = DSHDelivery(file: appPaths.appSupportDirectory.appendingPathComponent("DSH/delivery.json"))
         postMeetingQueue = TeamsPostMeetingQueue(storeURL: appPaths.appSupportDirectory
             .appendingPathComponent("Teams Post Meeting/queue.json"))
         self.recordingSourceMetadataUpdater = recordingSourceMetadataUpdater
@@ -749,6 +752,12 @@ final class AppModel: ObservableObject {
         capturePersistence = CaptureSelectionPersistence(defaults: defaults)
         captureSelection = capturePersistence.loadSelection()
         selectedMicrophoneUID = capturePersistence.loadMicrophoneUID()
+        dsh.resolve = { [weak self] item in
+            guard let self, !self.isShutDown, self.teamsPostMeetingEnabled,
+                  self.privacyModePolicy.admitThirdPartyProcessing() == .allowed,
+                  let since = self.dsh.state.since, let codex = self.codexPostCallSince else { throw DSHFailure.authorization }
+            return try self.postMeetingQueue.dshText(item, in: self.outputFolder, since: since, codex: codex)
+        }
         activePrivacyModePolicy.$isEnabled
             .removeDuplicates()
             .sink { [weak self] enabled in
@@ -758,6 +767,8 @@ final class AppModel: ObservableObject {
                 }
                 self.captions.setPrivacyMode(enabled)
                 self.dotSharingFeature.synchronizePrivacyMode(enabled: enabled)
+                self.dsh.privacy(enabled)
+                if !enabled && self.dsh.enabled { self.refreshPostMeetingJobs() }
                 self.schedulePostMeetingWork()
                 guard enabled else { return }
                 if let id = self.notesRunningID { self.cancelTeamsNotes(id) }
@@ -781,9 +792,9 @@ final class AppModel: ObservableObject {
             }
             .store(in: &cancellables)
         self.transcriptionFeature.onManualAstraCommit = { [weak self] session, revision, sha in
-            guard let self, self.autoDotSince != nil else { return }
+            guard let self, self.handoffSince != nil else { return }
             guard let sha else {
-                self.statusMessage = "Audio verification failed. Automatic Dot sharing was stopped."
+                self.statusMessage = "Audio verification failed. Automatic sharing was stopped."
                 self.reportProcessingFailure(self.postMeetingJobs.first { $0.folderURL.path == session.folderURL.path }?.id ?? UUID())
                 return
             }
@@ -1152,6 +1163,7 @@ final class AppModel: ObservableObject {
         clearTeamsOpeningAudio()
         guard !isShutDown else { return }
         isShutDown = true
+        dsh.stop()
         postMeetingTask?.cancel()
         receiptMonitor?.cancel()
         if let id = notesRunningID { cancelTeamsNotes(id) }
@@ -2687,7 +2699,7 @@ final class AppModel: ObservableObject {
         }
         // Use a verified private snapshot for an eligible manual Teams run,
         // just as for automatic transcription. Preserve the chosen language.
-        if options.engine == .codex, let since = autoDotSince, let codex = codexPostCallSince,
+        if options.engine == .codex, let since = handoffSince, let codex = codexPostCallSince,
            let job = postMeetingJobs.first(where: { $0.folderURL.path == session.folderURL.path }),
            let digest = job.manualAstraDigest(folder: session.folderURL, recording: session.recordingURL,
                                               since: since, codex: codex) {
@@ -3661,6 +3673,10 @@ extension AppModel {
             defaults.set(since, forKey: "teamsAstraDotSince")
             autoDotSince = since
         } else {
+            if let since = autoDotSince {
+                do { try dotSharingFeature.store.revokeAutomatic(through: since) }
+                catch { statusMessage = "未能撤回 Your dot 待送項目，請檢查本機佇列。" }
+            }
             defaults.removeObject(forKey: "teamsAstraDotSince")
             autoDotSince = nil
         }
@@ -3674,6 +3690,7 @@ extension AppModel {
             defaults.set(since, forKey: "teamsCodexPostCallSince")
             codexPostCallSince = since
         } else {
+            dsh.enable(false)
             setAutoDotEnabled(false)
             if postMeetingRunning?.codexAuthorization != nil { pauseRunningPostMeeting() }
             // A delayed publication from the previous mode cannot switch destinations.
@@ -3701,7 +3718,9 @@ extension AppModel {
     }
 
     private func refreshPostMeetingJobs() {
-        let current = postMeetingQueue.jobs(in: outputFolder).filter {
+        let jobs = postMeetingQueue.jobs(in: outputFolder)
+        dsh.register(jobs, codex: codexPostCallSince)
+        let current = jobs.filter {
             $0.stage != .completed && $0.stage != .skipped
         }
         if postMeetingJobs != current { postMeetingJobs = current }
@@ -3713,7 +3732,7 @@ extension AppModel {
             autoDotSince.map { job.meetingStart.timeIntervalSince1970 >= $0 } == true
         try postMeetingQueue.setStage(stage, for: job.id, in: outputFolder, errorMessage: message,
                                       queuedNotes: stage == .ready ? queuedNotes(for: job, committed: committed) : nil,
-                                      pendingDotSHA: autoDot ? committed?.sha256 : nil)
+                                      pendingDotSHA: autoDot ? committed?.sha256 : nil, astraSHA: committed?.sha256)
         if stage == .needsAttention { reportProcessingFailure(job.id) }
         refreshPostMeetingJobs()
     }
@@ -3755,7 +3774,7 @@ extension AppModel {
     }
 
     func manualAstraCommitted(session: RecordingSession, revision: TranscriptDocumentRevision, mediaSHA: String? = nil) {
-        guard !isShutDown, teamsPostMeetingEnabled, let since = autoDotSince, let codex = codexPostCallSince,
+        guard !isShutDown, teamsPostMeetingEnabled, let since = handoffSince, let codex = codexPostCallSince,
               privacyModePolicy.admitThirdPartyProcessing() == .allowed else { return }
         do {
             try postMeetingQueue.rememberManualAstra(session: session, revision: revision,
@@ -3797,11 +3816,12 @@ extension AppModel {
                 try changePostMeetingStage(.needsAttention, running, message: lastTranscriptionStatus)
             }
         }
-        if let since = autoDotSince, let codex = codexPostCallSince,
+        if let since = handoffSince, let codex = codexPostCallSince,
            privacyModePolicy.admitThirdPartyProcessing() == .allowed {
             do {
                 if try postMeetingQueue.reconcileAstra(in: outputFolder, dotSince: since,
-                        codexSince: codex, store: dotSharingFeature.store) {
+                        codexSince: codex, store: dotSharingFeature.store,
+                    dotEnabledSince: autoDotSince, dotEnabled: autoDotSince != nil) {
                     let previous = Set(postMeetingJobs.filter { $0.stage == .needsAttention }.map(\.id))
                     refreshPostMeetingJobs()
                     for job in postMeetingJobs where job.stage == .needsAttention && !previous.contains(job.id) {
@@ -3812,7 +3832,7 @@ extension AppModel {
                 statusMessage = "Could not verify the Astra handoff. Check the Dot queue."
                 if let id = postMeetingJobs.first?.id { reportProcessingFailure(id) }
             }
-            for job in postMeetingJobs where job.stage == .ready && job.pendingDotSHA != nil {
+            for job in postMeetingJobs where autoDotSince != nil && job.stage == .ready && job.pendingDotSHA != nil {
                 do {
                     guard let digest = job.pendingDotSHA, let id = try postMeetingQueue.enqueueAstraForDot(
                         job, workspace: outputFolder, committedSHA: digest, dotSince: autoDotSince,
@@ -3863,6 +3883,13 @@ extension AppModel {
             return
         }
     }
+
+    func handoffJobs() -> [TeamsPostMeetingJob] {
+        guard !privacyModeEnabled else { return [] }
+        return postMeetingQueue.jobs(in: outputFolder).filter { $0.dotRequestID != nil || $0.pendingDotSHA != nil || $0.astraCommitSHA != nil }
+    }
+
+    func retryDotHandoff() { schedulePostMeetingWork() }
 
     func skipPostMeeting(_ id: UUID) {
         guard !confirmingPostMeeting.contains(id), let job = postMeetingJobs.first(where: { $0.id == id }) else { return }
@@ -4029,11 +4056,20 @@ extension AppModel {
             let request = try DotShareRequest.make(title: session.displayName, meetingStart: job.meetingStart,
                 timeZoneID: job.timezoneID, instructions: housekeepingInstructions, transcript: text)
             if notesRunningID == id { cancelTeamsNotes(id) }
+            if !usingNotes, let existing = job.dotRequestID,
+               let saved = try? dotSharingFeature.store.readRequest(id: existing),
+               saved.transcript.utf8.elementsEqual(text.utf8), saved.instructions == request.instructions {
+                try postMeetingQueue.completeManualHandoff(job, requestID: existing, in: workspace)
+                refreshPostMeetingJobs()
+                statusMessage = "呢個版本已經交畀 Your dot，唔會重複排隊。"
+                return true
+            }
             let result = await dotSharingFeature.handoffConfirmed(request, sourceFolder: usingNotes ? nil : job.folderURL,
                                                                   webinar: job.isWebinar)
             statusMessage = result.message
             guard result.accepted else { return false }
-            try postMeetingQueue.setStage(.completed, for: id, in: workspace)
+            try postMeetingQueue.completeManualHandoff(job,
+                requestID: result.route == .pluginOutbox && !usingNotes ? result.requestID : nil, in: workspace)
             refreshPostMeetingJobs()
             return true
         } catch {

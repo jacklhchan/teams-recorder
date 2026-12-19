@@ -4,11 +4,102 @@ import Foundation
 struct DotShareOutbox: Sendable {
     let root: URL
 
+    // Persist only request IDs and authorization metadata. A pre-existing
+    // unmarked snapshot is never silently reclassified as an automatic share.
+    private struct AutomaticPolicy: Codable {
+        struct Entry: Codable {
+            let meeting: String
+            let since: Double
+            var superseded = false
+            var manual = false
+        }
+
+        var revokedThrough: Double = 0
+        var entries = [String: Entry]()
+
+        func withdrawn(_ id: String) -> Bool {
+            guard let entry = entries[id], !entry.manual else { return false }
+            return entry.superseded || entry.since <= revokedThrough
+        }
+    }
+
+    private var automaticURL: URL { root.appendingPathComponent("automatic.json") }
+
+    private func automaticPolicy() throws -> AutomaticPolicy {
+        var info = stat()
+        if lstat(automaticURL.path, &info) != 0, errno == ENOENT { return .init() }
+        return try JSONDecoder().decode(AutomaticPolicy.self, from: read(automaticURL, maximumBytes: 4_194_304))
+    }
+
+    private func updateAutomatic(_ change: (inout AutomaticPolicy) throws -> Void) throws {
+        try prepare()
+        let descriptor = open(root.appendingPathComponent("automatic.lock").path,
+                              O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard descriptor >= 0 else { throw DotSharingError.unsafeOutbox }
+        defer { Darwin.close(descriptor) }
+        var info = stat()
+        guard fstat(descriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+              info.st_nlink == 1, info.st_uid == getuid(), info.st_mode & 0o077 == 0,
+              flock(descriptor, LOCK_EX) == 0 else { throw DotSharingError.unsafeOutbox }
+        var policy = try automaticPolicy()
+        try change(&policy)
+        let data = try JSONEncoder().encode(policy)
+        guard data.count <= 4_194_304 else { throw DotSharingError.unsafeOutbox }
+        try write(data, to: automaticURL)
+    }
+
+    func revokeAutomatic(through since: Double) throws {
+        guard since.isFinite, since > 0 else { throw DotSharingError.unavailable }
+        try updateAutomatic { $0.revokedThrough = max($0.revokedThrough, since) }
+    }
+
+    func supersede(id: String) throws {
+        try validateID(id)
+        try updateAutomatic { $0.entries[id]?.superseded = true }
+    }
+
+    func enqueueAutomatic(_ request: DotShareRequest, meetingID: String, authorizedSince: Double) throws -> DotShareReceipt {
+        try request.validate()
+        guard !meetingID.isEmpty, authorizedSince.isFinite, authorizedSince > 0,
+              try sharingAllowed() else { throw DotSharingError.unavailable }
+        let meeting = DotShareRequest.digest(Data(meetingID.utf8))
+        guard request.meetingKey == nil || request.meetingKey == meeting else { throw DotSharingError.unsafeOutbox }
+        try updateAutomatic { policy in
+            guard authorizedSince > policy.revokedThrough, !policy.withdrawn(request.id) else {
+                throw DotSharingError.unavailable
+            }
+            if let previous = policy.entries[request.id] {
+                guard previous.meeting == meeting, previous.since == authorizedSince, !previous.superseded else {
+                    throw DotSharingError.unavailable
+                }
+            } else {
+                let manual = FileManager.default.fileExists(atPath: url("requests", request.id).path)
+                policy.entries[request.id] = .init(meeting: meeting, since: authorizedSince, manual: manual)
+            }
+            for (id, other) in policy.entries where other.meeting == meeting && id != request.id {
+                guard other.since <= authorizedSince else { throw DotSharingError.unavailable }
+                policy.entries[id]?.superseded = true
+            }
+        }
+        guard try sharingAllowed() else { throw DotSharingError.unavailable }
+        return try publish(request, automatic: true)
+    }
+
     func enqueue(_ request: DotShareRequest) throws -> DotShareReceipt {
         try request.validate()
         try prepare()
-        let destination = url("requests", request.id)
-        if FileManager.default.fileExists(atPath: destination.path) {
+        if try automaticPolicy().entries[request.id] != nil {
+            try updateAutomatic { $0.entries[request.id]?.manual = true }
+        }
+        return try publish(request)
+    }
+
+    private func publish(_ request: DotShareRequest, automatic: Bool = false) throws -> DotShareReceipt {
+        // Pre-upgrade bridges enumerate only requests/. They must not be able
+        // to bypass revocations while their stdio process is still resident.
+        let destination = url(automatic ? "automatic-requests" : "requests", request.id)
+        if FileManager.default.fileExists(atPath: url("requests", request.id).path)
+            || FileManager.default.fileExists(atPath: url("automatic-requests", request.id).path) {
             _ = try readRequest(id: request.id)
             return try readReceipt(id: request.id)
         }
@@ -24,8 +115,16 @@ struct DotShareOutbox: Sendable {
 
     func readRequest(id: String) throws -> DotShareRequest {
         try validateID(id)
+        var path = url("requests", id)
+        if !FileManager.default.fileExists(atPath: path.path) {
+            let policy = try automaticPolicy()
+            guard policy.entries[id] != nil, !policy.withdrawn(id), try sharingAllowed() else {
+                throw DotSharingError.unavailable
+            }
+            path = url("automatic-requests", id)
+        }
         let request = try JSONDecoder().decode(DotShareRequest.self,
-            from: read(url("requests", id), maximumBytes: 256 * 1_024 * 1_024))
+            from: read(path, maximumBytes: 256 * 1_024 * 1_024))
         try request.validate()
         guard request.id == id else { throw DotSharingError.unsafeOutbox }
         return request
@@ -48,7 +147,8 @@ struct DotShareOutbox: Sendable {
     func existingAstraRequest(start: Date, folderStart: Date?, text: String) throws -> String? {
         let formatter = ISO8601DateFormatter()
         let starts = [start, folderStart].compactMap { $0 }.map { floor($0.timeIntervalSince1970) }
-        for receipt in try receipts() {
+        let policy = try automaticPolicy()
+        for receipt in try receipts() where !policy.withdrawn(receipt.id) {
             guard let date = formatter.date(from: receipt.meetingStartedAt),
                   starts.contains(floor(date.timeIntervalSince1970)) else { continue }
             let request = try readRequest(id: receipt.id)
@@ -63,12 +163,34 @@ struct DotShareOutbox: Sendable {
     func failedRequests(ids: [String]) throws -> [String] {
         try ids.filter { id in
             try validateID(id)
-            return try readReceipt(id: id).state == .failed
+            guard try readReceipt(id: id).state == .failed else { return false }
+            let status = try deliveryStatus(id: id)
+            return status.lastSuccess == nil && !status.withdrawn
         }
     }
 
+    // Read only the bounded sidecars, never the transcript, when polling.
+    func deliveryStatus(id: String) throws -> DotDeliveryStatus {
+        let receipt = try readReceipt(id: id)
+        let path = url("readback", id)
+        var readback: DotDeliveryStatus.Readback?
+        if FileManager.default.fileExists(atPath: path.path) {
+            readback = try JSONDecoder().decode(DotDeliveryStatus.Readback.self,
+                                                from: read(path, maximumBytes: 4_096))
+        }
+        return try DotDeliveryStatus(receipt: receipt, readback: readback, withdrawn: automaticPolicy().withdrawn(id))
+    }
+
+    func retryDelivery(id: String) throws {
+        try requestRetry(id: id)
+    }
+
     func requestRetry(id: String) throws {
+        guard try sharingAllowed(), try deliveryStatus(id: id).canRetry else {
+            throw DotSharingError.unavailable
+        }
         _ = try readRequest(id: id)
+        guard try sharingAllowed(), try !automaticPolicy().withdrawn(id) else { throw DotSharingError.unavailable }
         try write(Data("{}".utf8), to: url("retry", id))
     }
 
@@ -101,7 +223,7 @@ struct DotShareOutbox: Sendable {
     }
 
     private func prepare() throws {
-        for directory in [root] + ["requests", "receipts", "retry"].map({ root.appendingPathComponent($0, isDirectory: true) }) {
+        for directory in [root] + ["requests", "automatic-requests", "receipts", "retry"].map({ root.appendingPathComponent($0, isDirectory: true) }) {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
                                                    attributes: [.posixPermissions: 0o700])
             try validateDirectory(directory)

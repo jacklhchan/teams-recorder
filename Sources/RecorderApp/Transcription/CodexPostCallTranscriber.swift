@@ -6,6 +6,7 @@ struct CodexPostCallTranscriber: Sendable {
     let publisher: TranscriptionArtifactPublisher
     let admission: any ThirdPartyProcessingAdmitting
     var seconds = 90
+    var analysis = LocalSpeakerAnalysis()
     var speakerTracker = PostCallSpeakers()
     var recognize: Recognize = { wav, guidance in
         let cli = try CodexCaptionReviewer.installed()
@@ -52,6 +53,24 @@ struct CodexPostCallTranscriber: Sendable {
         onProgress(.preparingChunks)
         let audioReader = try await MonoReader.make(audio, seconds: seconds)
         defer { audioReader.reader.cancelReading() }
+        let duration = audioReader.duration
+        let mic = try? PostCallMicTrack.read(folder: folder, duration: duration)
+        try Task.checkCancellation()
+        var regions: SpeakerRegions?
+        var modeLabel = analysis.mode.title
+        if analysis.mode != .lightweight {
+            onProgress(.status(message: "本機講者辨識 · "+modeLabel, phase: .transcribing))
+            do {
+                regions = try await analysis.analyze(audio: audio, duration: duration) { status in
+                    onProgress(.status(message: status, phase: .transcribing))
+                }
+            } catch {
+                try Task.checkCancellation()
+                modeLabel = "本機分析未完成，已改用 Lightweight"
+                onProgress(.status(message: modeLabel, phase: .transcribing))
+            }
+        }
+        try await admit()
         var results: [TranscriptQualityChunk] = []
         var rawSections = [String]()
         let converter = FoundationTraditionalChineseConverter()
@@ -60,14 +79,28 @@ struct CodexPostCallTranscriber: Sendable {
         while let chunk = try audioReader.next() {
             try await admit()
             let number = results.count + 1
-            onProgress(.status(message: "Codex · 6.3 Astra High · \(Int(chunk.start))s / \(Int(audioReader.duration.rounded(.up)))s",
+            onProgress(.status(message: "Codex · 6.3 Astra High · \(modeLabel) · \(Int(chunk.start))s / \(Int(audioReader.duration.rounded(.up)))s",
                                phase: .transcribing))
             let hint = "Clip duration: \(Int(chunk.duration * 1000)) ms.\n" + guidance
             let reply = try await recognize(chunk.wav, hint)
             try await admit()
             let turns = try AstraTurn.normalized(reply, duration: chunk.duration)
-            let labels = try await tracker.identify(turns, wav: chunk.wav)
-            let rawRows = AstraTurn.rows(turns, speakers: labels, offset: chunk.start)
+            let microphone = Set(turns.indices.filter { i in
+                mic?.isMic(start: chunk.start + Double(turns[i].startMs) / 1000,
+                           end: chunk.start + Double(turns[i].endMs) / 1000) == true
+            })
+            var labels = [Int?](repeating: nil, count: turns.count)
+            let others = turns.indices.filter { !microphone.contains($0) }
+            if let regions {
+                for i in others {
+                    labels[i] = regions.speaker(start: chunk.start + Double(turns[i].startMs) / 1000,
+                                                end: chunk.start + Double(turns[i].endMs) / 1000)
+                }
+            } else {
+                let remote = try await tracker.identify(others.map { turns[$0] }, wav: chunk.wav)
+                for (index, speaker) in zip(others, remote) { labels[index] = speaker }
+            }
+            let rawRows = AstraTurn.rows(turns, speakers: labels, offset: chunk.start, microphone: microphone)
             if !rawRows.isEmpty { rawSections.append(rawRows.map(\.text).joined(separator: "\n")) }
             let segments = rawRows.map {
                 ProviderTranscriptionSegment(text: converter.convert($0.text), start: $0.start, end: $0.end)
@@ -108,7 +141,7 @@ struct CodexPostCallTranscriber: Sendable {
     }
 
     /// Decode only the audio track. Keep one bounded PCM section in memory, without temporary meeting files.
-    private final class MonoReader {
+    final class MonoReader {
         let reader: AVAssetReader
         let output: AVAssetReaderTrackOutput
         let duration: Double

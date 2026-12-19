@@ -51,13 +51,16 @@ struct PostMeetingInbox: View {
                                 .accessibilityIdentifier("recorder.teams.post-meeting.notes")
                                 .help("Proofread and prepare meeting minutes with Codex")
                         }
+                        if job.astraCommitSHA != nil || job.dotRequestID != nil {
+                            HandoffControls(model: model, delivery: model.dsh, meeting: job.id)
+                        }
                         Button("Review…") { openReview(job.id) }
                             .accessibilityIdentifier("recorder.teams.post-meeting.review")
                     } else if job.stage == .needsAttention {
                         Button("Retry") { model.retryPostMeeting(job.id) }
                     }
-                    Button(job.dotRequestID == nil ? "Skip" : "Dismiss") { model.skipPostMeeting(job.id) }
-                        .help(job.dotRequestID == nil ? "Skip this meeting without sharing its transcript" : "Dismiss this reminder. The transcript has already been queued.")
+                    Button(job.dotRequestID == nil && job.astraCommitSHA == nil ? "Skip" : "Dismiss") { model.skipPostMeeting(job.id) }
+                        .help(job.dotRequestID == nil && job.astraCommitSHA == nil ? "Skip this meeting without sharing its transcript" : "Dismiss the reminder. Manage delivery and permissions in settings.")
                 }
                 .padding(.horizontal, 12).padding(.vertical, 7)
             }
@@ -189,6 +192,8 @@ struct PostMeetingSettingsControls: View {
             .background(RecorderDestinationAccessibilityMarker(identifier: "recorder.teams.post-meeting.enabled.marker"))
             Text("Teams can use completed live captions or your saved provider. Webinars require Codex and use Mandarin for post-call transcription.")
                 .font(.caption).foregroundStyle(.secondary)
+            PostCallSpeakerPicker()
+            HandoffControls(model: model, delivery: model.dsh)
             if model.teamsPostMeetingEnabled {
                 Toggle("Send new Teams and webinar audio to Codex · GPT-6.3 Astra High", isOn: Binding(
                     get: { model.codexPostCallEnabled }, set: { model.setCodexPostCallEnabled($0) }
@@ -201,7 +206,7 @@ struct PostMeetingSettingsControls: View {
                     ))
                     .disabled(model.privacyModeEnabled && model.autoDotSince == nil)
                     .accessibilityIdentifier("recorder.teams.post-meeting.dot.auto")
-                    Text("只限啟用後開始嘅 Teams 自動錄音同Webinar 錄影。自動或手動完成 Astra 轉錄後，會議名、時間、指示同原版會後稿會自動排隊一次。關閉後停止新增，私隱模式會暫停讀取。")
+                    Text("只限啟用後開始嘅 Teams 自動錄音同 Webinar。每次 Astra 完稿後，會議名、時間、指示同原版會後稿會按版本排隊。私隱模式會暫停讀取。")
                         .font(.caption).foregroundStyle(.secondary)
                     Text("Uses your ChatGPT login and keeps a separate post-call transcript. Privacy Mode pauses uploads.")
                         .font(.caption).foregroundStyle(.secondary)

@@ -20,7 +20,7 @@ struct AstraTurn: Codable, Sendable, Equatable {
         }.sorted { $0.startMs < $1.startMs }
     }
 
-    static func rows(_ turns: [Self], speakers: [Int?], offset: Double) -> [ProviderTranscriptionSegment] {
+    static func rows(_ turns: [Self], speakers: [Int?], offset: Double, microphone: Set<Int> = []) -> [ProviderTranscriptionSegment] {
         turns.enumerated().map { index, turn in
             let start = Double(turn.startMs) / 1000
             let time = Int((offset + start).rounded(.down))
@@ -31,7 +31,8 @@ struct AstraTurn: Codable, Sendable, Equatable {
                 return (n > 26 ? "A" : "") + String(UnicodeScalar(65 + (n - 1) % 26)!)
             } ?? "?"
             let words = turn.text.split(whereSeparator: \.isNewline).joined(separator: " ")
-            return .init(text: "\(timestamp) Speaker \(letters)：\(words)", start: start, end: Double(turn.endMs) / 1000)
+            let label = microphone.contains(index) ? "Mic" : "Speaker \(letters)"
+            return .init(text: "\(timestamp) \(label)：\(words)", start: start, end: Double(turn.endMs) / 1000)
         }
     }
 }

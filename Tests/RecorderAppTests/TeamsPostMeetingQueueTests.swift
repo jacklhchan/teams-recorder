@@ -386,7 +386,7 @@ final class TeamsPostMeetingQueueTests: XCTestCase {
 }
 
 @MainActor
-private final class PostMeetingFixture {
+final class PostMeetingFixture {
     let root: URL
     let workspace: URL
     let folder: URL

@@ -10,6 +10,7 @@ final class RecordingControllerRenderTests: XCTestCase {
         let window = NSWindow(contentRect: frame, styleMask: [.titled], backing: .buffered, defer: false)
         let recorder = TrackingProbe(frame: frame)
         window.contentView = recorder
+        window.center()
         window.makeKeyAndOrderFront(nil)
         defer { window.orderOut(nil); window.contentView = nil }
         try PanelRenderHost.sendEvents(to: recorder, in: window)
@@ -31,11 +32,14 @@ final class RecordingControllerRenderTests: XCTestCase {
             guard tracksRelease else { return }
             // Emulate a native control that tracks until release, but bound the
             // wait so a regression fails here instead of hanging the suite.
-            if let up = window?.nextEvent(matching: .leftMouseUp, until: Date().addingTimeInterval(0.4),
-                                          inMode: .eventTracking, dequeue: true),
-               up.window === window, up.locationInWindow == event.locationInWindow {
-                received.append("tracked-up")
+            guard let up = window?.nextEvent(matching: .leftMouseUp, until: Date().addingTimeInterval(0.4),
+                                             inMode: .eventTracking, dequeue: true) else {
+                return XCTFail("Missing mouse-up during synchronous tracking")
             }
+            // A queued event may be reconstructed by AppKit. Identify this pair
+            // by its shared timestamp, independent of window coordinate conversion.
+            XCTAssertEqual(up.timestamp, event.timestamp, accuracy: 0.000_001)
+            received.append("tracked-up")
         }
 
         override func mouseUp(with event: NSEvent) { received.append("up") }
@@ -415,10 +419,11 @@ private final class PanelRenderHost {
 
     static func sendEvents(to view: NSView, in window: NSWindow) throws {
         let location = view.convert(NSPoint(x: view.bounds.midX, y: view.bounds.midY), to: nil)
+        let timestamp = ProcessInfo.processInfo.systemUptime
         func event(_ type: NSEvent.EventType) throws -> NSEvent {
             try XCTUnwrap(NSEvent.mouseEvent(
                 with: type, location: location, modifierFlags: [],
-                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                timestamp: timestamp, windowNumber: window.windowNumber,
                 context: nil, eventNumber: 0, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0
             ))
         }
@@ -431,7 +436,7 @@ private final class PanelRenderHost {
         // The queue may copy the event and round its timestamp to nanoseconds.
         // Leave unrelated releases in the application queue.
         if let queued = NSApp.nextEvent(matching: .leftMouseUp, until: .now, inMode: .default, dequeue: false),
-           queued.windowNumber == up.windowNumber, queued.locationInWindow == up.locationInWindow,
+           queued.windowNumber == up.windowNumber,
            abs(queued.timestamp - up.timestamp) < 0.000_001,
            let release = NSApp.nextEvent(matching: .leftMouseUp, until: .now, inMode: .default, dequeue: true) {
             window.sendEvent(release)

@@ -326,6 +326,8 @@ struct TranscriptEditorView: View {
                         actions: meetingIntelligenceActionsForSession(displayedSession),
                         palette: palette
                     )
+                    SpeakerTurnsView(text: $text, report: qualityReport)
+                        .disabled(isSaving)
                     transcriptEditor
                     details
                 }

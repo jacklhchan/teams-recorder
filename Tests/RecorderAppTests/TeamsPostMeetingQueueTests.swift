@@ -88,7 +88,7 @@ final class TeamsPostMeetingQueueTests: XCTestCase {
         var job = try XCTUnwrap(f.queue.next(in: f.workspace))
         let store = DotShareOutbox(root: f.root.appendingPathComponent("dot"))
         try store.setSharingAllowed(true)
-        let transcript = "Synthetic Astra meeting, final page."
+        let transcript = "[00:00:02] Speaker A：Synthetic Astra meeting.\n[00:00:08] Speaker B：收到。"
         let quality = TranscriptQualityReport(chunks: [], finalText: transcript)
         func publish(_ model: String) throws -> String {
             let manifest = TranscriptionPublicationManifest(model: model, language: "en", chunkCount: 1,

@@ -53,7 +53,7 @@ final class PlaybackFeatureModel: ObservableObject {
         }
     }
 
-    func play(_ session: RecordingSession, successStatus: String) {
+    func play(_ session: RecordingSession, successStatus: String, startingAt: TimeInterval? = nil) {
         guard !isShutdown else { return }
 
         loadGeneration &+= 1
@@ -73,6 +73,13 @@ final class PlaybackFeatureModel: ObservableObject {
                       !self.isShutdown,
                       self.loadGeneration == generation,
                       self.activeSessionID == session.id else { return }
+                if let startingAt, startingAt.isFinite, startingAt >= 0 {
+                    let initialSeek = self.seekGeneration
+                    await coordinator.seek(to: startingAt)
+                    guard !Task.isCancelled, !self.isShutdown,
+                          self.loadGeneration == generation, self.seekGeneration == initialSeek,
+                          self.activeSessionID == session.id else { return }
+                }
                 coordinator.play()
                 self.onStatusMessage?(successStatus)
                 self.loadTask = nil

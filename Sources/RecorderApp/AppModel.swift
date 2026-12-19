@@ -2640,6 +2640,10 @@ final class AppModel: ObservableObject {
         )
     }
 
+    func playTranscriptTurn(_ session: RecordingSession, at seconds: TimeInterval) {
+        playbackFeature.play(session, successStatus: "Playing \(session.displayName)", startingAt: seconds)
+    }
+
     func playbackToggle() {
         playbackFeature.toggle()
     }

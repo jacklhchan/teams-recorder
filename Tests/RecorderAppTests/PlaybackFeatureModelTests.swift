@@ -201,6 +201,29 @@ final class PlaybackFeatureModelTests: XCTestCase {
         XCTAssertTrue(shutdownStatuses.isEmpty)
     }
 
+    func testTranscriptTimePlaysAfterSeekAndNeverStartsReplacedRecording() async {
+        let coordinator = DelayedPlaybackCoordinator()
+        let feature = PlaybackFeatureModel(coordinator: coordinator)
+        let first = makeSession()
+        let second = makeSession()
+        feature.play(first, successStatus: "first", startingAt: 12)
+        await waitUntil { coordinator.pendingLoadIDs == [first.id] }
+        coordinator.succeedLoad(for: first.id)
+        await waitUntil { coordinator.pendingSeekCount == 1 }
+        XCTAssertEqual(coordinator.playCount, 0)
+        feature.play(second, successStatus: "second", startingAt: 41)
+        coordinator.finishNextSeek()
+        await waitUntil { coordinator.pendingLoadIDs == [second.id] }
+        coordinator.succeedLoad(for: second.id)
+        await waitUntil { coordinator.seekTimes.count == 2 }
+        XCTAssertEqual(coordinator.playCount, 0)
+        XCTAssertEqual(coordinator.seekTimes, [12, 41])
+        coordinator.finishNextSeek()
+        await waitUntil { coordinator.playCount == 1 }
+        XCTAssertEqual(feature.activeSessionID, second.id)
+        feature.shutdown()
+    }
+
     func testReplacementStopAndShutdownCancelDelayedSeek() async {
         let coordinator = DelayedPlaybackCoordinator()
         let feature = PlaybackFeatureModel(coordinator: coordinator)
@@ -368,7 +391,9 @@ private final class DelayedPlaybackCoordinator: PlaybackCoordinating {
     func setVolume(_: Float) {}
     func setRate(_: Float) {}
 
-    func seek(to _: TimeInterval) async {
+    private(set) var seekTimes = [TimeInterval]()
+    func seek(to seconds: TimeInterval) async {
+        seekTimes.append(seconds)
         pendingSeekCount += 1
         await withCheckedContinuation { continuation in
             seekContinuations.append(continuation)

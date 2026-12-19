@@ -256,6 +256,20 @@ to GPT-6.3 Astra with high reasoning effort using your ChatGPT login, even with 
 captions. The app extracts audio from video and submits bounded sections in ephemeral
 Codex sessions. Each section uses Codex quota. Local Only pauses uploads.
 
+With build 417, Astra returns speech turns with estimated offsets from each audio
+section. Recorder converts these to recording time and runs CAM++ locally to group
+similar voices across sections. Its speaker vectors live only for the current job.
+The local speech Python runtime and the verified model from
+`scripts/install-live-speaker-model.sh` are required for voice matching.
+Short, ambiguous or overlapping speech and missing model support can produce
+**Speaker ?**. Letter labels are per recording and do not verify identities.
+
+Open the saved transcript and expand **講者與時間**. Click a timestamp to play
+from that point, or a speaker to rename matching labels in the draft. Save the
+draft to keep the changes. You can edit an individual line directly. The original
+Astra snapshot queued for Dot includes timestamps and labels. Later local edits
+do not replace a queued copy or trigger another automatic handoff.
+
 The recording menu's **Transcribe** action also offers a per-recording choice of Codex
 or your saved provider. Codex transcription requires a compatible Codex CLI and account.
 An error keeps the live transcript and offers retry for automatic jobs. Recorder does

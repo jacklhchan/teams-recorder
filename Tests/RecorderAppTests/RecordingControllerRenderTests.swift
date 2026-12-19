@@ -5,6 +5,46 @@ import XCTest
 
 @MainActor
 final class RecordingControllerRenderTests: XCTestCase {
+    func testSyntheticClickSuppliesReleaseDuringSynchronousTracking() throws {
+        let frame = NSRect(x: 0, y: 0, width: 140, height: 60)
+        let window = NSWindow(contentRect: frame, styleMask: [.titled], backing: .buffered, defer: false)
+        let recorder = TrackingProbe(frame: frame)
+        window.contentView = recorder
+        window.center()
+        window.makeKeyAndOrderFront(nil)
+        defer { window.orderOut(nil); window.contentView = nil }
+        try PanelRenderHost.sendEvents(to: recorder, in: window)
+        XCTAssertEqual(recorder.received, ["down", "tracked-up"])
+
+        recorder.tracksRelease = false
+        recorder.received.removeAll()
+        try PanelRenderHost.sendEvents(to: recorder, in: window)
+        XCTAssertEqual(recorder.received, ["down", "up"])
+    }
+
+    private final class TrackingProbe: NSView {
+        var tracksRelease = true
+        var received: [String] = []
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+        override func mouseDown(with event: NSEvent) {
+            received.append("down")
+            guard tracksRelease else { return }
+            // Emulate a native control that tracks until release, but bound the
+            // wait so a regression fails here instead of hanging the suite.
+            guard let up = window?.nextEvent(matching: .leftMouseUp, until: Date().addingTimeInterval(0.4),
+                                             inMode: .eventTracking, dequeue: true) else {
+                return XCTFail("Missing mouse-up during synchronous tracking")
+            }
+            // A queued event may be reconstructed by AppKit. Identify this pair
+            // by its shared timestamp, independent of window coordinate conversion.
+            XCTAssertEqual(up.timestamp, event.timestamp, accuracy: 0.000_001)
+            received.append("tracked-up")
+        }
+
+        override func mouseUp(with event: NSEvent) { received.append("up") }
+    }
+
     func testSpeakerTurnButtonsPlayCorrectSavedTime() throws {
         var requested: [Double] = []
         let text = "[00:00:01] Speaker A：Hello\n[00:00:33] Jack：第二項"
@@ -371,8 +411,38 @@ private final class PanelRenderHost {
     func boundsContain(_ productionIdentifier: String) -> Bool { guard let view = locationMarker(for: productionIdentifier) else { return false }; return hostingView.bounds.contains(hostingView.convert(view.bounds, from: view)) }
     func locationMarkerFrame(_ productionIdentifier: String) -> NSRect? { guard let view = locationMarker(for: productionIdentifier) else { return nil }; return hostingView.convert(view.bounds, from: view) }
     func click(_ productionIdentifier: String) throws { try rawClick(productionIdentifier) }
-    func rawClick(_ productionIdentifier: String) throws { let view = try XCTUnwrap(locationMarker(for: productionIdentifier), "missing marker for \(productionIdentifier)"); try sendEvents(to: view); render() }
-    private func sendEvents(to view: NSView) throws { let location = view.convert(.init(x: view.bounds.midX, y: view.bounds.midY), to: nil); for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] { let event = try XCTUnwrap(NSEvent.mouseEvent(with: type, location: location, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0), "missing \(type) event"); window.sendEvent(event) } }
+    func rawClick(_ productionIdentifier: String) throws {
+        let view = try XCTUnwrap(locationMarker(for: productionIdentifier), "missing marker for \(productionIdentifier)")
+        try Self.sendEvents(to: view, in: window)
+        render()
+    }
+
+    static func sendEvents(to view: NSView, in window: NSWindow) throws {
+        let location = view.convert(NSPoint(x: view.bounds.midX, y: view.bounds.midY), to: nil)
+        let timestamp = ProcessInfo.processInfo.systemUptime
+        func event(_ type: NSEvent.EventType) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.mouseEvent(
+                with: type, location: location, modifierFlags: [],
+                timestamp: timestamp, windowNumber: window.windowNumber,
+                context: nil, eventNumber: 0, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0
+            ))
+        }
+        let down = try event(.leftMouseDown)
+        let up = try event(.leftMouseUp)
+        // AppKit can track synchronously inside mouseDown. Queue the release
+        // first and dispatch it ourselves only if tracking did not consume it.
+        NSApp.postEvent(up, atStart: true)
+        window.sendEvent(down)
+        // The queue may copy the event and round its timestamp to nanoseconds.
+        // Leave unrelated releases in the application queue.
+        if let queued = NSApp.nextEvent(matching: .leftMouseUp, until: .now, inMode: .default, dequeue: false),
+           queued.windowNumber == up.windowNumber,
+           abs(queued.timestamp - up.timestamp) < 0.000_001,
+           let release = NSApp.nextEvent(matching: .leftMouseUp, until: .now, inMode: .default, dequeue: true) {
+            window.sendEvent(release)
+        }
+    }
+
     private func render() { RunLoop.main.run(until: Date().addingTimeInterval(0.03)); window.layoutIfNeeded(); hostingView.layoutSubtreeIfNeeded() }
     private func view(_ identifier: String) -> NSView? { allViews(hostingView).first { $0.accessibilityIdentifier() == identifier } }
     private func locationMarker(for productionIdentifier: String) -> NSView? { view("\(productionIdentifier).marker") }

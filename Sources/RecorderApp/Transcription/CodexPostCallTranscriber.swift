@@ -5,7 +5,8 @@ struct CodexPostCallTranscriber: Sendable {
     typealias Recognize = @Sendable (Data, String) async throws -> [AstraTurn]
     let publisher: TranscriptionArtifactPublisher
     let admission: any ThirdPartyProcessingAdmitting
-    var seconds = 90
+    var seconds = 60
+    var batchSize = 1
     var analysis = LocalSpeakerAnalysis()
     var speakerTracker = PostCallSpeakers()
     var recognize: Recognize = { wav, guidance in
@@ -31,6 +32,49 @@ struct CodexPostCallTranscriber: Sendable {
             throw CodexCaptionReviewError.privacyBlocked
         }
         try Task.checkCancellation()
+    }
+
+    private typealias Clip = (wav: Data, start: Double, duration: Double)
+
+    /// Only retry the affected clip. A new attempt must pass the same privacy
+    /// and cancellation checks as the original, including after backoff.
+    private func transcribeClip(_ clip: Clip, guidance: String,
+                                onProgress: @escaping @Sendable (TranscriptionServiceProgress) -> Void) async throws -> [AstraTurn] {
+        let hint = "Clip duration: \(Int(clip.duration * 1000)) ms.\n" + guidance
+        for attempt in 0...2 {
+            try await admit()
+            do {
+                let reply = try await recognize(clip.wav, hint)
+                try await admit()
+                return try AstraTurn.normalized(reply, duration: clip.duration)
+            } catch let error as CodexAudioSession.Failure {
+                try await admit()
+                guard attempt < 2 else { throw error }
+                switch error {
+                case .timedOut, .unavailable, .invalidResponse: break
+                case .loginRequired, .wrongModel, .tooLarge: throw error
+                }
+                onProgress(.status(message: "Codex · \(Int(clip.start))s · 重試 \(attempt + 1)/2", phase: .transcribing))
+                try await Task.sleep(for: .seconds(attempt == 0 ? 1 : 4))
+            }
+        }
+        throw CodexAudioSession.Failure.unavailable
+    }
+
+    /// Bound in-flight audio and reorder responses before stateful speaker tracking.
+    private func recognizeBatch(_ clips: [Clip], guidance: String,
+                                onProgress: @escaping @Sendable (TranscriptionServiceProgress) -> Void) async throws -> [[AstraTurn]] {
+        try await withThrowingTaskGroup(of: (Int, [AstraTurn]).self) { group in
+            for (index, clip) in clips.enumerated() {
+                group.addTask {
+                    (index, try await transcribeClip(clip, guidance: guidance, onProgress: onProgress))
+                }
+            }
+            var ordered = Array(repeating: [AstraTurn](), count: clips.count)
+            for try await (index, turns) in group { ordered[index] = turns }
+            try await admit()
+            return ordered
+        }
     }
 
     func run(audio: URL, folder: URL, options: TranscriptionRequestOptions,
@@ -76,41 +120,47 @@ struct CodexPostCallTranscriber: Sendable {
         let converter = FoundationTraditionalChineseConverter()
         var tracker = speakerTracker
         var bytes = 0
-        while let chunk = try audioReader.next() {
+        while true {
             try await admit()
-            let number = results.count + 1
-            onProgress(.status(message: "Codex · 6.3 Astra High · \(modeLabel) · \(Int(chunk.start))s / \(Int(audioReader.duration.rounded(.up)))s",
+            var clips = [Clip]()
+            for _ in 0..<min(3, max(1, batchSize)) {
+                guard let clip = try audioReader.next() else { break }
+                clips.append(clip)
+            }
+            guard let first = clips.first else { break }
+            onProgress(.status(message: "Codex · 6.3 Astra High · \(modeLabel) · \(Int(first.start))s / \(Int(duration.rounded(.up)))s",
                                phase: .transcribing))
-            let hint = "Clip duration: \(Int(chunk.duration * 1000)) ms.\n" + guidance
-            let reply = try await recognize(chunk.wav, hint)
-            try await admit()
-            let turns = try AstraTurn.normalized(reply, duration: chunk.duration)
-            let microphone = Set(turns.indices.filter { i in
-                mic?.isMic(start: chunk.start + Double(turns[i].startMs) / 1000,
-                           end: chunk.start + Double(turns[i].endMs) / 1000) == true
-            })
-            var labels = [Int?](repeating: nil, count: turns.count)
-            let others = turns.indices.filter { !microphone.contains($0) }
-            if let regions {
-                for i in others {
-                    labels[i] = regions.speaker(start: chunk.start + Double(turns[i].startMs) / 1000,
-                                                end: chunk.start + Double(turns[i].endMs) / 1000)
+            let replies = try await recognizeBatch(clips, guidance: guidance, onProgress: onProgress)
+            for (chunk, turns) in zip(clips, replies) {
+                try await admit()
+                let number = results.count + 1
+                let microphone = Set(turns.indices.filter { i in
+                    mic?.isMic(start: chunk.start + Double(turns[i].startMs) / 1000,
+                               end: chunk.start + Double(turns[i].endMs) / 1000) == true
+                })
+                var labels = [Int?](repeating: nil, count: turns.count)
+                let others = turns.indices.filter { !microphone.contains($0) }
+                if let regions {
+                    for i in others {
+                        labels[i] = regions.speaker(start: chunk.start + Double(turns[i].startMs) / 1000,
+                                                    end: chunk.start + Double(turns[i].endMs) / 1000)
+                    }
+                } else {
+                    let remote = try await tracker.identify(others.map { turns[$0] }, wav: chunk.wav)
+                    for (index, speaker) in zip(others, remote) { labels[index] = speaker }
                 }
-            } else {
-                let remote = try await tracker.identify(others.map { turns[$0] }, wav: chunk.wav)
-                for (index, speaker) in zip(others, remote) { labels[index] = speaker }
+                let rawRows = AstraTurn.rows(turns, speakers: labels, offset: chunk.start, microphone: microphone)
+                if !rawRows.isEmpty { rawSections.append(rawRows.map(\.text).joined(separator: "\n")) }
+                let segments = rawRows.map {
+                    ProviderTranscriptionSegment(text: converter.convert($0.text), start: $0.start, end: $0.end)
+                }
+                let text = segments.map(\.text).joined(separator: "\n")
+                try await admit()
+                bytes += text.utf8.count + 1
+                guard bytes <= SecureTranscriptDocumentReader.maximumBytes else { throw Failure.tooLarge }
+                results.append(TranscriptQualityChecker.check(text: text, segments: segments, chunkIndex: number,
+                                                            start: chunk.start, duration: chunk.duration))
             }
-            let rawRows = AstraTurn.rows(turns, speakers: labels, offset: chunk.start, microphone: microphone)
-            if !rawRows.isEmpty { rawSections.append(rawRows.map(\.text).joined(separator: "\n")) }
-            let segments = rawRows.map {
-                ProviderTranscriptionSegment(text: converter.convert($0.text), start: $0.start, end: $0.end)
-            }
-            let text = segments.map(\.text).joined(separator: "\n")
-            try await admit()
-            bytes += text.utf8.count + 1
-            guard bytes <= SecureTranscriptDocumentReader.maximumBytes else { throw Failure.tooLarge }
-            results.append(TranscriptQualityChecker.check(text: text, segments: segments, chunkIndex: number,
-                                                        start: chunk.start, duration: chunk.duration))
         }
         // Audio sections are disjoint. Do not strip phrases that happen to repeat across a boundary.
         let raw = rawSections.joined(separator: "\n")
@@ -140,7 +190,7 @@ struct CodexPostCallTranscriber: Sendable {
         return try OwnerOnlyArtifactWriter.readRegularFile(at: url, maximumBytes: SecureTranscriptDocumentReader.maximumBytes)
     }
 
-    /// Decode only the audio track. Keep one bounded PCM section in memory, without temporary meeting files.
+    /// Decode only the audio track. Keep only a bounded batch in memory, without temporary meeting files.
     final class MonoReader {
         let reader: AVAssetReader
         let output: AVAssetReaderTrackOutput

@@ -172,7 +172,7 @@ final class TranscriptionJobCoordinator: ObservableObject {
                         onProgress: progressHandler
                     )
                 } else if let admission {
-                    result = try await CodexPostCallTranscriber(publisher: publisher, admission: admission)
+                    result = try await CodexPostCallTranscriber(publisher: publisher, admission: admission, batchSize: 3)
                         .run(audio: audio.audioURL, folder: session.folderURL, options: options, onProgress: progressHandler)
                 } else {
                     throw CodexCaptionReviewError.privacyBlocked

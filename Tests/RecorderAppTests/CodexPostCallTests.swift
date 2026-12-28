@@ -75,6 +75,80 @@ final class CodexPostCallTests: XCTestCase {
         XCTAssertEqual(try String(contentsOf: old, encoding: .utf8), "prior")
     }
 
+    func testTimeoutRetriesOnlyFailedChunkAndPublishesInOrder() async throws {
+        let dir = try makeFolder()
+        let url = try audio(in: dir)
+        let capture = AudioChunks411()
+        let service = CodexPostCallTranscriber(publisher: .init(), admission: AlwaysAllowThirdPartyProcessing.shared,
+                                               seconds: 1) { data, _ in
+            let reply = await capture.append(data)
+            if reply.first?.text == "part 2" { throw CodexAudioSession.Failure.timedOut }
+            return reply
+        }
+        let result = try await service.run(audio: url, folder: dir, options: .init(engine: .codex)) { _ in }
+        let sent = await capture.data
+        XCTAssertEqual(sent.count, 4)
+        XCTAssertEqual(sent[1], sent[2])
+        XCTAssertNotEqual(sent[0], sent[2])
+        let text = try String(contentsOf: result.transcriptURL, encoding: .utf8)
+        XCTAssertEqual(text, "[00:00:00] Speaker ?：part 1\n[00:00:01] Speaker ?：part 3\n[00:00:02] Speaker ?：part 4")
+    }
+
+    func testTimeoutCannotRetryAfterPrivacyBlock() async throws {
+        let dir = try makeFolder()
+        let url = try audio(in: dir)
+        let policy = PrivacyModePolicy(defaults: try XCTUnwrap(UserDefaults(suiteName: UUID().uuidString)))
+        let capture = AudioChunks411()
+        let service = CodexPostCallTranscriber(publisher: .init(), admission: policy, seconds: 1) { data, _ in
+            _ = await capture.append(data)
+            await policy.setEnabled(true)
+            throw CodexAudioSession.Failure.timedOut
+        }
+        do {
+            _ = try await service.run(audio: url, folder: dir, options: .init(engine: .codex)) { _ in }
+            XCTFail("Privacy block was ignored")
+        } catch { XCTAssertEqual(error as? CodexCaptionReviewError, .privacyBlocked) }
+        let sent = await capture.data
+        XCTAssertEqual(sent.count, 1)
+    }
+
+    func testOutOfOrderBatchPublishesInAudioOrder() async throws {
+        let dir = try makeFolder()
+        let url = try audio(in: dir)
+        let service = CodexPostCallTranscriber(publisher: .init(), admission: AlwaysAllowThirdPartyProcessing.shared,
+                                               seconds: 1, batchSize: 3) { data, _ in
+            let ms = (data.count - 44) / 32
+            if ms == 1000 { try await Task.sleep(for: .milliseconds(150)) }
+            if ms != 1000 { XCTAssertEqual(Double(ms), 500, accuracy: 1) }
+            return [.init(startMs: 0, endMs: ms, text: ms == 1000 ? "full" : "tail")]
+        }
+        let result = try await service.run(audio: url, folder: dir, options: .init(engine: .codex)) { _ in }
+        let text = try String(contentsOf: result.transcriptURL, encoding: .utf8)
+        XCTAssertEqual(text, "[00:00:00] Speaker ?：full\n[00:00:01] Speaker ?：full\n[00:00:02] Speaker ?：tail")
+    }
+
+    func testBoundedTimeoutAndPermanentFailuresPreservePriorText() async throws {
+        let dir = try makeFolder()
+        let url = try audio(in: dir)
+        let old = dir.appendingPathComponent("transcript.txt")
+        try Data("prior".utf8).write(to: old)
+        for (failure, count) in [(CodexAudioSession.Failure.timedOut, 3), (.wrongModel, 1), (.loginRequired, 1)] {
+            let capture = AudioChunks411()
+            let service = CodexPostCallTranscriber(publisher: .init(), admission: AlwaysAllowThirdPartyProcessing.shared,
+                                                   seconds: 1) { data, _ in
+                _ = await capture.append(data)
+                throw failure
+            }
+            do {
+                _ = try await service.run(audio: url, folder: dir, options: .init(engine: .codex)) { _ in }
+                XCTFail("Unexpected publication")
+            } catch { XCTAssertEqual(error as? CodexAudioSession.Failure, failure) }
+            let sent = await capture.data
+            XCTAssertEqual(sent.count, count)
+            XCTAssertEqual(try String(contentsOf: old, encoding: .utf8), "prior")
+        }
+    }
+
     func testLegacyCombinedTranscriptIsPreservedOnce() throws {
         let dir = try makeFolder()
         let final = dir.appendingPathComponent("Live Transcript - Final.txt")

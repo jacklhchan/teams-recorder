@@ -5,7 +5,7 @@ import Foundation
 /// local paths, transcript, provider secret or other conversation goes into the turn.
 struct CodexAudioSession: Sendable {
     let executable: URL
-    var timeout: Duration = .seconds(180)
+    var timeout: Duration = .seconds(300)
     private static let model = "gpt-6.3-astra"
     typealias Object = [String: Any]
 
